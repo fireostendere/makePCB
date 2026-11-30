@@ -41,10 +41,16 @@ def test_a_renamed_net_is_the_same_circuit(tmp_path: Path) -> None:
 
 
 def test_a_pad_on_another_net_fails(tmp_path: Path) -> None:
-    swapped = [("J1", ["+5V", "GND"], ""), ("R1", ["SIG", "+5V"], ""), ("R2", ["SIG", "GND"], "")]
+    swapped = [("J1", ["GND", "+5V"], ""), ("R1", ["+5V", "SIG"], ""), ("R2", ["SIG", "GND"], "")]
     result = netlist(tmp_path, base_board(), swapped)
     assert result.status == "FAIL"
-    assert "R1.1->+5V" in " | ".join(f.message for f in result.findings)
+    assert "J1.1->+5V" in " | ".join(f.message for f in result.findings)
+
+
+def test_a_resistor_placed_end_for_end_is_the_same_circuit(tmp_path: Path) -> None:
+    turned = [("J1", ["+5V", "GND"], ""), ("R1", ["SIG", "+5V"], ""), ("R2", ["SIG", "GND"], "")]
+    result = netlist(tmp_path, base_board(), turned)
+    assert (result.status, result.numbers["swapped_unpolarized"]) == ("PASS", ["R1"])
 
 
 def test_missing_extra_and_value(tmp_path: Path) -> None:

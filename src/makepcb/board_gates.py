@@ -920,6 +920,36 @@ def fab(board: Board) -> GateResult:
     return gate.close()
 
 
+# Two-pin parts whose ends are interchangeable: a resistor, inductor or ferrite bead placed
+# end for end is the same circuit. Capacitors and diodes are left out: some are polarised.
+UNPOLARIZED_PREFIXES = ("R", "L", "FB")
+
+
+def _swap_unpolarized(sch_nets: dict[str, set[tuple[str, str]]],
+                      board_nets: dict[str, set[tuple[str, str]]]) -> list[str]:
+    """Renumber, on the board, the two pads of an unpolarised part placed end for end."""
+    sch_of = {pad: net for net, pads in sch_nets.items() for pad in pads}
+    board_of = {pad: net for net, pads in board_nets.items() for pad in pads}
+    pads_of: dict[str, list[str]] = defaultdict(list)
+    for refdes, number in board_of:
+        pads_of[refdes].append(number)
+    swapped = []
+    for refdes, numbers in sorted(pads_of.items()):
+        letters = refdes.rstrip("0123456789")
+        if letters not in UNPOLARIZED_PREFIXES or len(numbers) != 2:
+            continue
+        a, b = sorted(numbers)
+        sa, sb = sch_of.get((refdes, a)), sch_of.get((refdes, b))
+        ba, bb = board_of[(refdes, a)], board_of[(refdes, b)]
+        if sa and sb and sa != sb and (ba, bb) == (sb, sa):
+            board_nets[ba].discard((refdes, a))
+            board_nets[bb].discard((refdes, b))
+            board_nets[ba].add((refdes, b))
+            board_nets[bb].add((refdes, a))
+            swapped.append(refdes)
+    return swapped
+
+
 def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> GateResult:
     """The board against its schematic: parts, values, and which pads are joined.
 
@@ -955,6 +985,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     for pad in board.pads:
         if not pad.via and pad.net:
             board_nets[pad.net].add((pad.owner, pad.number))
+    swapped = _swap_unpolarized(sch_nets, board_nets)
     netted = {owner for pads in board_nets.values() for owner, _ in pads}
     board_only = sorted(set(board_values) - set(sch_values))
     for refdes in board_only:
@@ -992,6 +1023,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
         board_only_unconnected=sum(r not in netted for r in board_only),
         schematic_nets=len(sch_groups), board_nets=len(board_groups),
         renamed_nets=sum(board_groups[p] != n for p, n in sch_groups.items() if p in board_groups),
+        swapped_unpolarized=swapped,
         schematic_only_by_decision=sorted(drawn_only))
     return gate.close()
 
