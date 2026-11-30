@@ -1,5 +1,5 @@
-"""Synthetic DipTrace exports for the gate tests: a schematic and a board that pass
-every gate, built so that a test can change one thing and watch one gate fail.
+"""Synthetic DipTrace exports: a schematic and a board that pass every gate, built so that a
+test, here or in a CAD driver, can change one thing and watch one gate fail.
 
 Nothing here comes from a real design; the XML only follows the structure of
 DipTrace 5.3 exports.

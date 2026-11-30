@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
-from gates_synthetic import Pcb, base_board, board_schematic, native_board_run
+from makepcb.synthetic import Pcb, base_board, board_schematic, native_board_run
 
 from makepcb import GateResult, run_gates
 from makepcb.board_gates import Layout, ipc2221_width_mm, neck_rise_c, unrouted

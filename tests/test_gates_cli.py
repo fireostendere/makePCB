@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from gates_synthetic import (
+from makepcb.synthetic import (
     base_board,
     complete_schematic,
     contract,

@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import gates_synthetic
+from makepcb import synthetic as gates_synthetic
 import pytest
-from gates_synthetic import SCHEMATIC_LIBRARY, Sch, base_schematic, complete_schematic
+from makepcb.synthetic import SCHEMATIC_LIBRARY, Sch, base_schematic, complete_schematic
 
 from makepcb import GateResult, run_gates
 
