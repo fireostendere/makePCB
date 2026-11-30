@@ -13,6 +13,12 @@ dependencies = []
 
 [project.scripts]
 makepcb = "makepcb.run:main"
+makepcb-mcp = "makepcb.mcp_server:main"
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.12,<2",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]

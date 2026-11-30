@@ -1,0 +1,96 @@
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from makepcb import main, run_gates
+
+DESIGN = {"schema": "makepcb.netlist.v1", "components": ["J1", "R1"],
+          "nets": [{"name": "A", "pins": [{"ref": "J1", "pin": "1"}, {"ref": "R1", "pin": "2"}]}]}
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps(DESIGN),
+    "[\nJ1\nHDR\n\n]\n[\nR1\n0603\n10k\n]\n(\nRENAMED\nJ1-1\nR1-2\n)",
+    "*PADS-PCB*\n*PART*\nJ1 HDR\nR1 0603\n*NET*\n*SIGNAL* RENAMED\nJ1.1 R1.2\n*END*",
+    '<export><components><comp ref="J1"/><comp ref="R1"/></components><nets><net name="RENAMED">'
+    '<node ref="J1" pin="1"/><node ref="R1" pin="2"/></net></nets></export>',
+])
+def test_cross_format_parity_and_coverage(tmp_path, content):
+    path, ref = tmp_path / "board.net", tmp_path / "ref.json"
+    path.write_text(content)
+    ref.write_text(json.dumps(DESIGN))
+    gates = run_gates(path, schematic=ref)
+    assert [(g.id, g.status) for g in gates] == [
+        ("NET-INTEGRITY", "PASS"), ("NET-PARITY", "PASS"), ("CAD-NATIVE", "NOT_RUN")]
+    assert main([str(path), "--json"]) == 1
+    assert main([str(path), "--offline", "--json"]) == 0
+
+
+def test_conflicting_pin_and_reference_mismatch_block_offline(tmp_path):
+    ref, path = tmp_path / "ref.json", tmp_path / "bad.net"
+    ref.write_text(json.dumps(DESIGN))
+    path.write_text("[\nJ1\n]\n(\nA\nJ1-1\n)\n(\nB\nJ1-1\n)")
+    assert [g.status for g in run_gates(path, schematic=ref)] == ["FAIL", "FAIL", "NOT_RUN"]
+    assert main([str(path), "--offline"]) == 1
+
+
+@pytest.mark.parametrize("content", ["[\nR1", "*PADS-PCB*\n*PART*\nR1 0603", '{"schema":"other"}'])
+def test_invalid_exports_are_input_errors(tmp_path, content):
+    path = tmp_path / "design.net"
+    path.write_text(content)
+    assert main([str(path)]) == 2
+
+
+def test_adapter_entry_point(monkeypatch, tmp_path):
+    from makepcb import GateResult
+    from makepcb import run
+
+    class Plugin:
+        def load(self):
+            return lambda path, **opts: [GateResult("CAD-CHECK", path.name).close()]
+
+    monkeypatch.setattr(run, "entry_points",
+                        lambda *, group, name: [Plugin()] if (group, name) ==
+                        ("makepcb.adapters", "example") else [])
+    assert run_gates(tmp_path / "a.eda", adapter="example")[0].id == "CAD-CHECK"
+
+
+def test_mcp_client_calls_both_tools(tmp_path):
+    mcp = pytest.importorskip("mcp")
+    from mcp.client.stdio import stdio_client
+
+    async def call():
+        params = mcp.StdioServerParameters(command=sys.executable, args=[
+            "-c", "from makepcb.mcp_server import main; main()"])
+        path = tmp_path / "design.json"
+        path.write_text(json.dumps(DESIGN))
+        async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
+            await client.initialize()
+            assert {t.name for t in (await client.list_tools()).tools} == {"check_design", "check_netlist"}
+            for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
+                result = await client.call_tool(name, {**args, "offline": True})
+                assert not result.isError
+                assert json.loads(result.content[0].text)["verdict"] == "PASS"
+    asyncio.run(call())
+
+
+@pytest.mark.parametrize(("ext", "action"), [(".kicad_pcb", "drc"), (".kicad_sch", "erc")])
+def test_native_kicad_violations_are_blocking(monkeypatch, tmp_path, ext, action):
+    from subprocess import CompletedProcess
+    from makepcb import kicad
+
+    violation = {"items": [{"description": "J1.1"}], "description": "missing connection"}
+
+    def run(args, **kwargs):
+        assert args[2] == action and "--exit-code-violations" in args
+        data = ({"violations": [], "unconnected_items": [violation], "schematic_parity": []}
+                if action == "drc" else {"sheets": [{"path": "/", "violations": [violation]}]})
+        Path(args[args.index("-o") + 1]).write_text(json.dumps(data))
+        return CompletedProcess(args, 5, b"", b"")
+
+    monkeypatch.setattr(kicad.subprocess, "run", run)
+    gate, = run_gates(tmp_path / ("example" + ext))
+    assert gate.status == "FAIL" and gate.findings[0].objects == ("J1.1",)

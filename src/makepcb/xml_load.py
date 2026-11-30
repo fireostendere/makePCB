@@ -21,14 +21,17 @@ class Export:
     sha256: str
 
 
-def load_export(path: Path, max_bytes: int = MAX_XML_BYTES) -> Export:
-    """The <Source> root of a DipTrace export; ValueError when the file is not one."""
+def read_bytes(path: Path, max_bytes: int = MAX_XML_BYTES) -> bytes:
     if path.stat().st_size > max_bytes:
         raise ValueError(f"{path} is larger than {max_bytes} bytes")
     with path.open("rb") as stream:
         data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"{path} is larger than {max_bytes} bytes")
+    return data
+
+
+def parse_xml(data: bytes) -> ET.Element:
     # Expat finds the encoding itself (BOM, UTF-16 byte order, declaration) on both passes.
     guard = expat.ParserCreate()
     guard.StartDoctypeDeclHandler = _reject
@@ -37,7 +40,17 @@ def load_export(path: Path, max_bytes: int = MAX_XML_BYTES) -> Export:
         guard.Parse(data, True)
         root = ET.fromstring(data)
     except (expat.ExpatError, ET.ParseError) as error:
-        raise ValueError(f"{path}: invalid XML: {error}") from error
+        raise ValueError(f"invalid XML: {error}") from error
+    return root
+
+
+def load_export(path: Path, max_bytes: int = MAX_XML_BYTES) -> Export:
+    data = read_bytes(path, max_bytes)
+    root = parse_xml(data)
+    return diptrace_export(path, data, root)
+
+
+def diptrace_export(path: Path, data: bytes, root: ET.Element) -> Export:
     kind = root.get("Type", "")
     if root.tag != "Source" or not kind.startswith("DipTrace-"):
         raise ValueError(f"{path}: expected a DipTrace <Source> export, got <{root.tag}> {kind!r}")
