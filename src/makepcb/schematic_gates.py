@@ -5,11 +5,10 @@ Limits live here, at the top; docs/QUALITY_GATES.md says where each one comes fr
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -749,15 +748,20 @@ def native(sch: Schematic, folder: Path | None) -> GateResult:
     except (OSError, ValueError) as error:
         fail(f"result.json cannot be read: {error}")
         return gate.close()
-    digest = hashlib.sha256(sch.path.read_bytes()).hexdigest()
+    if not isinstance(result, dict):
+        fail("result.json must contain an object")
+        return gate.close()
+    digest = sch.source_sha256
     if result.get("source_sha256") != digest or result.get("source_sha256_after", digest) != digest:
         fail("the run was made on another file: source_sha256 does not match")
     if result.get("completed") is not True:
         fail("the run did not complete")
     statuses = {"result.json": result.get("erc_status")}
     try:
-        statuses["erc.json"] = json.loads(
-            (folder / "erc.json").read_text(encoding="utf-8")).get("status")
+        erc = json.loads((folder / "erc.json").read_text(encoding="utf-8"))
+        if not isinstance(erc, dict):
+            raise ValueError("expected an object")
+        statuses["erc.json"] = erc.get("status")
     except (OSError, ValueError) as error:
         fail(f"erc.json cannot be read: {error}")
     for name, status in statuses.items():
@@ -775,7 +779,8 @@ def native(sch: Schematic, folder: Path | None) -> GateResult:
             continue
         saved_pins = pin_records(saved)
         if saved_pins != source_pins:
-            changed = sorted(set(saved_pins) ^ set(source_pins))
+            original, saved_counts = Counter(source_pins), Counter(saved_pins)
+            changed = sorted(((original - saved_counts) + (saved_counts - original)).elements())
             fail(f"{len(changed)} pin record(s) differ, first: {changed[0]}", copy.name)
         saved_lines = _drawn(saved)
         for key in sorted(set(source_lines) | set(saved_lines)):
@@ -791,10 +796,10 @@ def native(sch: Schematic, folder: Path | None) -> GateResult:
 
 
 def run_schematic_gates(
-    path: Path, native_folder: Path | None = None, rules_file: Path | None = None
+    path: Path | Schematic, native_folder: Path | None = None, rules_file: Path | None = None
 ) -> list[GateResult]:
     """First the gates that can stop the circuit, then the remarks on the drawing."""
-    sch = read_schematic(path)
+    sch = path if isinstance(path, Schematic) else read_schematic(path)
     scene = Scene(sch)
     return [*run_electrical_gates(sch, rules_file), contact(scene), wire_form(scene),
             native(sch, native_folder),

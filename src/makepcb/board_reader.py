@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .xml_load import load_root
+from .xml_load import Export, load_export
 from .geom import Point, Shape, box_of, distance, rectangle, transform
 from .text import HEIGHT_MM_PER_PT, block_size, text_corners
 
@@ -96,6 +96,7 @@ class Segment:
     b: Point
     trace: int
     arc: bool = False
+    arc_length: float | None = None
 
     @property
     def shape(self) -> Shape:
@@ -103,7 +104,7 @@ class Segment:
 
     @property
     def length(self) -> float:
-        return math.dist(self.a, self.b)
+        return self.arc_length if self.arc_length is not None else math.dist(self.a, self.b)
 
     @property
     def label(self) -> str:
@@ -185,6 +186,7 @@ class BoardText:
 @dataclass
 class Board:
     path: Path
+    source_sha256: str
     outline: tuple[Point, ...]
     layers: list[int]  # copper layer ids, top first
     layer_names: dict[int, str]
@@ -279,8 +281,10 @@ def _text(element: ET.Element, layer: str, owner: str, place: Any, default_pt: f
                      angle + extra_angle, _mirrored(element), True)
 
 
-def read_board(path: Path) -> Board:
-    root = load_root(path)
+def read_board(path: Path, *, export: Export | None = None) -> Board:
+    if export is None:
+        export = load_export(path)
+    root = export.root
     board = root.find("Board")
     if board is None:
         raise ValueError(f"{path} has no <Board>: not a DipTrace board export")
@@ -461,7 +465,7 @@ def read_board(path: Path) -> Board:
         pad_shapes_as_rectangle=dict(sorted(unknown.items())),
     )
     return Board(
-        path=path, outline=outline, layers=layers, layer_names=layer_names, pads=pads,
+        path=path, source_sha256=export.sha256, outline=outline, layers=layers, layer_names=layer_names, pads=pads,
         segments=segments, turns=turns, pours=pours, texts=texts, strokes=strokes, holes=holes,
         ratlines=len(ratlines) if ratlines is not None else 0,
         ratline_ends=[((_f(line, "X1"), _f(line, "Y1")), (_f(line, "X2"), _f(line, "Y2")))

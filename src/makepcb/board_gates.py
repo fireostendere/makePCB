@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import heapq
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -264,13 +263,16 @@ def unrouted(layout: Layout) -> GateResult:
 
 
 def angles(layout: Layout) -> GateResult:
-    board = layout.board
+    return track_angles(layout.board.segments, layout.board.layer_name)
+
+
+def track_angles(segments: list[Segment], layer_name: Callable[[int], str]) -> GateResult:
     gate = GateResult("PCB-ANGLES", "trace segments run at 0, 45 or 90 degrees",
                       limits={"tolerance_deg": ANGLE_TOLERANCE_DEG,
                               "min_segment_mm": ANGLE_MIN_SEGMENT_MM})
     measured = 0
     total = odd = 0.0
-    for seg in board.segments:
+    for seg in segments:
         if seg.arc or seg.length < ANGLE_MIN_SEGMENT_MM:
             continue
         measured += 1
@@ -279,12 +281,12 @@ def angles(layout: Layout) -> GateResult:
         off = min(turn, 45.0 - turn)
         if off > ANGLE_TOLERANCE_DEG:
             odd += seg.length
-            gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
+            gate.add(Finding(layer_name(seg.layer), (seg.label,),
                              f"segment of {seg.length:.2f} mm is off the 0/45/90 directions",
                              at=_mid(seg), measured=off, limit=ANGLE_TOLERANCE_DEG))
     gate.numbers.update(segments=measured, off_grid_mm=round(odd, 1),
                         off_grid_percent=round(100.0 * odd / total, 1) if total else 0.0,
-                        arc_segments_skipped=board.stats["arc_segments_as_chords"])
+                        arc_segments_skipped=sum(seg.arc for seg in segments))
     return gate.close()
 
 
@@ -722,17 +724,21 @@ def silk(layout: Layout) -> GateResult:
 
 def diffpair(layout: Layout) -> GateResult:
     board = layout.board
+    return track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name)
+
+
+def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[int], str]) -> GateResult:
     gate = GateResult("PCB-DIFFPAIR", "the two nets of a differential pair match in length "
                       "and layers", limits={"length_mm": DIFFPAIR_LENGTH_MM})
     length: dict[str, float] = defaultdict(float)
     on: dict[str, set[int]] = defaultdict(set)
-    for seg in board.segments:
+    for seg in segments:
         length[seg.net] += seg.length
         on[seg.net].add(seg.layer)
-    names = {pad.net for pad in board.pads if pad.net} | set(length)
+    names = nets | set(length)
 
     def shown(net: str) -> str:
-        return "+".join(board.layer_name(i) for i in sorted(on[net])) or "none"
+        return "+".join(layer_name(i) for i in sorted(on[net])) or "none"
 
     pairs: dict[str, list[float]] = {}
     for name in sorted(names):
@@ -786,7 +792,7 @@ def clearance(layout: Layout) -> GateResult:
             pairs += 1
             limit = need(layer, a.kind, b.kind)
             gap = distance(a.shape, b.shape)
-            if gap < limit - CLEARANCE_ROUNDING_MM:
+            if gap == 0.0 or gap < limit - CLEARANCE_ROUNDING_MM:
                 kinds["-".join(sorted((a.kind, b.kind)))] += 1
                 worst.add((where, *sorted((a.label, b.label))), Finding(
                     where, (a.label, b.label, a.net or "no net", b.net or "no net"),
@@ -842,14 +848,24 @@ def native(board: Board, folder: Path | None) -> GateResult:
              + ", ".join(NATIVE_EVIDENCE))
         return gate.close()
     # the board judged is the file the run opened or the file DipTrace saved after its DRC
-    digest = hashlib.sha256(board.path.read_bytes()).hexdigest()
+    digest = board.source_sha256
     if digest not in (result.get("source_sha256"), result.get("project_sha256_before"),
                       result.get("output_xml_sha256")):
         fail("the run was made on another file: its recorded SHA-256 does not match")
     if result.get("completed") is not True:
         fail("the run did not complete")
+    records = result.get("native_steps", [])
+    if not isinstance(records, list):
+        fail("native_steps must be a list")
+        return gate.close()
+    # The run posts the refill to DipTrace's menu and records it as "posted": it cannot see
+    # the result. The board DipTrace saved shows it: every pour poured, its copper in the file.
+    refilled = (digest == result.get("output_xml_sha256") and bool(board.pours)
+                and all(pour.poured and pour.fill is not None for pour in board.pours))
+    done = {"completed", "posted"} if refilled else {"completed"}
     steps = [str(step.get("name") or step.get("step") or "")
-             for step in result.get("native_steps", []) if isinstance(step, dict)]
+             for step in records if isinstance(step, dict)
+             and step.get("status", "completed") in done]
     if not any("refill" in step or "Update All Copper Pours" in step for step in steps):
         fail("the run has no copper pour refill step")
     # The run names its DRC "pass" when it can read DipTrace's message. That message is drawn,
@@ -862,7 +878,7 @@ def native(board: Board, folder: Path | None) -> GateResult:
         fail(f"DipTrace's DRC left {listed} error(s) in the board it saved")
     elif status != "pass" and not (status == "review_required" and saved):
         fail(f"DipTrace DRC is '{status}', required 'pass'")
-    gate.numbers.update(drc=status, steps=len(steps), evidence=found[0].name,
+    gate.numbers.update(drc=status, steps=len(records), evidence=found[0].name,
                         errors_in_the_saved_board=listed if saved else None)
     return gate.close()
 
@@ -1029,10 +1045,10 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
 
 
 def run_board_gates(
-    path: Path, native_folder: Path | None = None, rules: Path | None = None,
+    path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None,
 ) -> list[GateResult]:
-    board = read_board(path)
+    board = path if isinstance(path, Board) else read_board(path)
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
             stitch(layout), silk(layout), diffpair(layout), clearance(layout), fab(board),

@@ -45,3 +45,10 @@ def test_a_non_finite_drc_rule_stops_the_read(tmp_path: Path, value: str) -> Non
     path.write_text(head + f'TraceToTrace="{value}' + tail[tail.index('"'):], encoding="utf-8")
     with pytest.raises(ValueError, match="not a finite number"):
         run_gates(path)
+
+
+def test_non_mm_exports_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "board.dipxml"
+    path.write_text('<Source Type="DipTrace-PCB" Units="mil"><Board/></Source>')
+    with pytest.raises(ValueError, match="expected mm"):
+        load_root(path)

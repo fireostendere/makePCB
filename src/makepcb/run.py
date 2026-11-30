@@ -1,6 +1,6 @@
 """Run every gate of a file's kind and print or return the results.
 
-    makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
+    makepcb <design or netlist> [--adapter <name>] [--native <folder>] [--rules <file.json>]
             [--schematic <file.dchxml>] [--json] [--offline]
 
 A gate either blocks or remarks. A blocking gate looks for what can stop the circuit or
@@ -19,23 +19,72 @@ import json
 import sys
 from pathlib import Path
 
-from .xml_load import load_root
+from importlib.metadata import entry_points
+
+from . import altium, easyeda, interchange, kicad
+from .xml_load import diptrace_export, parse_xml, read_bytes
+from .board_reader import read_board
 from .board_gates import run_board_gates
 from .model import GateResult
+from .schematic_reader import read_schematic
 from .schematic_gates import run_schematic_gates
 
 
 def run_gates(
     path: Path, *, native: Path | None = None, rules: Path | None = None,
-    schematic: Path | None = None,
+    schematic: Path | None = None, adapter: str = "auto",
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
     ``schematic`` is the board's own schematic, for PCB-NETLIST."""
-    kind = load_root(path).get("Type", "")
+    options = dict(native=native, rules=rules, schematic=schematic)
+    if adapter not in ("auto", "board-import", "netlist"):
+        matches = list(entry_points(group="makepcb.adapters", name=adapter))
+        if len(matches) != 1:
+            raise ValueError(f"expected one installed adapter named {adapter!r}, found {len(matches)}")
+        results = matches[0].load()(path, **options)
+        if not isinstance(results, list) or not results or not all(isinstance(g, GateResult) for g in results):
+            raise ValueError(f"adapter {adapter!r} must return a nonempty list of GateResult")
+        return results
+    ext = path.suffix.lower()
+    if adapter == "auto" and ext == ".schdoc":
+        if any(options.values()):
+            raise ValueError("single-sheet Altium review does not accept sidecars")
+        return altium.sheet(path)
+    board_import = adapter == "board-import" or (adapter == "auto" and ext in
+                   (".pcbdoc", ".epro", ".brd", ".cspcbdoc", ".cmpcbdoc"))
+    if board_import or (adapter == "auto" and ext in (".kicad_sch", ".kicad_pcb")):
+        if native or ((rules or schematic) and ext == ".kicad_sch"):
+            raise ValueError("KiCad boards support routing rules and a reference schematic")
+        if board_import:
+            return kicad.imported(path, rules, schematic)
+        return kicad.board_checks(path, rules, schematic) if ext == ".kicad_pcb" else kicad.native(path)
+    data = read_bytes(path)
+    if adapter == "auto" and ext == ".json" and data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
+        payload = json.loads(data)
+        head = payload.get("head") if isinstance(payload, dict) else None
+        if isinstance(payload, dict) and ("schematics" in payload or
+                (isinstance(head, dict) and str(head.get("docType")) == "1")):
+            if any(options.values()):
+                raise ValueError("EasyEDA schematic review does not accept sidecars")
+            return easyeda.schematic(payload)
+        if isinstance(payload, dict) and "shape" in payload and "head" in payload:
+            if native:
+                raise ValueError("board import does not read DipTrace native evidence")
+            return kicad.imported(path, rules, schematic)
+    xml = data.lstrip().startswith((b"<", b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf<", b"\x00<"))
+    root = parse_xml(data) if xml else None
+    if adapter == "netlist" or root is None or root.tag == "export":
+        if native is not None or rules is not None:
+            raise ValueError("netlist inputs support --schematic for reference connectivity comparison")
+        design = interchange.from_kicad(root) if root is not None else interchange.decode(data)
+        reference = interchange.decode(read_bytes(schematic)) if schematic is not None else None
+        return interchange.check(design, reference)
+    export = diptrace_export(path, data, root)
+    kind = root.get("Type", "")
     if kind == "DipTrace-Schematic":
-        return run_schematic_gates(path, native, rules)
+        return run_schematic_gates(read_schematic(path, export=export), native, rules)
     if kind == "DipTrace-PCB":
-        return run_board_gates(path, native, rules, schematic)
+        return run_board_gates(read_board(path, export=export), native, rules, schematic)
     raise ValueError(f"{path} is a {kind!r} export; the gates read schematics and boards")
 
 
@@ -45,23 +94,30 @@ def blocking(results: list[GateResult], *, offline: bool = False) -> list[GateRe
     return [gate for gate in results if gate.status in stop]
 
 
+def report(results: list[GateResult], source: str, offline: bool = False) -> dict:
+    return {"file": source, "verdict": "FAIL" if blocking(results, offline=offline) else "PASS",
+            "offline": offline, "not_run": [g.id for g in results if g.status == "NOT_RUN"],
+            "gates": [g.to_dict() for g in results]}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("file", type=Path, help="schematic (.dchxml) or board (.dipxml) export")
+    parser.add_argument("file", type=Path, help="CAD design, board export or portable netlist")
+    parser.add_argument("--adapter", default="auto", help="auto, netlist, board-import or installed adapter name")
     parser.add_argument("--native", type=Path, help="folder of a native acceptance run")
     parser.add_argument("--rules", type=Path,
                         help="JSON of the project: the 'schematic' contract for SCH-RULES, "
                         "the 'nets' currents for PCB-WIDTH")
     parser.add_argument("--schematic", type=Path,
-                        help="the board's schematic (.dchxml), for PCB-NETLIST")
+                        help="the board's schematic or a reference netlist for connectivity comparison")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--offline", action="store_true",
                         help="let NOT_RUN gates pass; the result is then not an acceptance")
     args = parser.parse_args(argv)
     try:
         results = run_gates(args.file, native=args.native, rules=args.rules,
-                            schematic=args.schematic)
+                            schematic=args.schematic, adapter=args.adapter)
     except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2
@@ -69,10 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     skipped = [gate.id for gate in results if gate.status == "NOT_RUN"]
     verdict = "FAIL" if stopped else "PASS"
     if args.json:
-        print(json.dumps({
-            "file": str(args.file), "verdict": verdict, "offline": args.offline,
-            "not_run": skipped, "gates": [gate.to_dict() for gate in results],
-        }, ensure_ascii=False, indent=1))
+        print(json.dumps(report(results, str(args.file), args.offline), ensure_ascii=False, indent=1))
         return 1 if stopped else 0
     for gate in results:
         print(gate.line())

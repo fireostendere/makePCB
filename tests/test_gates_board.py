@@ -514,3 +514,52 @@ def test_native_fails_on_a_run_of_another_file(tmp_path: Path) -> None:
     result = gate(path, "PCB-NATIVE", native=native_board_run(tmp_path / "run", other))
     assert "made on another file" in messages(result)
     assert "cannot be read" in messages(gate(path, "PCB-NATIVE", native=tmp_path / "missing"))
+
+
+def test_zero_clearance_still_reports_a_short(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.clearance = 0.0
+    pcb.trace("A", [(2, 5), (8, 5, 0, 0.25)])
+    pcb.trace("B", [(5, 2), (5, 8, 0, 0.25)])
+    result = gate(pcb.write(tmp_path), "PCB-CLEARANCE")
+    assert result.status == "FAIL" and result.numbers["shorts"] == 1
+
+
+@pytest.mark.parametrize("records", [None, [{"name": "refill_copper", "status": "failed"}]])
+def test_invalid_refill_evidence_fails(tmp_path: Path, records) -> None:
+    path = base_board().write(tmp_path)
+    folder = native_board_run(tmp_path / "run", path)
+    evidence = folder / "evidence.json"
+    data = json.loads(evidence.read_text())
+    data["native_steps"] = records
+    evidence.write_text(json.dumps(data))
+    assert gate(path, "PCB-NATIVE", native=folder).status == "FAIL"
+
+
+def test_evidence_is_checked_against_the_parsed_board(tmp_path: Path) -> None:
+    from makepcb.board_gates import native
+
+    path = base_board().write(tmp_path)
+    parsed = read_board(path)
+    base_board(signal=False).write(tmp_path)
+    folder = native_board_run(tmp_path / "run", path)
+    assert native(parsed, folder).status == "FAIL"
+
+
+@pytest.mark.parametrize("filled, status", [(True, "PASS"), (False, "FAIL")])
+def test_a_posted_refill_counts_when_the_saved_board_holds_the_poured_copper(
+        tmp_path: Path, filled: bool, status: str) -> None:
+    pcb = base_board(poured=False)
+    pcb.pours.clear()
+    fill = ([(0.5, 0.5, 9.5, 9.5, 0)], []) if filled else None
+    pcb.pour(0, fill=fill)
+    pcb.pour(1, fill=fill)
+    path = pcb.write(tmp_path)
+    folder = native_board_run(tmp_path / "run", path, saved=True)
+    evidence = folder / "evidence.json"
+    data = json.loads(evidence.read_text())
+    data["native_steps"] = [{"name": "open", "status": "completed"},
+                            {"name": "refill_copper", "status": "posted"},
+                            {"name": "run_drc", "status": "completed"}]
+    evidence.write_text(json.dumps(data))
+    assert gate(path, "PCB-NATIVE", native=folder).status == status
