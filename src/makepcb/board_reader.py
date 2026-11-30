@@ -487,7 +487,11 @@ def _per_layer(drc: ET.Element | None, path: str) -> dict[int | None, dict[str, 
 
 
 def _number(raw: str | None) -> bool:
+    """A rule value; a NaN or infinite rule would pass every comparison, so it stops the read."""
     try:
-        return raw is not None and math.isfinite(float(raw))
+        value = float(raw) if raw is not None else None
     except ValueError:
         return False
+    if value is not None and not math.isfinite(value):
+        raise ValueError(f"DRC value {raw!r} is not a finite number")
+    return value is not None

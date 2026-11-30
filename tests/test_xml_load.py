@@ -31,3 +31,17 @@ def test_rejects_oversize(tmp_path: Path) -> None:
     path.write_text('<Source Type="DipTrace-PCB"/>')
     with pytest.raises(ValueError):
         load_root(path, max_bytes=10)
+
+
+@pytest.mark.parametrize("value", ["NaN", "Inf", "-Inf"])
+def test_a_non_finite_drc_rule_stops_the_read(tmp_path: Path, value: str) -> None:
+    from makepcb import run_gates
+    from makepcb.synthetic import base_board
+
+    path = base_board().write(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert 'TraceToTrace="' in text
+    head, _, tail = text.partition('TraceToTrace="')
+    path.write_text(head + f'TraceToTrace="{value}' + tail[tail.index('"'):], encoding="utf-8")
+    with pytest.raises(ValueError, match="not a finite number"):
+        run_gates(path)
