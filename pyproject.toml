@@ -13,6 +13,8 @@ dependencies = []
 
 [project.scripts]
 makepcb = "makepcb.run:main"
+makepcb-handoff = "makepcb.handoff:main"
+makepcb-memory = "makepcb.memory:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
