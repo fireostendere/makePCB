@@ -11,6 +11,10 @@ requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/fireostendere/makePCB"
+Issues = "https://github.com/fireostendere/makePCB/issues"
+
 [project.scripts]
 makepcb = "makepcb.run:main"
 makepcb-handoff = "makepcb.handoff:main"

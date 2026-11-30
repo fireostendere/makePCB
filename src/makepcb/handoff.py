@@ -54,7 +54,10 @@ def parse_handoff(text: str) -> tuple[dict[int, tuple[str, str]], dict[str, str]
     for line in text.splitlines():
         row = GATE_ROW.match(line)
         if row:
-            gates[int(row.group(1))] = (row.group(2), row.group(3).upper())
+            number = int(row.group(1))
+            if number in gates:
+                raise ValueError(f"duplicate gate number {number} in PCB_BUILD.md")
+            gates[number] = (row.group(2), row.group(3).upper())
     shas = {label.strip().casefold(): digest for label, digest in SHA_LINE.findall(text)}
     return gates, shas
 
@@ -70,23 +73,19 @@ def parse_fields(text: str) -> dict[str, str]:
 
 def check_order(gates: dict[int, tuple[str, str]]) -> list[str]:
     violations: list[str] = []
-    for number in sorted(gates):
-        name, status = gates[number]
+    first_open = None
+    for number, (name, status) in sorted(gates.items()):
+        label = f"gate {number} ({name})"
         if status in OK_STATUSES:
+            if first_open is not None:
+                violations.append(f"{label} is PASS while earlier {first_open}")
             continue
-        if status not in OPEN_STATUSES and status != "FAIL":
-            violations.append(f"gate {number} ({name}): unknown status '{status}'")
-            continue
-        for later in sorted(gates):
-            if later <= number:
-                continue
-            later_name, later_status = gates[later]
-            if later_status in OK_STATUSES:
-                violations.append(
-                    f"gate {later} ({later_name}) is PASS while earlier gate "
-                    f"{number} ({name}) is {status}"
-                )
-        break
+        if status == "FAIL":
+            violations.append(f"{label} is FAIL")
+        elif status not in OPEN_STATUSES:
+            violations.append(f"{label}: unknown status '{status}'")
+        if first_open is None:
+            first_open = f"{label} is {status}"
     return violations
 
 
@@ -209,7 +208,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"BLOCKED: no PCB_BUILD.md in {project}")
         return 1
     text = handoff.read_text(encoding="utf-8")
-    gates, shas = parse_handoff(text)
+    try:
+        gates, shas = parse_handoff(text)
+    except ValueError as error:
+        blocked.append(str(error))
+        gates, shas = {}, {}
     fields = parse_fields(text)
     stage = args.stage or fields.get("gate stage", "board").casefold()
     if stage not in STAGES:
@@ -220,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         path = flag or (Path(fields[label]) if label in fields else None)
         return path if path is None or path.is_absolute() else project / path
 
-    if not gates:
+    if not gates and not blocked:
         blocked.append("PCB_BUILD.md has no parseable gate table rows")
     blocked += check_order(gates)
 

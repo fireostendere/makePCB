@@ -25,13 +25,13 @@ How a schematic is made (sources, circuits, symbols, drawing): [docs/DESIGN_RULE
 
 ## Run checks from any CAD or MCP host
 
-Install Python 3.11+ and clone the integration branch. The core CLI has no runtime dependencies.
+Install Python 3.11+ and clone the repository. The core CLI has no runtime dependencies.
 
 ```sh
-git clone -b astra https://github.com/fireostendere/makePCB.git
+git clone https://github.com/fireostendere/makePCB.git
 cd makePCB
-uv sync --extra mcp
-uv run --extra mcp makepcb-mcp
+uv sync --frozen --all-extras
+uv run --frozen --all-extras makepcb-mcp
 ```
 
 | Input | Checks | Requirements |
@@ -85,7 +85,7 @@ Add the server alongside your CAD server in a stdio-capable host. Replace the di
   "mcpServers": {
     "makepcb": {
       "command": "uv",
-      "args": ["run", "--directory", "/absolute/path/to/makePCB", "--extra", "mcp", "makepcb-mcp"]
+      "args": ["run", "--directory", "/absolute/path/to/makePCB", "--all-extras", "makepcb-mcp"]
     }
   }
 }

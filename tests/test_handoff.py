@@ -234,3 +234,30 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     # The handoff names a native folder that does not exist: that is a failure, not a skip.
     assert any(item.startswith("PCB-NATIVE FAIL") and "cannot be read" in item
                for item in report["blocked"])
+
+
+def test_duplicate_number_cannot_replace_failure(tmp_path):
+    project = _schematic_project(tmp_path)
+    path = project / "PCB_BUILD.md"
+    path.write_text(path.read_text().replace("PENDING", "FAIL") + "| 1. Retry | PASS | ok |\n")
+    report = quality_gate.gate_report(project, stage="schematic")
+    assert report["status"] == "BLOCKED"
+    assert any("duplicate gate number 1" in reason for reason in report["blocked"])
+
+
+def test_invalid_status_after_pending_blocks_handoff(tmp_path):
+    project = _schematic_project(tmp_path)
+    with (project / "PCB_BUILD.md").open("a") as handoff:
+        handoff.write("| 2. Routing | INVALID | unknown |\n")
+    report = quality_gate.gate_report(project, stage="schematic")
+    assert report["status"] == "BLOCKED"
+    assert any("unknown status 'INVALID'" in reason for reason in report["blocked"])
+
+
+def test_last_failed_gate_blocks_even_offline(tmp_path):
+    project = _schematic_project(tmp_path)
+    path = project / "PCB_BUILD.md"
+    path.write_text(path.read_text().replace("PENDING", "FAIL"))
+    report = quality_gate.gate_report(project, stage="schematic", offline=True)
+    assert report["status"] == "BLOCKED"
+    assert "gate 1 (Electrical checks) is FAIL" in report["blocked"]
