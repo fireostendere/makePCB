@@ -1,11 +1,15 @@
 """Run KiCad's installed ERC or DRC against the original project file."""
 
 import json
+import os
+import sys
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .model import Finding, GateResult
+from . import interchange, routing
+from .xml_load import read_bytes
+from .model import Finding, GateResult, not_run
 
 
 def native(path: Path) -> list[GateResult]:
@@ -41,34 +45,74 @@ def native(path: Path) -> list[GateResult]:
     return [gate.close()]
 
 
-def imported(path: Path) -> list[GateResult]:
-    """Check a temporary KiCad conversion while retaining the original CAD evidence gap."""
-    import os
-    import sys
-
-    from .model import not_run
-
+def _worker(*args: str) -> str | None:
     configured = os.environ.get("MAKEPCB_KICAD_PYTHON")
-    interpreters = [configured] if configured else [sys.executable, "/usr/bin/python3"]
+    candidates = [configured] if configured else [sys.executable, "/usr/bin/python3"]
+    for interpreter in dict.fromkeys(candidates):
+        if not Path(interpreter).is_file():
+            continue
+        try:
+            proc = subprocess.run([interpreter, str(Path(__file__).with_name("import_board.py")), *args],
+                                  capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("KiCad board reader timed out") from exc
+        if proc.returncode == 78:
+            continue
+        diagnostics = proc.stderr.decode(errors="replace")
+        if proc.returncode:
+            raise ValueError("KiCad board reader failed: " + diagnostics[-2000:])
+        return "\n".join(dict.fromkeys(diagnostics.splitlines()))[:2000]
+    return None
+
+
+def _reference(path: Path) -> interchange.Netlist:
+    if path.suffix.lower() != ".kicad_sch":
+        return interchange.decode(read_bytes(path))
+    with TemporaryDirectory() as folder:
+        target = Path(folder) / "reference.xml"
+        try:
+            result = subprocess.run(["kicad-cli", "sch", "export", "netlist", "--format", "kicadxml",
+                                     "-o", str(target), str(path.resolve())], capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("KiCad reference schematic export timed out") from exc
+        if result.returncode or not target.is_file():
+            raise ValueError("KiCad netlist export failed: " + result.stderr.decode(errors="replace"))
+        return interchange.decode(read_bytes(target))
+
+
+def board_checks(path: Path, rules: Path | None = None,
+                 schematic: Path | None = None) -> list[GateResult]:
+    results = native(path)
+    with TemporaryDirectory() as folder:
+        snapshot = Path(folder) / "routing.json"
+        flags = ["--netlist"] if schematic else []
+        reader_note = _worker("--routing", str(path.resolve()), str(snapshot), *flags)
+        if reader_note is None:
+            missing = "set MAKEPCB_KICAD_PYTHON to a Python with pcbnew bindings"
+            results.append(not_run("CAD-ROUTING", "shared routing checks", missing))
+            if schematic:
+                results.append(not_run("NET-PARITY", "schematic comparison", missing))
+            return results
+        results[0].note = reader_note
+        data = json.loads(snapshot.read_bytes())
+        results.extend(routing.check(data, set(data["nets"]), rules))
+        if schematic:
+            netlist = interchange.from_json(data["netlist"])
+            results.extend([interchange.integrity(netlist), interchange.parity(netlist, _reference(schematic))])
+        return results
+
+
+def imported(path: Path, rules: Path | None = None,
+                 schematic: Path | None = None) -> list[GateResult]:
+    """Check the temporary conversion with both the native KiCad and shared routing gates."""
     with TemporaryDirectory() as folder:
         target = Path(folder) / "converted.kicad_pcb"
-        for interpreter in dict.fromkeys(interpreters):
-            if not Path(interpreter).is_file():
-                continue
-            try:
-                proc = subprocess.run([interpreter, str(Path(__file__).with_name("import_board.py")),
-                                       str(path.resolve()), str(target)], capture_output=True, timeout=300)
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("KiCad board import timed out") from exc
-            if proc.returncode == 78:
-                continue
-            if proc.returncode or not target.is_file():
-                raise ValueError("KiCad board import failed: " + proc.stderr.decode(errors="replace")[-2000:])
-            result = native(target)[0]
-            result.id = "KICAD-IMPORT-DRC"
-            diagnostics = list(dict.fromkeys(proc.stderr.decode(errors="replace").splitlines()))
-            result.note = "\n".join(diagnostics)[:2000]
-            result.title = "KiCad DRC on imported board geometry"
-            return [result, not_run("CAD-NATIVE", "original CAD design rules",
-                                    "conversion cannot establish the source CAD's DRC verdict")]
-    raise ValueError("set MAKEPCB_KICAD_PYTHON to a Python executable with KiCad pcbnew bindings")
+        import_note = _worker(str(path.resolve()), str(target))
+        if import_note is None:
+            raise ValueError("set MAKEPCB_KICAD_PYTHON to a Python executable with KiCad pcbnew bindings")
+        results = board_checks(target, rules, schematic)
+        results[0].note = "\n".join(filter(None, (import_note, results[0].note)))
+        results[0].id = "KICAD-IMPORT-DRC"
+        results[0].title = "KiCad DRC on imported board geometry"
+        return [*results, not_run("CAD-NATIVE", "original CAD design rules",
+                                  "conversion cannot establish the source CAD's DRC verdict")]

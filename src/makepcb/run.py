@@ -21,7 +21,7 @@ from pathlib import Path
 
 from importlib.metadata import entry_points
 
-from . import interchange, kicad
+from . import altium, easyeda, interchange, kicad
 from .xml_load import diptrace_export, parse_xml, read_bytes
 from .board_reader import read_board
 from .board_gates import run_board_gates
@@ -46,19 +46,31 @@ def run_gates(
             raise ValueError(f"adapter {adapter!r} must return a nonempty list of GateResult")
         return results
     ext = path.suffix.lower()
+    if adapter == "auto" and ext == ".schdoc":
+        if any(options.values()):
+            raise ValueError("single-sheet Altium review does not accept sidecars")
+        return altium.sheet(path)
     board_import = adapter == "board-import" or (adapter == "auto" and ext in
                    (".pcbdoc", ".epro", ".brd", ".cspcbdoc", ".cmpcbdoc"))
     if board_import or (adapter == "auto" and ext in (".kicad_sch", ".kicad_pcb")):
-        if any(options.values()):
-            raise ValueError("native KiCad and imported boards do not accept DipTrace sidecar options")
-        return kicad.imported(path) if board_import else kicad.native(path)
+        if native or ((rules or schematic) and ext == ".kicad_sch"):
+            raise ValueError("KiCad boards support routing rules and a reference schematic")
+        if board_import:
+            return kicad.imported(path, rules, schematic)
+        return kicad.board_checks(path, rules, schematic) if ext == ".kicad_pcb" else kicad.native(path)
     data = read_bytes(path)
-    if adapter == "auto" and ext == ".json" and data.lstrip().startswith(b"{"):
+    if adapter == "auto" and ext == ".json" and data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
         payload = json.loads(data)
-        if isinstance(payload, dict) and "shape" in payload and "head" in payload:
+        head = payload.get("head") if isinstance(payload, dict) else None
+        if isinstance(payload, dict) and ("schematics" in payload or
+                (isinstance(head, dict) and str(head.get("docType")) == "1")):
             if any(options.values()):
-                raise ValueError("board import does not accept sidecar options")
-            return kicad.imported(path)
+                raise ValueError("EasyEDA schematic review does not accept sidecars")
+            return easyeda.schematic(payload)
+        if isinstance(payload, dict) and "shape" in payload and "head" in payload:
+            if native:
+                raise ValueError("board import does not read DipTrace native evidence")
+            return kicad.imported(path, rules, schematic)
     xml = data.lstrip().startswith((b"<", b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf<", b"\x00<"))
     root = parse_xml(data) if xml else None
     if adapter == "netlist" or root is None or root.tag == "export":

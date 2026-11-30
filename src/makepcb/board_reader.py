@@ -96,6 +96,7 @@ class Segment:
     b: Point
     trace: int
     arc: bool = False
+    arc_length: float | None = None
 
     @property
     def shape(self) -> Shape:
@@ -103,7 +104,7 @@ class Segment:
 
     @property
     def length(self) -> float:
-        return math.dist(self.a, self.b)
+        return self.arc_length if self.arc_length is not None else math.dist(self.a, self.b)
 
     @property
     def label(self) -> str:

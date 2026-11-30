@@ -7,7 +7,7 @@ import heapq
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -263,13 +263,16 @@ def unrouted(layout: Layout) -> GateResult:
 
 
 def angles(layout: Layout) -> GateResult:
-    board = layout.board
+    return track_angles(layout.board.segments, layout.board.layer_name)
+
+
+def track_angles(segments: list[Segment], layer_name: Callable[[int], str]) -> GateResult:
     gate = GateResult("PCB-ANGLES", "trace segments run at 0, 45 or 90 degrees",
                       limits={"tolerance_deg": ANGLE_TOLERANCE_DEG,
                               "min_segment_mm": ANGLE_MIN_SEGMENT_MM})
     measured = 0
     total = odd = 0.0
-    for seg in board.segments:
+    for seg in segments:
         if seg.arc or seg.length < ANGLE_MIN_SEGMENT_MM:
             continue
         measured += 1
@@ -278,12 +281,12 @@ def angles(layout: Layout) -> GateResult:
         off = min(turn, 45.0 - turn)
         if off > ANGLE_TOLERANCE_DEG:
             odd += seg.length
-            gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
+            gate.add(Finding(layer_name(seg.layer), (seg.label,),
                              f"segment of {seg.length:.2f} mm is off the 0/45/90 directions",
                              at=_mid(seg), measured=off, limit=ANGLE_TOLERANCE_DEG))
     gate.numbers.update(segments=measured, off_grid_mm=round(odd, 1),
                         off_grid_percent=round(100.0 * odd / total, 1) if total else 0.0,
-                        arc_segments_skipped=board.stats["arc_segments_as_chords"])
+                        arc_segments_skipped=sum(seg.arc for seg in segments))
     return gate.close()
 
 
@@ -721,17 +724,21 @@ def silk(layout: Layout) -> GateResult:
 
 def diffpair(layout: Layout) -> GateResult:
     board = layout.board
+    return track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name)
+
+
+def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[int], str]) -> GateResult:
     gate = GateResult("PCB-DIFFPAIR", "the two nets of a differential pair match in length "
                       "and layers", limits={"length_mm": DIFFPAIR_LENGTH_MM})
     length: dict[str, float] = defaultdict(float)
     on: dict[str, set[int]] = defaultdict(set)
-    for seg in board.segments:
+    for seg in segments:
         length[seg.net] += seg.length
         on[seg.net].add(seg.layer)
-    names = {pad.net for pad in board.pads if pad.net} | set(length)
+    names = nets | set(length)
 
     def shown(net: str) -> str:
-        return "+".join(board.layer_name(i) for i in sorted(on[net])) or "none"
+        return "+".join(layer_name(i) for i in sorted(on[net])) or "none"
 
     pairs: dict[str, list[float]] = {}
     for name in sorted(names):

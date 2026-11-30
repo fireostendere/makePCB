@@ -14,10 +14,14 @@ dependencies = []
 [project.scripts]
 makepcb = "makepcb.run:main"
 makepcb-mcp = "makepcb.mcp_server:main"
+makepcb-live = "makepcb.live:main"
 
 [project.optional-dependencies]
 mcp = [
-    "mcp>=1.12,<2",
+    "mcp>=1.28,<2",
+]
+altium = [
+    "olefile>=0.47,<1",
 ]
 
 [dependency-groups]

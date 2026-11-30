@@ -33,6 +33,7 @@ uv run --extra mcp makepcb-mcp
 | DipTrace schematic or board XML | Existing schematic or board gates, rules and native evidence | Python |
 | KiCad `.kicad_sch` or `.kicad_pcb` | KiCad error-level ERC or DRC on the project | `kicad-cli` on PATH, tested with 9.0.2 |
 | Altium Designer `.PcbDoc`, EasyEDA Standard board JSON, EasyEDA Pro board archive | Import into a temporary KiCad project and run DRC on converted geometry | KiCad CLI and Python with matching `pcbnew` bindings |
+| Altium binary `.SchDoc`, EasyEDA Standard schematic and multi-sheet JSON | Missing and duplicate references. Altium multi-part sections are distinguished by section number | Python, plus `makepcb[altium]` for `.SchDoc` |
 | KiCad XML netlist, Protel/Altium text netlist, PADS ASCII netlist | Duplicate references, unknown components, conflicting pin assignments, optional reference connectivity comparison | Python |
 | Other CAD drivers and remote MCP tools | The same connectivity checks on inline JSON, or custom gates via an installed Python adapter | Python |
 
@@ -46,6 +47,28 @@ makepcb board.net --schematic reference.xml --offline --json
 Run these commands inside the installed environment, or prefix each with `uv run`. Keep KiCad project settings and hierarchical sheets alongside native input files. For board imports set `MAKEPCB_KICAD_PYTHON` to the absolute path to KiCad's Python executable if its bindings are outside the active Python or the system Python on Linux. Additional PCB formats depend on the importers in that KiCad installation. Use `--adapter board-import` to select the importer explicitly.
 
 KiCad XML netlists can be produced with `kicad-cli sch export netlist --format kicadxml -o reference.xml controller.kicad_sch`. In EasyEDA Standard select **File → Export NetList → Protel/Altium for PCB**. Altium schematics can supply a Protel-format netlist. Netlist checks cover exported components and pin connectivity. Pins absent from the export, placement, copper, values and original CAD rules are outside that check. Net names may change between designs if the connected groups of pins stay the same. Imported boards and netlists report `CAD-NATIVE: NOT_RUN`. Strict mode blocks on this, while `--offline` allows a partial verdict. DipTrace-specific options stay available for DipTrace inputs.
+
+### Check the open board through its CAD server
+
+Install the MCP extra and start the upstream CAD bridge as described by its provider. These commands target the currently active PCB.
+
+```sh
+uv run --extra mcp makepcb-live --profile kicad --url http://127.0.0.1:8765/mcp
+uv run --extra mcp makepcb-live --profile easyeda --stdio npx -y easyeda-live-mcp
+uv run --extra mcp makepcb-live --profile altium --stdio eda-agent
+```
+
+For HackInvent HTTP set `MAKEPCB_CAD_TOKEN` to the server's bearer token. The stdio alternative is `--stdio kicad-mcp serve --transport stdio`. To expose the same connection to an MCP host, append `--profile kicad --cad-url http://127.0.0.1:8765/mcp` to the makePCB server launch arguments below. For a subprocess use `--cad-stdio` followed by the upstream command. The host can then call `check_active_board` with no file path.
+
+| Tested adapter contract | Tools used | Scope |
+|---|---|---|
+| [HackInvent/kicad-mcp](https://github.com/HackInvent/kicad-mcp/tree/ad60d6dcf9c8a5ab11648e169a03249f3450aef5) | `list_nets`, `list_tracks`, optional `run_drc` | Routing on the open PCB. The provider runs DRC on the saved snapshot |
+| [EasyEDA-MCP](https://github.com/SrijanCherupally/EasyEDA-MCP/tree/ace37eeea92e74f3aa9acd26b7b52cea04d65e31) | `pcb_read`, `pcb_drc` | Routing on reported tracks, native DRC, shorts and unrouted connections. Provider coordinates are rounded to 0.001 mm |
+| [Altium MCP](https://github.com/LDA-AudioTech/altium-mcp-server/tree/22bb2dfaed92d2015206dbfa8e92d033318fbe2d) | `pcb_run_drc` | Native board DRC with violation counts, locations and provider verdict when available |
+
+Shared routing checks measure straight-segment angles, supply widths, differential-pair lengths and copper layers. They also run on KiCad board files and imported boards when the KiCad Python reader is installed. `ROUTE-MIN-WIDTH` applies a 0.5 mm supply default or a uniform IPC-2221 minimum for a scalar current rule such as `{"nets":{"VBUS":2.0}}`. The snapshot checks have no per-load current paths or short-neck thermal allowance. Another MCP can supply geometry through `check_routing` in millimetres. Missing native DRC evidence on this path is reported as `NOT_RUN`.
+
+For connectivity comparison, supply `--schematic reference.kicad_sch` or a supported reference netlist with a KiCad or imported PCB file. The comparison uses footprint references, numbered pads and connected groups. KiCad footprints explicitly marked board-only are excluded. Conversion can lose source-specific metadata.
 
 ### MCP configuration
 

@@ -143,21 +143,25 @@ def integrity(netlist: Netlist) -> GateResult:
     return gate.close()
 
 
+def parity(netlist: Netlist, reference: Netlist) -> GateResult:
+    gate = integrity(reference)
+    gate.id, gate.title = "NET-PARITY", "components and pin connectivity match the reference"
+    for ref in sorted(set(reference.parts) ^ set(netlist.parts)):
+        gate.add(Finding("netlist", (ref,), "component occurs in only one design"))
+
+    def groups(design: Netlist) -> set[frozenset]:
+        return {frozenset(pins) for _, pins in design.nets if len(set(pins)) > 1}
+
+    for group in groups(reference) ^ groups(netlist):
+        gate.add(Finding("netlist", tuple(f"{r}.{p}" for r, p in sorted(group)),
+                         "connected pin group occurs in only one design"))
+    return gate.close()
+
+
 def check(netlist: Netlist, reference: Netlist | None = None) -> list[GateResult]:
     results = [integrity(netlist)]
     if reference is not None:
-        gate = integrity(reference)
-        gate.id, gate.title = "NET-PARITY", "components and pin connectivity match the reference"
-        for ref in sorted(set(reference.parts) ^ set(netlist.parts)):
-            gate.add(Finding("netlist", (ref,), "component occurs in only one design"))
-
-        def groups(design: Netlist) -> set[frozenset]:
-            return {frozenset(pins) for _, pins in design.nets if len(set(pins)) > 1}
-
-        for group in groups(reference) ^ groups(netlist):
-            gate.add(Finding("netlist", tuple(f"{r}.{p}" for r, p in sorted(group)),
-                             "connected pin group occurs in only one design"))
-        results.append(gate.close())
+        results.append(parity(netlist, reference))
     results.append(not_run("CAD-NATIVE", "native design checks",
                            "netlist input contains no layout geometry or native ERC/DRC evidence"))
     return results
