@@ -267,7 +267,7 @@ class Pcb:
         self.nets[net].append(f"<Trace><Points>{body}</Points></Trace>")
 
     def pour(self, layer: int, *, net: str = "GND", poured: bool = True,
-             spoke: str = "4 spoke", fill: tuple[list[tuple[float, float, float, float]],
+             spoke: str = "4 spoke", fill: tuple[list[tuple[float, float, float, float, int]],
                                                  list[tuple[float, ...]]] | None = None) -> None:
         """fill: the copper as DipTrace saves it after pouring: boxes (x0, y0, x1, y1, island)
         hatched every 0.1 mm, and spokes (x1, y1, x2, y2, width, island)."""
