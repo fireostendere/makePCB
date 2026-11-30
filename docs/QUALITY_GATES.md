@@ -26,9 +26,8 @@ the circuit or the board from working, or from being made?
 One line per gate, then every finding. Exit 0 only when no gate FAILs and none is NOT_RUN;
 exit 1 when a gate stops the file; exit 2 when the file cannot be read. `--offline` lets
 NOT_RUN gates through and prints that it did: an offline pass is a working check, not an
-acceptance. `scripts/pcb_quality_gate.py` and the `run_quality_gate` tool take their stage
-decision from these gates: the SCH gates in the schematic stage, the PCB gates in the
-board stage.
+acceptance. The DipTrace MCP's `run_quality_gate` tool and `scripts/pcb_quality_gate.py`
+do not call these gates yet; until they do, their verdict is not a makePCB verdict.
 
 Where a limit comes from is named in the last column: **measured** (DipTrace 5.3
 behaviour seen on its own output), **file** (a value the document itself holds),
