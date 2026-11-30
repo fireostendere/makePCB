@@ -21,6 +21,7 @@ uv run pytest
 ```
 
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
+How a schematic is made (sources, circuits, symbols, drawing): [docs/DESIGN_RULES.md](docs/DESIGN_RULES.md).
 
 ## Run checks from any CAD or MCP host
 
