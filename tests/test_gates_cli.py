@@ -12,7 +12,7 @@ from gates_synthetic import (
     native_schematic_run,
 )
 
-from diptrace_mcp.gates import Finding, GateResult, blocking, main, run_gates
+from makepcb import Finding, GateResult, blocking, main, run_gates
 
 
 def test_not_run_blocks_unless_offline_and_offline_says_so(tmp_path: Path, capsys) -> None:

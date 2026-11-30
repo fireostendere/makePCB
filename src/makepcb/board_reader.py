@@ -18,11 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..xml_document import DipTraceDocument
+from .xml_load import load_root
 from .geom import Point, Shape, box_of, distance, rectangle, transform
 from .text import HEIGHT_MM_PER_PT, block_size, text_corners
 
-MAX_XML_BYTES = 128 * 1024 * 1024
 ELLIPSE_SIDES = 24  # a non-round ellipse pad becomes a polygon of this many sides
 MIRROR_ATTRIBUTES = ("Mirror", "Mirrored", "TextMirror", "Flip", "HorzFlip")
 
@@ -279,7 +278,7 @@ def _text(element: ET.Element, layer: str, owner: str, place: Any, default_pt: f
 
 
 def read_board(path: Path) -> Board:
-    root = DipTraceDocument.load(path, MAX_XML_BYTES).root
+    root = load_root(path)
     board = root.find("Board")
     if board is None:
         raise ValueError(f"{path} has no <Board>: not a DipTrace board export")

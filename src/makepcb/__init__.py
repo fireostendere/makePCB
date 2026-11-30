@@ -1,7 +1,7 @@
 """Quality gates for DipTrace schematic and board exports.
 
 ``run_gates(path)`` reads the file once and returns one ``GateResult`` per gate;
-``python -m diptrace_mcp.gates <file>`` prints them. See docs/QUALITY_GATES.md.
+``makepcb <file>`` prints them. See docs/QUALITY_GATES.md.
 """
 
 from __future__ import annotations

@@ -9,7 +9,7 @@ import gates_synthetic
 import pytest
 from gates_synthetic import SCHEMATIC_LIBRARY, Sch, base_schematic, complete_schematic
 
-from diptrace_mcp.gates import GateResult, run_gates
+from makepcb import GateResult, run_gates
 
 
 def gate(path: Path, gate_id: str, rules: Path | None = None) -> GateResult:

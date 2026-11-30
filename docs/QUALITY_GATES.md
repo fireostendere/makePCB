@@ -3,11 +3,11 @@
 The gates read one DipTrace XML export, a schematic (`.dchxml`) or a board (`.dipxml`),
 and answer per gate: PASS, FAIL, REMARK or NOT_RUN, with the numbers behind the answer and a list
 of findings (sheet or layer, objects by RefDes and net name, place in mm, measured value,
-limit). Code: `src/diptrace_mcp/gates/`. Every limit is a constant at the top of
+limit). Code: `src/makepcb/`. Every limit is a constant at the top of
 `schematic_gates.py` or `board_gates.py`.
 
 ```bash
-python -m diptrace_mcp.gates <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>] [--json] [--offline]
+makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>] [--json] [--offline]
 ```
 
 ## Two classes of gate

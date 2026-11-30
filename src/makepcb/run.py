@@ -1,6 +1,6 @@
 """Run every gate of a file's kind and print or return the results.
 
-    python -m diptrace_mcp.gates <file.dchxml|file.dipxml> [--native <folder>]
+    makepcb <file.dchxml|file.dipxml> [--native <folder>]
                                  [--rules <file.json>] [--json] [--offline]
 
 A gate either blocks or remarks. A blocking gate looks for what can stop the circuit or
@@ -19,19 +19,17 @@ import json
 import sys
 from pathlib import Path
 
-from ..errors import DipTraceMcpError
-from ..xml_document import DipTraceDocument
+from .xml_load import load_root
 from .board_gates import run_board_gates
 from .model import GateResult
 from .schematic_gates import run_schematic_gates
-from .schematic_reader import MAX_XML_BYTES
 
 
 def run_gates(
     path: Path, *, native: Path | None = None, rules: Path | None = None
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name."""
-    kind = DipTraceDocument.load(path, MAX_XML_BYTES).source_type
+    kind = load_root(path).get("Type", "")
     if kind == "DipTrace-Schematic":
         return run_schematic_gates(path, native, rules)
     if kind == "DipTrace-PCB":
@@ -46,7 +44,7 @@ def blocking(results: list[GateResult], *, offline: bool = False) -> list[GateRe
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m diptrace_mcp.gates", description=__doc__,
+    parser = argparse.ArgumentParser(prog="makepcb", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("file", type=Path, help="schematic (.dchxml) or board (.dipxml) export")
     parser.add_argument("--native", type=Path, help="folder of a native acceptance run")
@@ -59,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         results = run_gates(args.file, native=args.native, rules=args.rules)
-    except (OSError, ValueError, DipTraceMcpError) as error:
+    except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2
     stopped = blocking(results, offline=args.offline)

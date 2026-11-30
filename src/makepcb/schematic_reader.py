@@ -17,11 +17,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..xml_document import DipTraceDocument
+from .xml_load import load_root
 from .geom import Box, Point, Shape, box_of, box_union, rectangle, transform
 from .text import block_size, text_corners, text_size
 
-MAX_XML_BYTES = 128 * 1024 * 1024
 
 # Used when the file has no Schematic/Settings/Markings font size.
 DEFAULT_FONT_PT = 8.0
@@ -213,8 +212,7 @@ def _part_shapes(lib: ET.Element, place: Any, boxed: Counter[str]) -> list[Shape
 
 
 def read_schematic(path: Path) -> Schematic:
-    document = DipTraceDocument.load(path, MAX_XML_BYTES)
-    root = document.root
+    root = load_root(path)
     sch = root.find("Schematic")
     if sch is None:
         raise ValueError(f"{path} has no <Schematic>: not a DipTrace schematic export")

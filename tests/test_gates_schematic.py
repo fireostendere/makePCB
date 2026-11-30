@@ -16,8 +16,8 @@ from gates_synthetic import (
     native_schematic_run,
 )
 
-from diptrace_mcp.gates import GateResult, run_gates
-from diptrace_mcp.gates.text import text_size
+from makepcb import GateResult, run_gates
+from makepcb.text import text_size
 
 # The netlist gates have their own tests below; the drawing tests bend a toy netlist.
 NETLIST = {"SCH-NET", "SCH-DRIVE", "SCH-PADS", "SCH-RULES"}

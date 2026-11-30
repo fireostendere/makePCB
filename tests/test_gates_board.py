@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 from gates_synthetic import Pcb, base_board, native_board_run
 
-from diptrace_mcp.gates import GateResult, run_gates
-from diptrace_mcp.gates.board_gates import Layout, ipc2221_width_mm, neck_rise_c, unrouted
-from diptrace_mcp.gates.board_reader import read_board
+from makepcb import GateResult, run_gates
+from makepcb.board_gates import Layout, ipc2221_width_mm, neck_rise_c, unrouted
+from makepcb.board_reader import read_board
 
 
 def failed(path: Path, **options: Path) -> set[str]:
@@ -144,7 +144,7 @@ def test_a_rounded_land_is_read_with_its_corners_cut() -> None:
     from collections import Counter
     from xml.etree import ElementTree as ET
 
-    from diptrace_mcp.gates.board_reader import _pad_shape
+    from makepcb.board_reader import _pad_shape
 
     style = ET.fromstring('<PadStyle><MainStack Shape="Rectangle" Width="2" Height="1" '
                           'Corner="25"/></PadStyle>')
