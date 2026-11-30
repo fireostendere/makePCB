@@ -66,3 +66,11 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - Unused gates of a multi-gate IC are drawn together with their inputs tied as the datasheet
   says, next to the IC's supply section, not spread over the sheet.
 - The whole design is covered: every sheet, the overview included.
+
+## Showing a board
+
+- Before a board is exported, shown, reviewed or judged, the CAD refills its copper pours and the
+  file is saved (DipTrace: Objects > Update All Copper Pours). A saved `.dipxml` keeps its pours
+  unpoured, so a board opened raw shows bare traces; "no ground plane" read from such a picture
+  is a mistake of the viewer, not a defect of the board. PCB-POUR and PCB-NATIVE check the same
+  thing on the file.
