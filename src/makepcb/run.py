@@ -19,9 +19,11 @@ import json
 import sys
 from pathlib import Path
 
-from .xml_load import load_root
+from .xml_load import load_export
+from .board_reader import read_board
 from .board_gates import run_board_gates
 from .model import GateResult
+from .schematic_reader import read_schematic
 from .schematic_gates import run_schematic_gates
 
 
@@ -31,11 +33,12 @@ def run_gates(
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
     ``schematic`` is the board's own schematic, for PCB-NETLIST."""
-    kind = load_root(path).get("Type", "")
+    export = load_export(path)
+    kind = export.root.get("Type", "")
     if kind == "DipTrace-Schematic":
-        return run_schematic_gates(path, native, rules)
+        return run_schematic_gates(read_schematic(path, export=export), native, rules)
     if kind == "DipTrace-PCB":
-        return run_board_gates(path, native, rules, schematic)
+        return run_board_gates(read_board(path, export=export), native, rules, schematic)
     raise ValueError(f"{path} is a {kind!r} export; the gates read schematics and boards")
 
 

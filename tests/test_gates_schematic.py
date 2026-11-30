@@ -381,3 +381,11 @@ def test_native_accepts_a_joint_saved_without_its_point(tmp_path: Path) -> None:
     run = native_schematic_run(tmp_path / "native", path,
                                copy=base_schematic().write(tmp_path, "saved.dchxml"))
     assert gate(path, "SCH-NATIVE", run).status == "PASS"
+
+
+@pytest.mark.parametrize("name", ["result.json", "erc.json"])
+def test_native_rejects_non_object_evidence(tmp_path: Path, name: str) -> None:
+    path = complete_schematic().write(tmp_path)
+    folder = native_schematic_run(tmp_path / "run", path)
+    (folder / name).write_text("[]")
+    assert gate(path, "SCH-NATIVE", folder).status == "FAIL"

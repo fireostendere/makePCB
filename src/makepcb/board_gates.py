@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import heapq
 import json
 import math
@@ -786,7 +785,7 @@ def clearance(layout: Layout) -> GateResult:
             pairs += 1
             limit = need(layer, a.kind, b.kind)
             gap = distance(a.shape, b.shape)
-            if gap < limit - CLEARANCE_ROUNDING_MM:
+            if gap == 0.0 or gap < limit - CLEARANCE_ROUNDING_MM:
                 kinds["-".join(sorted((a.kind, b.kind)))] += 1
                 worst.add((where, *sorted((a.label, b.label))), Finding(
                     where, (a.label, b.label, a.net or "no net", b.net or "no net"),
@@ -842,14 +841,19 @@ def native(board: Board, folder: Path | None) -> GateResult:
              + ", ".join(NATIVE_EVIDENCE))
         return gate.close()
     # the board judged is the file the run opened or the file DipTrace saved after its DRC
-    digest = hashlib.sha256(board.path.read_bytes()).hexdigest()
+    digest = board.source_sha256
     if digest not in (result.get("source_sha256"), result.get("project_sha256_before"),
                       result.get("output_xml_sha256")):
         fail("the run was made on another file: its recorded SHA-256 does not match")
     if result.get("completed") is not True:
         fail("the run did not complete")
+    records = result.get("native_steps", [])
+    if not isinstance(records, list):
+        fail("native_steps must be a list")
+        return gate.close()
     steps = [str(step.get("name") or step.get("step") or "")
-             for step in result.get("native_steps", []) if isinstance(step, dict)]
+             for step in records if isinstance(step, dict)
+             and step.get("status", "completed") == "completed"]
     if not any("refill" in step or "Update All Copper Pours" in step for step in steps):
         fail("the run has no copper pour refill step")
     # The run names its DRC "pass" when it can read DipTrace's message. That message is drawn,
@@ -862,7 +866,7 @@ def native(board: Board, folder: Path | None) -> GateResult:
         fail(f"DipTrace's DRC left {listed} error(s) in the board it saved")
     elif status != "pass" and not (status == "review_required" and saved):
         fail(f"DipTrace DRC is '{status}', required 'pass'")
-    gate.numbers.update(drc=status, steps=len(steps), evidence=found[0].name,
+    gate.numbers.update(drc=status, steps=len(records), evidence=found[0].name,
                         errors_in_the_saved_board=listed if saved else None)
     return gate.close()
 
@@ -1029,10 +1033,10 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
 
 
 def run_board_gates(
-    path: Path, native_folder: Path | None = None, rules: Path | None = None,
+    path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None,
 ) -> list[GateResult]:
-    board = read_board(path)
+    board = path if isinstance(path, Board) else read_board(path)
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
             stitch(layout), silk(layout), diffpair(layout), clearance(layout), fab(board),

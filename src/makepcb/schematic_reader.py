@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .xml_load import load_root
+from .xml_load import Export, load_export
 from .geom import Box, Point, Shape, box_of, box_union, rectangle, transform
 from .text import block_size, text_corners, text_size
 
@@ -164,6 +164,7 @@ class Sheet:
 @dataclass
 class Schematic:
     path: Path
+    source_sha256: str
     sheets: dict[str, Sheet]
     parts: dict[str, Part]
     nets: list[Net]
@@ -211,8 +212,10 @@ def _part_shapes(lib: ET.Element, place: Any, boxed: Counter[str]) -> list[Shape
     return shapes
 
 
-def read_schematic(path: Path) -> Schematic:
-    root = load_root(path)
+def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
+    if export is None:
+        export = load_export(path)
+    root = export.root
     sch = root.find("Schematic")
     if sch is None:
         raise ValueError(f"{path} has no <Schematic>: not a DipTrace schematic export")
@@ -387,7 +390,7 @@ def read_schematic(path: Path) -> Schematic:
         pin_numbers_not_modelled=hidden_numbers,
     )
     return Schematic(
-        path=path, sheets=sheets, parts=parts, nets=nets, notes=notes, lines=strokes,
+        path=path, source_sha256=export.sha256, sheets=sheets, parts=parts, nets=nets, notes=notes, lines=strokes,
         frames=frames,
         supply_names=_template(erc, "VCCTemplate"), ground_names=_template(erc, "GNDTemplate"),
         stats=stats,

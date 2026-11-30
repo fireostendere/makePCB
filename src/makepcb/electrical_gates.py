@@ -213,8 +213,9 @@ def pads(sch: Schematic, rules_file: Path | None = None) -> GateResult:
 
 def _norm(value: str) -> str:
     """'5.1 kΩ', '5k1', '5.1K' and '5.1k' are the same value; so are '100n' and '100nF'."""
-    text = value.strip().lower().replace(" ", "").replace("ω", "").replace("ohm", "")
-    text = re.sub(r"^(\d+)([rkmunp])(\d+)$", r"\1.\3\2", text)  # 5k1 -> 5.1k
+    value = re.sub(r"(?<=\d)\s*M(?=\d|Ω|[oO]hm|$)", "meg", value.strip())
+    text = value.lower().replace(" ", "").replace("ω", "").replace("ohm", "")
+    text = re.sub(r"^(\d+)(meg|[rkmunp])(\d+)$", r"\1.\3\2", text)  # 5k1 -> 5.1k
     return re.sub(r"(f|h|r)$", "", text) if re.search(r"\d", text) else text
 
 
@@ -252,6 +253,9 @@ def rules(sch: Schematic, path: Path | None) -> GateResult:
         return not_run("SCH-RULES", title, f"{path.name} has no 'schematic' list")
     on_net = _real_pins(sch)
     for number, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            gate.add(Finding("rules", (f"rule {number}",), "expected an object"))
+            continue
         why = str(entry.get("why") or "")
         if "pin" in entry:
             found = _find_pin(sch, str(entry["pin"]))
@@ -267,7 +271,12 @@ def rules(sch: Schematic, path: Path | None) -> GateResult:
                                      f"is on {pin.net or 'no net'}, the contract says "
                                      f"{wanted or 'not connected'}. {why}", at=pin.tip))
         elif "between" in entry:
-            a, b = entry["between"]
+            ends = entry["between"]
+            if not (isinstance(ends, list) and len(ends) == 2
+                    and all(isinstance(name, str) and name for name in ends) and ends[0] != ends[1]):
+                gate.add(Finding("rules", (f"rule {number}",), "between needs two distinct net names"))
+                continue
+            a, b = ends
             for name in (a, b):
                 if name not in on_net:
                     gate.add(Finding("rules", (name,), f"rule {number}: no such net. {why}"))
@@ -277,6 +286,10 @@ def rules(sch: Schematic, path: Path | None) -> GateResult:
                             if id(pin.part) in other and len(pin.part.pins) == 2
                             and (value is None or _same_value(str(value), pin.part.value))})
             low, high = entry.get("min", 1), entry.get("max")
+            if type(low) is not int or low < 0 or (high is not None and
+                    (type(high) is not int or high < low)):
+                gate.add(Finding("rules", (f"rule {number}",), "invalid min/max part count"))
+                continue
             if len(parts) < low or (high is not None and len(parts) > high):
                 span: Any = f"at least {low}" if high is None else f"{low} to {high}"
                 gate.add(Finding("rules", (a, b, *parts[:6]),

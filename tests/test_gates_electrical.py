@@ -242,3 +242,18 @@ def test_a_wire_end_on_a_foreign_wire_is_a_contact_and_a_crossing_is_not(tmp_pat
     assert result.status == "FAIL" and result.blocks
     assert sorted(result.findings[0].objects) == ["wire GND #2", "wire MID #0"]
     assert result.findings[0].measured == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("entry", [None, {"between": ["MID"]}, {"between": ["MID", []]},
+                                    {"between": ["MID", "+5V"], "min": "one"}])
+def test_invalid_contract_entries_are_findings(tmp_path: Path, entry) -> None:
+    path = complete_schematic().write(tmp_path)
+    assert gate(path, "SCH-RULES", _rules(tmp_path, entry)).status == "FAIL"
+
+
+@pytest.mark.parametrize(("wanted", "status"), [("1mΩ", "FAIL"), ("1MΩ", "PASS")])
+def test_megaohms_and_milliohms_are_distinct(tmp_path: Path, wanted, status) -> None:
+    sch = Sch()
+    sch.part("R1", "TwoPin", (0, 0), ["A", "B"], value="1M")
+    rules = _rules(tmp_path, {"part": "R1", "value": wanted})
+    assert gate(sch.write(tmp_path), "SCH-RULES", rules).status == status
