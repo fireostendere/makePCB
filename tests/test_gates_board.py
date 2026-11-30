@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
-from gates_synthetic import Pcb, base_board, native_board_run
+from gates_synthetic import Pcb, base_board, board_schematic, native_board_run
 
 from makepcb import GateResult, run_gates
 from makepcb.board_gates import Layout, ipc2221_width_mm, neck_rise_c, unrouted
@@ -30,10 +30,11 @@ def messages(result: GateResult) -> str:
 
 def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
     path = base_board().write(tmp_path)
-    results = run_gates(path, native=native_board_run(tmp_path / "native", path))
+    results = run_gates(path, native=native_board_run(tmp_path / "native", path),
+                        schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-CLEARANCE", "PCB-NATIVE"]
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-CLEARANCE", "PCB-FAB", "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 

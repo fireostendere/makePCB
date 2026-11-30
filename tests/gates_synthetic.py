@@ -231,6 +231,8 @@ class Pcb:
         self.ratlines = ""
         self.design_errors: int | None = None  # a number: DipTrace ran its DRC and saved this many
         self.clearance = 0.2
+        # DRC/LaySizes as DipTrace writes it; None: the file holds none
+        self.sizes: str | None = 'MinTrace="0.15" MinDrill="0.2" MinRing="0.1"'
 
     def _net(self, name: str) -> int:
         self.nets.setdefault(name, [])
@@ -239,13 +241,13 @@ class Pcb:
     def comp(self, refdes: str, pattern: str, at: tuple[float, float],
              nets: dict[int, str], *, angle: float = 0.0, side: str = "Top",
              silk: tuple[float, float] | None = (0.0, 2.0), font: float = 3.0,
-             mark: str = 'Align="Position" Angle="0"') -> None:
+             mark: str = 'Align="Position" Angle="0"', value: str = "") -> None:
         pads = "".join(f'<Pad Id="{pad}" NetId="{self._net(net)}"/>' for pad, net in nets.items())
         x, y = silk or (0.0, 0.0)
         self.components.append(
             f'<Component Id="{len(self.components)}" PatternStyle="{pattern}" X="{at[0]}" '
             f'Y="{at[1]}" Angle="{angle}" Side="{side}" MarkingFontSizeFloat="{font}" '
-            f'CustomMarkingFont="Y"><RefDes>{refdes}</RefDes><Pads>{pads}</Pads><RefDesMarking>'
+            f'CustomMarkingFont="Y"><RefDes>{refdes}</RefDes><Value>{value}</Value><Pads>{pads}</Pads><RefDesMarking>'
             f'<Silk Show="{"Show" if silk else "Hide"}" Horz="Center" Vert="Center" X="{x}" '
             f'Y="{y}" {mark}/></RefDesMarking></Component>')
 
@@ -293,6 +295,8 @@ class Pcb:
             if self.design_errors else ""
         rule = (f'TraceToTrace="{self.clearance}" TraceToPad="{self.clearance}" '
                 f'TraceToSmd="{self.clearance}" TraceToVia="{self.clearance}"')
+        sizes = "" if self.sizes is None else \
+            f'<LaySizes><LaySize Lay="0" {self.sizes}/></LaySizes>'
         return (
             f'<Source Type="DipTrace-PCB" Version="5.3.0.3" Units="mm">{BOARD_LIBRARY}<Board>'
             f'<BoardOutline><Points><Point X="0" Y="0"/><Point X="{w}" Y="0"/>'
@@ -300,7 +304,7 @@ class Pcb:
             '<CopperLayers><Lay Id="0"><Name>Top</Name></Lay><Lay Id="1"><Name>Bottom</Name>'
             '</Lay></CopperLayers><ViaStyles><ViaStyle Id="0" Size="0.6" HoleSize="0.3"/>'
             f'</ViaStyles><DRC><LayClearances><LayClearance Lay="0" {rule}/>'
-            f'<LayClearance Lay="1" {rule}/></LayClearances>{done}</DRC>'
+            f'<LayClearance Lay="1" {rule}/></LayClearances>{sizes}{done}</DRC>'
             f'<Components>{"".join(self.components)}</Components>'
             f"{errors}<Ratlines>{self.ratlines}</Ratlines><Nets>{nets}</Nets>"
             f'<CopperPours>{"".join(self.pours)}</CopperPours>'
@@ -335,6 +339,15 @@ def base_board(*, supply_width: float = 0.5, supply_bend: tuple[float, float] = 
     pcb.pour(0, poured=poured, spoke=spoke)
     pcb.pour(1, poured=poured, spoke=spoke)
     return pcb
+
+
+def board_schematic() -> Sch:
+    """The schematic of the base board: J1 (+5V, GND), R1 (+5V, SIG), R2 (SIG, GND)."""
+    sch = Sch()
+    sch.part("J1", "TwoPin", (0, 0), ["+5V", "GND"])
+    sch.part("R1", "TwoPin", (20, 0), ["+5V", "SIG"])
+    sch.part("R2", "TwoPin", (40, 0), ["SIG", "GND"])
+    return sch
 
 
 def native_board_run(folder: Path, source: Path, *, drc: str = "pass",

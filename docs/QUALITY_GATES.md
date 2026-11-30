@@ -7,7 +7,8 @@ limit). Code: `src/makepcb/`. Every limit is a constant at the top of
 `schematic_gates.py` or `board_gates.py`.
 
 ```bash
-makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>] [--json] [--offline]
+makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
+        [--schematic <file.dchxml>] [--json] [--offline]
 ```
 
 ## Two classes of gate
@@ -19,7 +20,7 @@ the circuit or the board from working, or from being made?
   conductors in contact, at copper. A finding is a FAIL and stops the stage.
 - Remarking gates look at how the drawing reads: labels, spacing, the look of wires and
   traces. A finding is a REMARK: printed, counted, in the report, never a reason to stop.
-  They are named in one place, `REMARK_GATES` in `gates/model.py`: SCH-CROSSING,
+  They are named in one place, `REMARK_GATES` in `model.py`: SCH-CROSSING,
   SCH-CLEARANCE, SCH-TEXT, SCH-LABEL-OWNER, SCH-POWER-UP, SCH-LOCAL, SCH-PAGE, PCB-ANGLES,
   PCB-SILK.
 
@@ -40,7 +41,7 @@ The first seven block, the rest remark.
 
 | Gate | What it measures | Limit | Source |
 |---|---|---|---|
-| SCH-NET | Every pin of a part is on a net or marked not connected, never both. No net ends on a single pin of a part, and no net has ports only (a port is a name, not a load). The net a part names for a pin is the net that lists the pin. | | file |
+| SCH-NET | Every pin of a part is on a net or marked not connected, never both. No net ends on a single pin of a part, and no net has ports only (a port is a name, not a load). The net a part names for a pin is the net that lists the pin. No two parts share a RefDes: sections of one multi-section component do, but two components, or one section placed twice, do not, since the board and the BOM hold one part per name. | | file |
 | SCH-DRIVE | By the pin types of the library symbols: a net with two or more pins that are all `Input` has nothing to set its level; a net with more than one `Output` pin has outputs driving each other. Other types (passive, power, bidirectional, open, three-state) are not judged. | | file |
 | SCH-PADS | Every part has a footprint with pads. Every pin points at a pad the footprint has. No pad of a part carries pins of different nets. Every pad has a pin, so that it can be connected (all sections of a multi-section component counted). No footprint is a mirror image: the pads with whole numbers, taken in order, run counter-clockwise with Y up. A row of pads or a zigzag header encloses no area and is not judged. | ring covers 20 % of the pads' bounding box | measured: all 17 footprints with three or more pads in DipTrace 5.3's own "IC Logic Comparators" library run counter-clockwise |
 | SCH-RULES | The project's electrical contract, the `schematic` list of the rules file: what the data sheets demand of this design, checked on every run. Without a rules file the gate is NOT_RUN, which blocks. | | the project's contract |
@@ -73,6 +74,8 @@ about 0.28 mm high per point, so a 9 pt label of 8 characters is about 17 mm wid
 | PCB-SILK | Silk texts: not mirrored on the top side, not turned to read upside down (between 90 and 270 degrees), high enough, not on a pad, via or hole, not on each other, inside the outline. Lines drawn on a silk layer of the board are checked against pads, vias, holes and the outline as well. | 0.8 mm high; the document's `SilkClearance`, else 0 | house; text height from the font model above |
 | PCB-DIFFPAIR | Nets that pair by name, `..._DP`/`..._DM` or `...D+`/`...D-`: trace lengths and the set of layers. | 1.5 mm | house |
 | PCB-CLEARANCE | Gap between a trace or via and a trace, via or pad of another net on the same layer, and between a trace or via and the board outline. A gap within 0.0005 mm of the rule is rounding of the file's four decimals, not a finding. Pad to pad is the footprint's own geometry and is not judged. | the document's `DRC/LayClearances` value for the pair, else `TraceToTrace`, else the net-class clearance; the outline takes `TraceToTrace` | file. NOT_RUN when the file holds no clearance. |
+| PCB-FAB | Every trace segment is at least the minimum width of its layer; every hole (vias, through-hole pads, footprint holes) at least the minimum drill; every hole's annular ring (from the hole's centre to the nearest edge of its land, minus the hole's radius) at least the minimum ring. Drill and ring take the strictest layer. A value within 0.0005 mm of the limit is file rounding. Does not judge current (PCB-WIDTH) or gaps (PCB-CLEARANCE). Note that DipTrace's own DRC skips these sizes when the board has `CheckSize="N"`. | `DRC/LaySizes/LaySize` `MinTrace`, `MinDrill`, `MinRing` (per layer, or one set with `DRC AllLayers="Y"`) | file. NOT_RUN when the file holds no `LaySizes`. |
+| PCB-NETLIST | The board against its schematic (`--schematic`). Every part of the schematic is on the board (a part the rules file names under `no_footprint` is schematic-only by decision); a board part with connected pads is in the schematic (an unconnected one, a fiducial or mounting hole, is only counted); values are equal; no two board components share a RefDes. Connections are compared as groups of pads, each pad by RefDes and pad number (the schematic pin's pad through its footprint): every group the schematic joins is joined exactly so on the board, and the board joins no pads the schematic leaves apart. Net names are not compared: a renamed net is the same circuit and is only counted (`renamed_nets`). A net that joins fewer than two pads joins nothing and is left out. | | file. NOT_RUN without `--schematic`. |
 | PCB-NATIVE | The evidence of `python -m diptrace_mcp.pcb_native_acceptance run` in the given folder (`result.json`, `evidence.json` or `*.native-evidence.json`): the run is complete, was made on this file (the file it opened, or the file DipTrace saved after its DRC) and has a pour refill step. The DRC: `drc_status` `pass`; or, when the run could not read DipTrace's drawn message (`review_required`) and the file judged is the one DipTrace saved, that file's own record of the DRC, `DRC/DRCDone` `Y` and no `DesignErrors`. Errors listed in the saved board fail the gate whatever the run says. | | measured |
 
 ## Rules file

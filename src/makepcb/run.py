@@ -1,7 +1,7 @@
 """Run every gate of a file's kind and print or return the results.
 
-    makepcb <file.dchxml|file.dipxml> [--native <folder>]
-                                 [--rules <file.json>] [--json] [--offline]
+    makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
+            [--schematic <file.dchxml>] [--json] [--offline]
 
 A gate either blocks or remarks. A blocking gate looks for what can stop the circuit or
 the board from working; its finding is a FAIL. A remarking gate looks at how the drawing
@@ -26,14 +26,16 @@ from .schematic_gates import run_schematic_gates
 
 
 def run_gates(
-    path: Path, *, native: Path | None = None, rules: Path | None = None
+    path: Path, *, native: Path | None = None, rules: Path | None = None,
+    schematic: Path | None = None,
 ) -> list[GateResult]:
-    """All gates for one export; the kind comes from the file, not from its name."""
+    """All gates for one export; the kind comes from the file, not from its name.
+    ``schematic`` is the board's own schematic, for PCB-NETLIST."""
     kind = load_root(path).get("Type", "")
     if kind == "DipTrace-Schematic":
         return run_schematic_gates(path, native, rules)
     if kind == "DipTrace-PCB":
-        return run_board_gates(path, native, rules)
+        return run_board_gates(path, native, rules, schematic)
     raise ValueError(f"{path} is a {kind!r} export; the gates read schematics and boards")
 
 
@@ -51,12 +53,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rules", type=Path,
                         help="JSON of the project: the 'schematic' contract for SCH-RULES, "
                         "the 'nets' currents for PCB-WIDTH")
+    parser.add_argument("--schematic", type=Path,
+                        help="the board's schematic (.dchxml), for PCB-NETLIST")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--offline", action="store_true",
                         help="let NOT_RUN gates pass; the result is then not an acceptance")
     args = parser.parse_args(argv)
     try:
-        results = run_gates(args.file, native=args.native, rules=args.rules)
+        results = run_gates(args.file, native=args.native, rules=args.rules,
+                            schematic=args.schematic)
     except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2

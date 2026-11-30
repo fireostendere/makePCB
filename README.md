@@ -10,7 +10,8 @@ Today the gates read DipTrace XML exports (`.dchxml`, `.dipxml`). The CAD driver
 (for example the DipTrace MCP server) call this package; it depends on none of them.
 
 ```
-uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>] [--json] [--offline]
+uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
+               [--schematic <file.dchxml>] [--json] [--offline]
 uv run pytest
 ```
 

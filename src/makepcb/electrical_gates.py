@@ -43,7 +43,7 @@ def _real_pins(sch: Schematic) -> dict[str, list[Pin]]:
 
 def net(sch: Schematic) -> GateResult:
     gate = GateResult("SCH-NET", "every pin is on a net that goes somewhere, or is marked "
-                      "not connected")
+                      "not connected, and no two parts share a RefDes")
     on_net = _real_pins(sch)
     listed = {(part, index): item.name for item in sch.nets for part, index in item.pins}
     checked = 0
@@ -63,6 +63,18 @@ def net(sch: Schematic) -> GateResult:
             if pin.net is not None and pin.not_connected:
                 gate.add(Finding(_where(pin), (pin.label, pin.net),
                                  "pin is marked not connected but is on a net", at=pin.tip))
+    sections: dict[str, list[Part]] = defaultdict(list)
+    for part in sch.parts.values():
+        if not part.port:
+            sections[part.refdes].append(part)
+    for refdes, found in sorted(sections.items()):
+        # sections of one component share its RefDes; a second component or a repeated
+        # section does not: the board and the BOM can hold only one part of that name
+        kinds = {(p.style, p.section) for p in found}
+        if len({p.style for p in found}) > 1 or len(kinds) < len(found):
+            gate.add(Finding(f"sheet {found[0].sheet}", (refdes,),
+                             f"{len(found)} parts carry this RefDes", at=found[0].at,
+                             measured=float(len(found))))
     for item in sch.nets:
         pins = on_net.get(item.name, [])
         ports = [sch.parts[p] for p, _ in item.pins if p in sch.parts and sch.parts[p].port]

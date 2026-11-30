@@ -68,7 +68,7 @@ def test_a_failing_gate_fails_offline_too_and_prints_its_findings(tmp_path: Path
     assert lines[2].startswith("FAIL    PCB-WIDTH")
     assert "PCB-WIDTH: Top: +5V, trace +5V #0: 2 segment(s), 10.3 mm, are narrower than " \
         "0.50 mm (house default for a supply net) at (1.73, 7.50) [0.250, limit 0.5]" in lines
-    assert lines[-2] == "FAIL: 10 gates, 1 failed, 0 with remarks, 1 not run"
+    assert lines[-2] == "FAIL: 12 gates, 1 failed, 0 with remarks, 2 not run"
 
 
 def test_json_output_and_the_rules_option(tmp_path: Path, capsys) -> None:
@@ -78,7 +78,7 @@ def test_json_output_and_the_rules_option(tmp_path: Path, capsys) -> None:
     assert main([str(path), "--rules", str(rules), "--json", "--offline"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert (report["verdict"], report["offline"], report["not_run"]) == (
-        "FAIL", True, ["PCB-NATIVE"])
+        "FAIL", True, ["PCB-NETLIST", "PCB-NATIVE"])
     width = next(g for g in report["gates"] if g["id"] == "PCB-WIDTH")
     assert width["status"] == "FAIL" and width["limits"]["source"] == "IPC-2221"
     assert width["findings"][0]["objects"] == ["+5V", "trace +5V #0"]

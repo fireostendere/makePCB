@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .board_reader import Board, Pad, Segment, read_board
+from .electrical_gates import _rules_data
 from .geom import (
     Grid,
     Point,
@@ -22,9 +23,11 @@ from .geom import (
     distance,
     nearest_point,
     point_in_polygon,
+    point_segment_distance,
     polygon_area,
 )
 from .model import Finding, GateResult, not_run
+from .schematic_reader import read_schematic
 from .text import GROUND_NAME, SUPPLY_NAME
 
 # PCB-UNROUTED
@@ -864,11 +867,141 @@ def native(board: Board, folder: Path | None) -> GateResult:
     return gate.close()
 
 
+def _ring(pad: Pad) -> float:
+    """Copper between the hole and the nearest edge of the land around it."""
+    land = pad.shape
+    if land.filled:
+        edge = min(point_segment_distance(pad.at, a, b) for a, b in land.edges())
+        edge = edge if land.contains(pad.at) else -edge
+    else:
+        edge = land.radius - point_segment_distance(pad.at, land.points[0], land.points[-1])
+    return edge - pad.hole / 2.0
+
+
+def fab(board: Board) -> GateResult:
+    """The board's own DRC/LaySizes: what its maker can etch and drill."""
+    gate = GateResult("PCB-FAB", "traces, drills and annular rings are within the "
+                      "manufacturing minimums the board holds")
+    if not board.sizes:
+        return not_run(gate.id, gate.title, "the file holds no DRC/LaySizes")
+
+    def strictest(key: str) -> float | None:
+        values = [item[key] for item in board.sizes.values() if key in item]
+        return max(values) if values else None
+
+    min_drill, min_ring = strictest("MinDrill"), strictest("MinRing")
+    short: Counter[str] = Counter()
+    for seg in board.segments:
+        limit = (board.sizes.get(seg.layer) or board.sizes.get(None) or {}).get("MinTrace")
+        if limit is not None and seg.width < limit - CLEARANCE_ROUNDING_MM:
+            short["trace"] += 1
+            gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
+                             "trace is narrower than the board's MinTrace", at=seg.a,
+                             measured=seg.width, limit=limit))
+    drills = [(at, size, owner) for at, size, owner in board.holes]
+    drills += [(pad.at, pad.hole, pad.label) for pad in board.pads if pad.via and pad.hole > 0]
+    for at, size, owner in drills:
+        if min_drill is not None and size < min_drill - CLEARANCE_ROUNDING_MM:
+            short["drill"] += 1
+            gate.add(Finding("board", (owner,), "hole is smaller than the board's MinDrill",
+                             at=at, measured=size, limit=min_drill))
+    ringed = [pad for pad in board.pads if pad.hole > 0]
+    for pad in ringed:
+        ring = _ring(pad)
+        if min_ring is not None and ring < min_ring - CLEARANCE_ROUNDING_MM:
+            short["ring"] += 1
+            gate.add(Finding("board", (pad.label,), "annular ring is below the board's MinRing",
+                             at=pad.at, measured=ring, limit=min_ring))
+    gate.limits.update(min_trace={str(k): v.get("MinTrace") for k, v in board.sizes.items()},
+                       min_drill=min_drill, min_ring=min_ring)
+    gate.numbers.update(segments=len(board.segments), holes=len(drills), rings=len(ringed),
+                        vias_without_style=sum(p.via and p.hole <= 0 for p in board.pads),
+                        **dict(short))
+    return gate.close()
+
+
+def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> GateResult:
+    """The board against its schematic: parts, values, and which pads are joined.
+
+    Nets are compared by the pads they join, never by name: a renamed net is the same
+    circuit. A net that joins fewer than two pads joins nothing and is left out.
+    """
+    gate = GateResult("PCB-NETLIST", "the board has the schematic's parts, values and "
+                      "connections")
+    if schematic is None:
+        return not_run(gate.id, gate.title, "no schematic given (--schematic)")
+    sch = read_schematic(schematic)
+    drawn_only = {str(name) for name in _rules_data(rules).get("no_footprint") or []}
+    sch_values: dict[str, str] = {}
+    sch_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for part in sch.parts.values():
+        if part.port or part.refdes in drawn_only:
+            continue
+        sch_values.setdefault(part.refdes, part.value)
+        sections = [p for p in sch.parts.values() if p.refdes == part.refdes and not p.port]
+        pattern = next((sch.patterns[p.pattern][1] for p in sections
+                        if p.pattern in sch.patterns), {})
+        for pin in part.pins:
+            if pin.net:
+                sch_nets[pin.net].add((part.refdes, pattern.get(pin.pad) or pin.number))
+    board_values = dict(board.parts)
+    for refdes, count in sorted(Counter(r for r, _ in board.parts).items()):
+        if count > 1:
+            gate.add(Finding("board", (refdes,), f"{count} components carry this RefDes",
+                             measured=float(count)))
+    for refdes in sorted(set(sch_values) - set(board_values)):
+        gate.add(Finding("board", (refdes,), "part of the schematic is missing on the board"))
+    board_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for pad in board.pads:
+        if not pad.via and pad.net:
+            board_nets[pad.net].add((pad.owner, pad.number))
+    netted = {owner for pads in board_nets.values() for owner, _ in pads}
+    board_only = sorted(set(board_values) - set(sch_values))
+    for refdes in board_only:
+        if refdes in netted:  # an unconnected fiducial or mounting hole is no circuit
+            gate.add(Finding("board", (refdes,), "board part with connected pads is not in "
+                             "the schematic"))
+    for refdes in sorted(set(sch_values) & set(board_values)):
+        if sch_values[refdes].strip() != board_values[refdes].strip():
+            gate.add(Finding("board", (refdes,), f"value is {board_values[refdes]!r} on the "
+                             f"board, {sch_values[refdes]!r} in the schematic"))
+    both = set(sch_values) & set(board_values)
+
+    def groups(nets: dict[str, set[tuple[str, str]]]) -> dict[frozenset[tuple[str, str]], str]:
+        kept = {name: frozenset(p for p in pads if p[0] in both) for name, pads in nets.items()}
+        return {pads: name for name, pads in sorted(kept.items()) if len(pads) > 1}
+
+    sch_groups, board_groups = groups(sch_nets), groups(board_nets)
+    board_net_of = {pad: name for pads, name in board_groups.items() for pad in pads}
+    sch_net_of = {pad: name for pads, name in sch_groups.items() for pad in pads}
+
+    def show(pads: frozenset[tuple[str, str]], net_of: dict[tuple[str, str], str]) -> str:
+        return "; ".join(f"{r}.{n}->{net_of.get((r, n), 'no net')}" for r, n in sorted(pads)[:8])
+
+    for pads, name in sch_groups.items():
+        if pads not in board_groups:
+            gate.add(Finding("board", (name,), "the board joins these pads differently: "
+                             + show(pads, board_net_of), measured=float(len(pads))))
+    for pads, name in board_groups.items():
+        if pads not in sch_groups and not any(pad in sch_net_of for pad in pads):
+            gate.add(Finding("board", (name,), "the board joins pads the schematic leaves "
+                             "unconnected: " + show(pads, sch_net_of),
+                             measured=float(len(pads))))
+    gate.numbers.update(
+        schematic_parts=len(sch_values), board_parts=len(board_values),
+        board_only_unconnected=sum(r not in netted for r in board_only),
+        schematic_nets=len(sch_groups), board_nets=len(board_groups),
+        renamed_nets=sum(board_groups[p] != n for p, n in sch_groups.items() if p in board_groups),
+        schematic_only_by_decision=sorted(drawn_only))
+    return gate.close()
+
+
 def run_board_gates(
-    path: Path, native_folder: Path | None = None, rules: Path | None = None
+    path: Path, native_folder: Path | None = None, rules: Path | None = None,
+    schematic: Path | None = None,
 ) -> list[GateResult]:
     board = read_board(path)
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
-            stitch(layout), silk(layout), diffpair(layout), clearance(layout),
-            native(board, native_folder)]
+            stitch(layout), silk(layout), diffpair(layout), clearance(layout), fab(board),
+            netlist(board, schematic, rules), native(board, native_folder)]

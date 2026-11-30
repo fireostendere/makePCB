@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +201,8 @@ class Board:
     silk_clearance: float | None
     class_clearance: float | None
     stats: dict[str, Any]
+    sizes: dict[int | None, dict[str, float]] = field(default_factory=dict)  # DRC/LaySizes
+    parts: list[tuple[str, str]] = field(default_factory=list)  # (RefDes, Value), no vias
 
     def layer_name(self, layer: int) -> str:
         return self.layer_names.get(layer) or f"layer {layer}"
@@ -306,6 +308,7 @@ def read_board(path: Path) -> Board:
     texts: list[BoardText] = []
     strokes: list[tuple[str, Shape, str]] = []
     bottom = components = 0
+    parts: list[tuple[str, str]] = []
 
     def via(net: str | None, at: Point, style: str | None) -> Pad:
         size, hole = via_styles.get(style or "", (0.0, 0.0))
@@ -320,6 +323,7 @@ def read_board(path: Path) -> Board:
             continue
         components += 1
         refdes = comp.findtext("RefDes") or f"component {comp.get('Id')}"
+        parts.append((refdes, comp.findtext("Value") or ""))
         pattern = patterns.get(comp.get("PatternStyle") or "")
         under = comp.get("Side") == "Bottom"
         bottom += under
@@ -441,13 +445,8 @@ def read_board(path: Path) -> Board:
     outline = tuple(_points(outline_el)) if outline_el is not None else ()
     curved = sum(p.get("Arc") == "Y" for p in board.findall("BoardOutline/Points/Point"))
     drc = board.find("DRC")
-    clearances: dict[int | None, dict[str, float]] = {}
-    for item in drc.findall("LayClearances/LayClearance") if drc is not None else []:
-        values = {k: float(v) for k, v in item.attrib.items() if k != "Lay" and _number(v)}
-        values.update({c.tag: float(c.text or "") for c in item.findall("ClearanceDetails/*")
-                       if _number(c.text)})
-        key = None if drc is not None and drc.get("AllLayers") == "Y" else int(item.get("Lay") or 0)
-        clearances[key] = values
+    clearances = _per_layer(drc, "LayClearances/LayClearance")
+    sizes = _per_layer(drc, "LaySizes/LaySize")
     class_values = [_f(c, "Clearance") for c in board.findall("NetClasses/NetClass//*[@Clearance]")]
     class_values += [_f(c, "Clearance") for c in board.findall("NetClasses/NetClass[@Clearance]")]
     ratlines = board.find("Ratlines")
@@ -471,7 +470,20 @@ def read_board(path: Path) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
+        sizes=sizes, parts=parts,
     )
+
+
+def _per_layer(drc: ET.Element | None, path: str) -> dict[int | None, dict[str, float]]:
+    """DRC values per copper layer; key None when the DRC applies one set to all layers."""
+    found: dict[int | None, dict[str, float]] = {}
+    for item in drc.findall(path) if drc is not None else []:
+        values = {k: float(v) for k, v in item.attrib.items() if k != "Lay" and _number(v)}
+        values.update({c.tag: float(c.text or "") for c in item.findall("ClearanceDetails/*")
+                       if _number(c.text)})
+        key = None if drc is not None and drc.get("AllLayers") == "Y" else int(item.get("Lay") or 0)
+        found[key] = values
+    return found
 
 
 def _number(raw: str | None) -> bool:
