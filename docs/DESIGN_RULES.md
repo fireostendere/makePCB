@@ -38,13 +38,31 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   datasheet figure. Signals flow left to right, positive rails at the top, GND at the bottom.
 - Short local connections are wires. A net port (label) is for a signal that leaves the block or
   the sheet, not a replacement for a wire to the part next door.
-- Every decoupling capacitor stands at the supply pin it serves, rail symbol above, GND below.
+- Every decoupling capacitor is **wired** to the supply pin it serves: the supply runs from the
+  pin at the pin's own height, the capacitor hangs from that line to GND. A capacitor drawn apart
+  with a rail symbol of its own does not read as belonging to the IC.
 - A pull-up or pull-down resistor stands at its own pin with its own rail or GND symbol. No
   "staircases": resistors are not chained along a shared rail wire that wanders between pins.
+- **Ground symbols always point down, supply symbols always point up**, never sideways. A pin
+  that points sideways gets a short stub and the symbol stands upright at its end. When a
+  labelled neighbour below blocks the drop, the wire goes out past the obstacle and then straight
+  down (a top pin may hook up and hang its ground from there). Inside a dense column of net
+  labels on a large IC, the supply pin takes a net label in the column's own style instead.
+- **Grounds of one block stand on one level**: symbols side by side drop to the same height, so
+  the block is symmetric.
+- A supply symbol that feeds several parts on one bus stands **in the middle of the bus**, so one
+  source visibly feeds many; not at one end.
+- No loops and no wires wandering up and down around an IC: a support part stands right at its
+  pins (a resistor between two adjacent pins stands upright beside them), outputs run straight
+  to the right, inputs come straight from the left.
+- **Blocks keep visible space between them**; two functional blocks must never read as one.
+- A USB-C receptacle ties its GND pins and its shield on one frame around the body, with one
+  ground symbol; the signal pins carry their net names outside the body.
 - All connectors of one kind face the same way, pins toward the circuit; pin names and numbers
   are readable, never drawn inside other graphics.
 - No text overlaps a line, a symbol or another text. Values and references sit beside their
-  part, horizontal.
+  part, horizontal; a lying two-pin part carries both on one line ("R8 10k"). Net labels are
+  small enough (7 pt) that labels on neighbouring 2.54 mm pins stay apart.
 - Unused gates of a multi-gate IC are drawn together with their inputs tied as the datasheet
   says, next to the IC's supply section, not spread over the sheet.
 - The whole design is covered: every sheet, the overview included.
