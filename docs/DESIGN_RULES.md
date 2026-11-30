@@ -67,6 +67,16 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   says, next to the IC's supply section, not spread over the sheet.
 - The whole design is covered: every sheet, the overview included.
 
+## Board layout
+
+- A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance
+  (the module maker's keep-out figure, e.g. Espressif's: 15 mm beside the antenna) is a copper keep-out on every
+  copper layer: no trace, via, pad or pour there, bare laminate under and beside the antenna. The outline is not
+  notched or cut for it unless the owner asks.
+- A change to part of a routed board reworks only that part: moving parts drops and reroutes the nets that touch
+  them; every other net keeps the copper that was already reviewed (and the hand fixes made to it). A fresh
+  autorouter run over the whole board loses those fixes and invalidates the review.
+
 ## Showing a board
 
 - Before a board is exported, shown, reviewed or judged, the CAD refills its copper pours and the
