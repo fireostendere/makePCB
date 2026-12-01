@@ -104,6 +104,10 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - **An edge connector stands at its drawing's PCB-edge dimension** (HRO TYPE-C-31-M-12: the locating-hole
   line 5.79 mm from the edge), not where it merely fits. A connector that stands past the edge is ordered
   without a V-cut neighbour.
+- **Under a metal connector shell that sits on the board, the outer layer carries only the shell's net**
+  (its ground): solder mask is a thin coating, not insulation against metal pressed onto it. Ground copper
+  under the shell is wanted, as the return path for the shield and for ESD. Another net there is a remark
+  (bad practice), not a failure.
 - A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance
   (the module maker's keep-out figure, e.g. Espressif's: 15 mm beside the antenna) is a copper keep-out on every
   copper layer: no trace, via, pad or pour there, bare laminate under and beside the antenna. The outline is not
