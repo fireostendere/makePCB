@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,8 @@ class Pad:
     at: Point
     hole: float = 0.0
     via: bool = False
+    paste: tuple[Shape, ...] = ()  # stencil openings in board axes; () for none
+    drilled: bool = True  # False: a via mark on a trace point where the layer does not change
 
     @property
     def through(self) -> bool:
@@ -253,6 +256,33 @@ def _pad_shape(
     return ring
 
 
+def _paste(
+    style: ET.Element | None, local: list[Point] | tuple[Point, Point, float], side: str,
+    shrink: float,
+) -> list[list[Point] | tuple[Point, Point, float]]:
+    """Stencil openings of an SMD pad in its own frame. <MaskPaste> on the pad style: "No
+    Solder" none, "Segments" the <TopSegments>/<BotSegments> rectangles; otherwise the pad
+    less the paste shrink (its CustomShrink, else the board's). Top/Bot is the side the pad
+    sits on on the board: DipTrace 5.3 saves the segmented paste of the bottom-side FUSB302
+    pads of the reference board under BotPaste."""
+    masks = style.find("MaskPaste") if style is not None else None
+    state = masks.get(f"{side}Paste") if masks is not None else None
+    if state == "No Solder":
+        return []
+    if state == "Segments" and masks is not None:
+        return [[(_f(i, "X1"), _f(i, "Y1")), (_f(i, "X2"), _f(i, "Y1")), (_f(i, "X2"), _f(i, "Y2")),
+                 (_f(i, "X1"), _f(i, "Y2"))] for i in masks.findall(f"{side}Segments/Item")]
+    if masks is not None and masks.get("CustomShrink"):
+        shrink = _f(masks, "CustomShrink")
+    if isinstance(local, tuple):
+        return [(local[0], local[1], max(local[2] - shrink, 0.0))]
+    if len(local) == 4:  # a rectangle, corners in order
+        (x0, y0), (x1, y1) = local[0], local[2]
+        sx, sy = math.copysign(shrink, x1 - x0), math.copysign(shrink, y1 - y0)
+        return [[(x0 + sx, y0 + sy), (x1 - sx, y0 + sy), (x1 - sx, y1 - sy), (x0 + sx, y1 - sy)]]
+    return [local]  # shortcut: rounded and polygon pads keep their own outline as the opening
+
+
 def _flip_layer(layer: str) -> str:
     if layer.startswith("Top"):
         return "Bottom" + layer[3:]
@@ -305,6 +335,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 for p in root.findall("Library/Library/Patterns/Pattern")}
     markings = board.find("Settings/Markings")
     default_pt = float(markings.findtext("FontSizeFloat") or 0) if markings is not None else 0.0
+    paste_shrink = float(board.findtext("Settings/PasteMaskShrink") or 0)
     unknown: Counter[str] = Counter()
     stats: dict[str, Any] = {}
     pads: list[Pad] = []
@@ -342,20 +373,29 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
             style = pad_styles.get(pad.get("Style") or "")
             spot, turn = (_f(pad, "X"), _f(pad, "Y")), _f(pad, "Angle")
             local = _pad_shape(style, unknown)
-            if isinstance(local, tuple):
-                shape = Shape(tuple(dict.fromkeys(
-                    place(transform(p, at=spot, angle=turn)) for p in local[:2])), local[2])
-            else:
-                shape = Shape(tuple(place(transform(p, at=spot, angle=turn)) for p in local),
-                              filled=True)
+
+            def board_shape(local: list[Point] | tuple[Point, Point, float],
+                            spot: Point = spot, turn: float = turn,
+                            place: Callable[[Point], Point] = place) -> Shape:
+                if isinstance(local, tuple):
+                    return Shape(tuple(dict.fromkeys(
+                        place(transform(p, at=spot, angle=turn)) for p in local[:2])), local[2])
+                return Shape(tuple(place(transform(p, at=spot, angle=turn)) for p in local),
+                             filled=True)
+
+            shape = board_shape(local)
             through = style is not None and style.get("Type") == "Through"
             on_bottom = under != (pad.get("Side") == "Bottom")
             side = layers[-1] if on_bottom and layers else layers[0] if layers else 0
             centre = place(spot)
             hole = _f(style, "Hole") if style is not None and through else 0.0
+            paste = () if through else tuple(
+                board_shape(o) for o in _paste(style, local, "Bot" if on_bottom else "Top",
+                                               paste_shrink))
             pads.append(Pad(refdes, pad.findtext("Number") or pad.get("Id") or "",
                             pad_nets.get(pad.get("Id") or ""),
-                            None if through else frozenset({side}), shape, centre, hole))
+                            None if through else frozenset({side}), shape, centre, hole,
+                            paste=paste))
             if hole:
                 holes.append((centre, hole, refdes))
         for hole_el in pattern.findall("Holes/Hole") if pattern is not None else []:
@@ -407,6 +447,9 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 if on_via:
                     trace_vias += 1
                     pads.append(via(name, here, point.get("ViaStyle")))
+                    # DipTrace drills only where the trace changes layer (an end may change it to its pad's)
+                    pads[-1].drilled = (i in (0, len(pts) - 1) or
+                                        (point.get("Lay") or "0") != (pts[i + 1].get("Lay") or "0"))
                 if i == 0:
                     continue
                 copper = int(point.get("Lay") or pts[i - 1].get("Lay") or 0)

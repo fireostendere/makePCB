@@ -205,6 +205,14 @@ BOARD_LIBRARY = """
   </PadStyle>
   <PadStyle Name="Pin" Type="Through" HoleType="Round" Hole="0.8">
    <MainStack Shape="Rectangle" Width="1.6" Height="1.6"/></PadStyle>
+  <PadStyle Name="Lead" Type="Surface"><MainStack Shape="Rectangle" Width="0.6" Height="0.25"/>
+   <MaskPaste CustomShrink="0"/></PadStyle>
+  <PadStyle Name="Thermal" Type="Surface"><MainStack Shape="Rectangle" Width="2" Height="2"/>
+   <MaskPaste TopPaste="Segments" BotPaste="Segments">
+    <TopSegments><Item X1="-0.9" Y1="0.1" X2="-0.1" Y2="0.9"/><Item X1="0.1" Y1="-0.9" X2="0.9" Y2="-0.1"/>
+    </TopSegments>
+    <BotSegments><Item X1="-0.9" Y1="0.1" X2="-0.1" Y2="0.9"/><Item X1="0.1" Y1="-0.9" X2="0.9" Y2="-0.1"/>
+    </BotSegments></MaskPaste></PadStyle>
  </PadStyles>
  <Patterns>
   <Pattern PatternStyle="Chip"><Name>CHIP</Name><Pads>
@@ -215,7 +223,33 @@ BOARD_LIBRARY = """
    <Pad Id="1" Style="Pin" X="-1.27" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
    <Pad Id="2" Style="Pin" X="1.27" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad>
   </Pads></Pattern>
+  <Pattern PatternStyle="Qfn"><Name>QFN8-EP</Name><Pads>
+   <Pad Id="1" Style="Lead" X="-1.65" Y="0.25" Angle="0" Side="Top"><Number>1</Number></Pad>
+   <Pad Id="2" Style="Lead" X="-1.65" Y="-0.25" Angle="0" Side="Top"><Number>2</Number></Pad>
+   <Pad Id="3" Style="Lead" X="-0.25" Y="-1.65" Angle="1.5707963" Side="Top"><Number>3</Number></Pad>
+   <Pad Id="4" Style="Lead" X="0.25" Y="-1.65" Angle="1.5707963" Side="Top"><Number>4</Number></Pad>
+   <Pad Id="5" Style="Lead" X="1.65" Y="-0.25" Angle="0" Side="Top"><Number>5</Number></Pad>
+   <Pad Id="6" Style="Lead" X="1.65" Y="0.25" Angle="0" Side="Top"><Number>6</Number></Pad>
+   <Pad Id="7" Style="Lead" X="0.25" Y="1.65" Angle="1.5707963" Side="Top"><Number>7</Number></Pad>
+   <Pad Id="8" Style="Lead" X="-0.25" Y="1.65" Angle="1.5707963" Side="Top"><Number>8</Number></Pad>
+   <Pad Id="9" Style="Thermal" X="0" Y="0" Angle="0" Side="Top"><Number>9</Number></Pad>
+  </Pads></Pattern>
  </Patterns></Library></Library>"""
+
+# The data sheet's land pattern of the Qfn pattern above, as the rules file records it.
+QFN_LAND = {
+    "source": "synthetic data sheet, p. 1: example board layout and stencil",
+    "pads": [
+        {"numbers": "1-2", "at": [-1.65, 0.25], "pitch": [0, -0.5], "size": [0.6, 0.25],
+         "paste": "pad"},
+        {"numbers": "3-4", "at": [-0.25, -1.65], "pitch": [0.5, 0], "size": [0.25, 0.6]},
+        {"numbers": "5-6", "at": [1.65, -0.25], "pitch": [0, 0.5], "size": [0.6, 0.25]},
+        {"numbers": "7-8", "at": [0.25, 1.65], "pitch": [-0.5, 0], "size": [0.25, 0.6]},
+        {"numbers": "9", "at": [0, 0], "size": [2, 2],
+         "paste": [[-0.5, 0.5, 0.8, 0.8], [0.5, -0.5, 0.8, 0.8]],
+         "thermal_vias": {"drill": 0.3, "at": [[-0.5, -0.5], [0.5, 0.5]]}},
+    ],
+}
 
 
 class Pcb:

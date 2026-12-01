@@ -34,7 +34,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
                         schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-CLEARANCE", "PCB-FAB", "PCB-NETLIST", "PCB-NATIVE"]
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-CLEARANCE", "PCB-FAB", "PCB-LANDPATTERN", "PCB-VIAINPAD",
+        "PCB-THERMAL", "PCB-STUB", "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 
@@ -436,7 +437,7 @@ def test_copper_too_close_fails_the_clearance_gate(tmp_path, net, points, said, 
     pcb = base_board()
     pcb.trace(net, points)
     path = pcb.write(tmp_path)
-    assert failed(path) == {"PCB-CLEARANCE"}
+    assert failed(path) == {"PCB-CLEARANCE", "PCB-STUB"}  # the probe trace ends in the air on purpose
     result = gate(path, "PCB-CLEARANCE")
     assert said in messages(result)
     assert min(f.measured for f in result.findings if f.measured is not None) == \

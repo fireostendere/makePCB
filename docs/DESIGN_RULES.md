@@ -69,6 +69,20 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 
 ## Board layout
 
+- **Every part is laid out on its data sheet's PCB recommendation**, not on a library footprint as it
+  comes: the land pattern (pad sizes and places), the vias the data sheet puts in a thermal pad (their
+  places and drill, or none), the stencil (paste windows, coverage), the mask, and the layout example
+  around the part. A library footprint is used only once it matches; otherwise it is corrected to the
+  data sheet. The land pattern goes into the rules file (`land_patterns`, with the data sheet page) before
+  the part is placed, and PCB-LANDPATTERN holds the board to it. Generic tools (ground stitching,
+  autorouters) put nothing inside a part's pads that its data sheet does not.
+- **No via in or against a soldered pad** (0.1 mm of solder mask between them), except the thermal vias a
+  data sheet places. A trace that leaves a pad for another layer leaves it on the pad's own layer first,
+  through a short neck to a via outside the pad.
+- **Under a thermal pad every layer is the pad's net**, stitched by its vias: no other signal, pour or
+  part passes under it, and on a power layer the pad's net gets its own island there.
+- **No copper is left behind**: when a via or a trace goes, the traces that ended on it go too or are
+  re-landed; no trace end rests on nothing but a pour.
 - A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance
   (the module maker's keep-out figure, e.g. Espressif's: 15 mm beside the antenna) is a copper keep-out on every
   copper layer: no trace, via, pad or pour there, bare laminate under and beside the antenna. The outline is not

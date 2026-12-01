@@ -64,6 +64,13 @@ CLEARANCE_KEYS = {
     ("via", "via"): "ViaToVia", ("pad", "via"): "ViaToPad", ("smd", "via"): "ViaToSmd",
 }
 REFILL = "open the board in DipTrace, run Objects > Update All Copper Pours, save, export again"
+# PCB-LANDPATTERN
+LAND_TOLERANCE_MM = 0.01  # data sheet land patterns are dimensioned to 0.01 mm
+LAND_MIN_PADS = 3  # a two-pad part (R, C, L, diode) takes the IPC-7351 chip land, not a record
+# PCB-VIAINPAD
+VIA_PAD_WEB_MM = 0.1  # solder-mask web between a via and a soldered pad
+# PCB-THERMAL
+THERMAL_MARGIN_MM = 0.15  # the zone kept to the pad's net extends this far beyond the pad
 
 
 @dataclass(frozen=True)
@@ -1044,6 +1051,329 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     return gate.close()
 
 
+def _numbers(spec: Any) -> list[str]:
+    """Pad numbers of a land-pattern group: a list, or "1-17", "18-21,43"."""
+    if isinstance(spec, list):
+        return [str(n) for n in spec]
+    found: list[str] = []
+    for part in str(spec).split(","):
+        first, _, last = part.strip().partition("-")
+        found += [str(n) for n in range(int(first), int(last) + 1)] if last else [first]
+    return found
+
+
+@dataclass(frozen=True)
+class _Land:
+    """One pad of a data sheet's land pattern, in the data sheet's own axes."""
+
+    centre: Point
+    size: tuple[float, float]
+    paste: Any  # None: not given; "pad": the pad itself; "none"; [[x, y, w, h], ...] windows
+    vias: dict[str, Any] | None  # {"drill", "at": [[x, y], ...], "optional"}
+
+
+def _lands(record: dict[str, Any]) -> dict[str, _Land]:
+    lands: dict[str, _Land] = {}
+    for group in record.get("pads") or []:
+        (x, y), (dx, dy) = group["at"], group.get("pitch", (0.0, 0.0))
+        for i, number in enumerate(_numbers(group["numbers"])):
+            lands[number] = _Land((x + i * dx, y + i * dy), (float(group["size"][0]),
+                                  float(group["size"][1])), group.get("paste"),
+                                  group.get("thermal_vias"))
+    return lands
+
+
+def _fit(pairs: list[tuple[Point, Point]]) -> tuple[Callable[[Point], Point], float]:
+    """The placement that best lays the data sheet's pads (a) on the part's (b): a turn by
+    any angle, mirrored or not, and a shift. Returns the map from board axes back to the
+    data sheet's, and the largest distance left between a pad and its place."""
+    best: tuple[float, Callable[[Point], Point]] | None = None
+    for mirror in (False, True):
+        a = [((-p[0] if mirror else p[0]), p[1]) for p, _ in pairs]
+        b = [q for _, q in pairs]
+        ca = (sum(p[0] for p in a) / len(a), sum(p[1] for p in a) / len(a))
+        cb = (sum(q[0] for q in b) / len(b), sum(q[1] for q in b) / len(b))
+        dot = sum((p[0] - ca[0]) * (q[0] - cb[0]) + (p[1] - ca[1]) * (q[1] - cb[1])
+                  for p, q in zip(a, b, strict=True))
+        cross = sum((p[0] - ca[0]) * (q[1] - cb[1]) - (p[1] - ca[1]) * (q[0] - cb[0])
+                    for p, q in zip(a, b, strict=True))
+        turn = math.atan2(cross, dot) if len(a) > 1 else 0.0
+        c, s = math.cos(turn), math.sin(turn)
+        left = max(math.dist((cb[0] + (p[0] - ca[0]) * c - (p[1] - ca[1]) * s,
+                              cb[1] + (p[0] - ca[0]) * s + (p[1] - ca[1]) * c), q)
+                   for p, q in zip(a, b, strict=True))
+
+        def back(q: Point, ca: Point = ca, cb: Point = cb, c: float = c, s: float = s,
+                 mirror: bool = mirror) -> Point:
+            dx, dy = q[0] - cb[0], q[1] - cb[1]
+            x, y = ca[0] + dx * c + dy * s, ca[1] - dx * s + dy * c
+            return (-x if mirror else x, y)
+
+        if best is None or left < best[0]:
+            best = (left, back)
+    assert best is not None
+    return best[1], best[0]
+
+
+def _box_back(shape: Shape, back: Callable[[Point], Point]) -> tuple[Point, tuple[float, float]]:
+    """Centre and size of a shape in the data sheet's axes."""
+    x0, y0, x1, y1 = box_of([back(p) for p in shape.points], shape.radius)
+    return ((x0 + x1) / 2.0, (y0 + y1) / 2.0), (x1 - x0, y1 - y0)
+
+
+def _same(at: Point, size: tuple[float, float], want: Point, want_size: tuple[float, float],
+          tol: float) -> bool:
+    return (math.dist(at, want) <= tol and abs(size[0] - want_size[0]) <= tol
+            and abs(size[1] - want_size[1]) <= tol)
+
+
+def land_pattern(board: Board, rules: Path | None) -> GateResult:
+    """Every part with LAND_MIN_PADS pads or more is built on its data sheet's land pattern."""
+    gate = GateResult("PCB-LANDPATTERN", "every part sits on the land pattern its data sheet "
+                      "recommends: pads, vias in its pads, stencil openings")
+    data = _rules_data(rules)
+    records = data.get("land_patterns") or {}
+    exempt = data.get("land_pattern_exempt") or {}
+    tol = LAND_TOLERANCE_MM + CLEARANCE_ROUNDING_MM
+    gate.limits.update(tolerance_mm=LAND_TOLERANCE_MM, min_pads=LAND_MIN_PADS)
+    by_part: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if not pad.via:
+            by_part[pad.owner].append(pad)
+    covered: set[str] = set()
+    checked = 0
+    for name, record in records.items():
+        if not str(record.get("source") or "").strip():
+            gate.add(Finding("rules", (name,), "the land pattern names no data sheet page as "
+                             "its source"))
+        lands = _lands(record)
+        for refdes in record.get("parts") or []:
+            covered.add(refdes)
+            pads = {p.number: p for p in by_part.get(refdes, [])}
+            if not pads:
+                gate.add(Finding("board", (refdes, name), "the part is not on the board"))
+                continue
+            checked += 1
+            for number in sorted(set(lands) ^ set(pads)):
+                where = "the data sheet has no such pad" if number in pads else "pad is missing"
+                gate.add(Finding("board", (refdes, name), f"pad {number}: {where}"))
+            common = sorted(set(lands) & set(pads))
+            if not common:
+                continue
+            back, left = _fit([(lands[n].centre, pads[n].at) for n in common])
+            for number in common:
+                land, pad = lands[number], pads[number]
+                where = board.layer_name(next(iter(pad.layers))) if pad.layers else "board"
+                at, size = _box_back(pad.shape, back)
+                if not _same(at, size, land.centre, land.size, tol):
+                    gate.add(Finding(where, (refdes, name), f"pad {number} is {size[0]:.3f} x "
+                                     f"{size[1]:.3f} at ({at[0]:.3f}, {at[1]:.3f}); the data "
+                                     f"sheet: {land.size[0]:g} x {land.size[1]:g} at "
+                                     f"({land.centre[0]:g}, {land.centre[1]:g})", pad.at,
+                                     math.dist(at, land.centre), LAND_TOLERANCE_MM))
+                _land_paste(gate, where, refdes, name, number, land, pad, back, tol)
+                _land_vias(gate, board, where, refdes, name, number, land, pad, back, tol)
+            gate.numbers.setdefault("fit_mm", {})[refdes] = round(left, 4)
+    for refdes, pads in sorted(by_part.items()):
+        if len(pads) < LAND_MIN_PADS or refdes in covered:
+            continue
+        if str(exempt.get(refdes) or "").strip():
+            continue
+        gate.add(Finding("board", (refdes,), f"{len(pads)} pads, no land pattern taken from its "
+                         "data sheet: record the data sheet's recommended land pattern in the "
+                         "rules file ('land_patterns'), or the reason it has none "
+                         "('land_pattern_exempt')"))
+    gate.numbers.update(parts_checked=checked, exempt=len(exempt))
+    return gate.close()
+
+
+def _land_paste(gate: GateResult, where: str, refdes: str, name: str, number: str, land: _Land,
+                pad: Pad, back: Callable[[Point], Point], tol: float) -> None:
+    if land.paste is None:
+        return
+    if land.paste == "none":
+        want: list[tuple[Point, tuple[float, float]]] = []
+    elif land.paste == "pad":
+        want = [(land.centre, land.size)]
+    else:
+        want = [((float(w[0]), float(w[1])), (float(w[2]), float(w[3]))) for w in land.paste]
+    have = [_box_back(opening, back) for opening in pad.paste]
+    unmatched = list(have)
+    for at, size in want:
+        hit = next((h for h in unmatched if _same(h[0], h[1], at, size, tol)), None)
+        if hit is None:
+            gate.add(Finding(where, (refdes, name), f"pad {number}: no stencil opening "
+                             f"{size[0]:g} x {size[1]:g} at ({at[0]:g}, {at[1]:g}) as the data "
+                             "sheet's stencil has", pad.at))
+        else:
+            unmatched.remove(hit)
+    for at, size in unmatched:
+        gate.add(Finding(where, (refdes, name), f"pad {number}: stencil opening {size[0]:.3f} x "
+                         f"{size[1]:.3f} at ({at[0]:.3f}, {at[1]:.3f}) is not in the data "
+                         "sheet's stencil", pad.at))
+
+
+def _land_vias(gate: GateResult, board: Board, where: str, refdes: str, name: str, number: str,
+               land: _Land, pad: Pad, back: Callable[[Point], Point], tol: float) -> None:
+    """A via inside a pad sits where the data sheet puts one, with its drill."""
+    x0, y0, x1, y1 = pad.shape.box
+    inside = [v for v in board.pads
+              if (v.via or (v.owner == refdes and v.hole > 0.0 and v is not pad))
+              and x0 < v.at[0] < x1 and y0 < v.at[1] < y1
+              and (pad.shape.radius > 0.0 or point_in_polygon(v.at, pad.shape.points))]
+    spec = land.vias or {}
+    places = [(float(p[0]), float(p[1])) for p in spec.get("at") or []]
+    drill = float(spec.get("drill") or 0.0)
+    free = list(places)
+    for via in inside:
+        at = back(via.at)
+        hit = next((p for p in free if math.dist(p, at) <= tol), None)
+        if hit is None:
+            gate.add(Finding(where, (refdes, name, via.label), f"via in pad {number} at "
+                             f"({at[0]:.3f}, {at[1]:.3f}): the data sheet puts no via there",
+                             via.at))
+            continue
+        free.remove(hit)
+        if abs(via.hole - drill) > tol:
+            gate.add(Finding(where, (refdes, name, via.label), f"via in pad {number}: drill "
+                             f"{via.hole:g}, the data sheet's {drill:g}", via.at, via.hole, drill))
+    if free and not spec.get("optional") and inside:
+        gate.add(Finding(where, (refdes, name), f"pad {number}: {len(free)} of the data sheet's "
+                         f"{len(places)} vias are missing", pad.at))
+    if free and not spec.get("optional") and not inside and places:
+        gate.add(Finding(where, (refdes, name), f"pad {number}: none of the data sheet's "
+                         f"{len(places)} vias", pad.at))
+
+
+def _thermal_pads(board: Board, data: dict[str, Any]) -> list[tuple[str, Pad]]:
+    """(land pattern name, pad) for every pad whose recorded land pattern gives thermal vias."""
+    found = []
+    for name, record in (data.get("land_patterns") or {}).items():
+        numbers = {n for g in record.get("pads") or [] if g.get("thermal_vias")
+                   for n in _numbers(g["numbers"])}
+        found += [(name, p) for p in board.pads
+                  if not p.via and p.owner in (record.get("parts") or []) and p.number in numbers]
+    return found
+
+
+def via_in_pad(board: Board, rules: Path | None) -> GateResult:
+    """No via drilled in, or against, a pad that is soldered (has a stencil opening): solder
+    runs down the drill and leaves the joint dry. A data sheet's thermal vias are
+    PCB-LANDPATTERN's to judge."""
+    gate = GateResult("PCB-VIAINPAD", "no via in or against a soldered pad, except where its "
+                      "data sheet puts one")
+    listed = {(p.owner, p.number) for _, p in _thermal_pads(board, _rules_data(rules))}
+    pads = [p for p in board.pads if not p.via and not p.through and p.paste
+            and (p.owner, p.number) not in listed]
+    grid = Grid(2.0)
+    for p in pads:
+        grid.add(p.shape.box)
+    drilled = [v for v in board.pads if v.via and v.drilled]
+    for v in drilled:
+        for i in grid.near(v.shape.box, VIA_PAD_WEB_MM):
+            p = pads[i]
+            gap = distance(v.shape, p.shape)
+            if gap >= VIA_PAD_WEB_MM - CLEARANCE_ROUNDING_MM:
+                continue
+            where = board.layer_name(next(iter(p.layers))) if p.layers else "board"
+            what = ("via in the pad: solder runs down its drill" if gap <= 0.0 else
+                    "via against the pad: no solder-mask web between them")
+            gate.add(Finding(where, (p.label, v.label), what, v.at, max(gap, 0.0), VIA_PAD_WEB_MM))
+    gate.limits.update(web_mm=VIA_PAD_WEB_MM)
+    gate.numbers.update(vias=len(drilled), soldered_pads=len(pads), thermal_pads_left_out=len(listed))
+    return gate.close()
+
+
+def thermal(board: Board, rules: Path | None) -> GateResult:
+    """Under a thermal pad (a pad whose data sheet gives it vias) every copper layer holds only
+    copper of the pad's net, and every via of the pad finds that net's copper on every layer."""
+    gate = GateResult("PCB-THERMAL", "under a thermal pad every layer is its net's copper, "
+                      "stitched by its vias")
+    pads = _thermal_pads(board, _rules_data(rules))
+    for name, pad in pads:
+        x0, y0, x1, y1 = pad.shape.box
+        m = THERMAL_MARGIN_MM
+        zone = Shape(((x0 - m, y0 - m), (x1 + m, y0 - m), (x1 + m, y1 + m), (x0 - m, y1 + m)), filled=True)
+        objects = (pad.owner, f"pad {pad.number}", name)
+        for layer in board.layers:
+            lname = board.layer_name(layer)
+            foreign = {s.net for s in board.segments
+                       if s.layer == layer and s.net != pad.net and distance(s.shape, zone) <= 0.0}
+            foreign |= {p.net or "no net" for p in board.pads if p.on(layer) and p.net != pad.net
+                        and p is not pad and distance(p.shape, zone) <= 0.0}
+            for net in sorted(foreign):
+                gate.add(Finding(lname, objects + (net,), f"copper of {net} under the thermal pad",
+                                 pad.at))
+            samples = [(x, y) for x in _steps(x0, x1) for y in _steps(y0, y1)]
+            for pour in board.pours:
+                if pour.layer != layer or not pour.poured or pour.net == pad.net:
+                    continue
+                if pour.fill is not None:
+                    covered = any(pour.fill.island_at(q) is not None for q in samples)
+                else:
+                    covered = len(pour.outline) > 2 and any(point_in_polygon(q, pour.outline)
+                                                            for q in samples)
+                if covered:
+                    gate.add(Finding(lname, objects + (pour.net or "no net",),
+                                     f"a pour of {pour.net} under the thermal pad", pad.at))
+            vias = [v for v in board.pads if v.via and v.net == pad.net
+                    and x0 < v.at[0] < x1 and y0 < v.at[1] < y1]
+            own = [s.shape for s in board.segments if s.layer == layer and s.net == pad.net]
+            own += [p.shape for p in board.pads if p.on(layer) and p.net == pad.net and not p.via]
+            fills = [po.fill for po in board.pours
+                     if po.layer == layer and po.poured and po.net == pad.net and po.fill is not None]
+            for v in vias:
+                if any(distance(v.shape, s) <= CONTACT_TOLERANCE_MM for s in own):
+                    continue
+                if any(f.islands_of(v.shape, CONTACT_TOLERANCE_MM) for f in fills):
+                    continue
+                if not fills and any(po.layer == layer and po.net == pad.net and po.poured
+                                     and point_in_polygon(v.at, po.outline) for po in board.pours):
+                    continue
+                gate.add(Finding(lname, objects + (v.label,), f"the via stitches no {pad.net} "
+                                 "copper on this layer", v.at))
+    gate.limits.update(margin_mm=THERMAL_MARGIN_MM)
+    gate.numbers.update(thermal_pads=len(pads))
+    return gate.close()
+
+
+def _steps(a: float, b: float, step: float = 0.1) -> list[float]:
+    n = max(1, int((b - a) / step))
+    return [a + (b - a) * (i + 0.5) / n for i in range(n)]
+
+
+def stub(layout: Layout) -> GateResult:
+    """Every end of a trace lands on a pad, a via or another trace of its net. A pour does not
+    count: an end in the open plane is a tail left behind by a removed via or trace."""
+    gate = GateResult("PCB-STUB", "no trace ends in the air (on nothing but a pour)")
+    board = layout.board
+    traces: dict[int, list[Segment]] = defaultdict(list)
+    for seg in board.segments:
+        traces[seg.trace].append(seg)
+    ends = 0
+    for trace_id, segs in traces.items():
+        for end, seg in ((segs[0].a, segs[0]), (segs[-1].b, segs[-1])):
+            ends += 1
+            tip = Shape((end,), seg.width / 2.0)
+            items, grid = layout.layers[seg.layer]
+            landed = False
+            for j in grid.near(tip.box, 0.05):
+                c = items[j]
+                if c.net != seg.net or c.ref is seg:
+                    continue
+                if c.kind == "trace" and c.ref.trace == trace_id:
+                    if end in (c.ref.a, c.ref.b):
+                        continue                    # its own neighbour segment
+                if distance(tip, c.shape) <= CONTACT_TOLERANCE_MM:   # the end's copper meets it
+                    landed = True
+                    break
+            if not landed:
+                gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
+                                 "trace end on nothing of its net: a stub", end))
+    gate.numbers.update(trace_ends=ends)
+    return gate.close()
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None,
@@ -1052,4 +1382,5 @@ def run_board_gates(
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
             stitch(layout), silk(layout), diffpair(layout), clearance(layout), fab(board),
-            netlist(board, schematic, rules), native(board, native_folder)]
+            land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
+            stub(layout), netlist(board, schematic, rules), native(board, native_folder)]

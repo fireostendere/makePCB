@@ -75,6 +75,10 @@ about 0.28 mm high per point, so a 9 pt label of 8 characters is about 17 mm wid
 | PCB-DIFFPAIR | Nets that pair by name, `..._DP`/`..._DM` or `...D+`/`...D-`: trace lengths and the set of layers. | 1.5 mm | house |
 | PCB-CLEARANCE | Gap between a trace or via and a trace, via or pad of another net on the same layer, and between a trace or via and the board outline. A gap within 0.0005 mm of the rule is rounding of the file's four decimals, not a finding. Pad to pad is the footprint's own geometry and is not judged. | the document's `DRC/LayClearances` value for the pair, else `TraceToTrace`, else the net-class clearance; the outline takes `TraceToTrace` | file. NOT_RUN when the file holds no clearance. |
 | PCB-FAB | Every trace segment is at least the minimum width of its layer; every hole (vias, through-hole pads, footprint holes) at least the minimum drill; every hole's annular ring (from the hole's centre to the nearest edge of its land, minus the hole's radius) at least the minimum ring. Drill and ring take the strictest layer. A value within 0.0005 mm of the limit is file rounding. Does not judge current (PCB-WIDTH) or gaps (PCB-CLEARANCE). Note that DipTrace's own DRC skips these sizes when the board has `CheckSize="N"`. | `DRC/LaySizes/LaySize` `MinTrace`, `MinDrill`, `MinRing` (per layer, or one set with `DRC AllLayers="Y"`) | file. NOT_RUN when the file holds no `LaySizes`. |
+| PCB-LANDPATTERN | Every part with three or more pads sits on the land pattern its data sheet recommends, as the rules file records it (`land_patterns`). The recorded pads are laid on the part's by number: turned by any angle, mirrored or not, shifted, the best fit; every pad is then within the tolerance of its place and size, no pad is missing or extra. A via (or a through hole of the part) inside a pad sits at one of the places the data sheet gives for that pad, with its drill; when the data sheet's vias are not `optional`, every place has one. A pad with a recorded stencil has exactly those openings (`"pad"`: the pad itself, `"none"`: none). A part with three or more pads and no record fails, unless `land_pattern_exempt` gives the reason it has none. Two-pad parts take the IPC-7351 chip land and are not judged. Solder mask openings are not judged. | 0.01 mm | the data sheet's land pattern and stencil, recorded with its page |
+| PCB-VIAINPAD | No drilled via (a static via, or a trace point where the layer changes; DipTrace drills nowhere else) has its copper in, or nearer than the limit to, a soldered pad: an SMD pad with a stencil opening. Solder runs down the drill and starves the joint; with no mask web between via and pad it runs over to the via. Vias in a pad whose data sheet land pattern gives it thermal vias are PCB-LANDPATTERN's. | 0.1 mm via copper to pad copper | house: solder-mask web |
+| PCB-THERMAL | Every pad whose recorded land pattern gives it thermal vias: inside the pad grown by the margin, every copper layer holds only copper of the pad's net (no trace, via, pad or poured pour of another net), and each of the pad's vias meets copper of that net on every layer (a trace, a pad, or a pour island; without the fill in the file, the pour's outline). | margin 0.15 mm | house: a thermal pad is stitched to its net's copper on every layer |
+| PCB-STUB | Each end of every trace lands on copper of its net on its layer: a pad, a via, or another trace (the end's own width counted). A pour does not count: an end that rests only in the plane is a tail left behind when a via or a trace was taken away. | contact within 0.001 mm | house |
 | PCB-NETLIST | The board against its schematic (`--schematic`). Every part of the schematic is on the board (a part the rules file names under `no_footprint` is schematic-only by decision); a board part with connected pads is in the schematic (an unconnected one, a fiducial or mounting hole, is only counted); values are equal; no two board components share a RefDes. Connections are compared as groups of pads, each pad by RefDes and pad number (the schematic pin's pad through its footprint): every group the schematic joins is joined exactly so on the board, and the board joins no pads the schematic leaves apart. Net names are not compared: a renamed net is the same circuit and is only counted (`renamed_nets`). A net that joins fewer than two pads joins nothing and is left out. A resistor, inductor or ferrite bead (RefDes R, L, FB) with two pads placed end for end is the same circuit and is only listed (`swapped_unpolarized`); a capacitor, diode or any other part is not, since some are polarised. | | file. NOT_RUN without `--schematic`. |
 | PCB-NATIVE | The evidence of `python -m diptrace_mcp.pcb_native_acceptance run` in the given folder (`result.json`, `evidence.json` or `*.native-evidence.json`): the run is complete, was made on this file (the file it opened, or the file DipTrace saved after its DRC) and has a pour refill step. The DRC: `drc_status` `pass`; or, when the run could not read DipTrace's drawn message (`review_required`) and the file judged is the one DipTrace saved, that file's own record of the DRC, `DRC/DRCDone` `Y` and no `DesignErrors`. Errors listed in the saved board fail the gate whatever the run says. | | measured |
 
@@ -112,6 +116,26 @@ them in its numbers; a name that is no part of the schematic fails.
 
 `clockwise_footprints` is a list of footprint names whose data sheet numbers the pads
 clockwise; SCH-PADS does not call these mirror images.
+
+`land_patterns` holds, per package, the land pattern its data sheet recommends (the
+"example board layout" and "example stencil" pages), in the data sheet's own axes and
+pad numbers, with the page in `source`, and the parts that use it. A group of pads is
+`numbers` (`"1-17"`, `"18-21,43"` or a list), the first pad's centre `at`, the step
+`pitch` to the next, `size` [x, y]; optionally `paste` and `thermal_vias` (`drill`, `at`
+places, `optional` when the data sheet calls them so). `land_pattern_exempt` maps a RefDes
+to the reason it has no data sheet land pattern (a house solder jumper):
+
+```json
+{"land_patterns": {"TI RUA0042A": {
+  "source": "TMUXHS4412 SLASEW5A pp. 27-28: RUA0042A example board layout and stencil",
+  "parts": ["U29"],
+  "pads": [
+    {"numbers": "1-17", "at": [-1.65, 4.0], "pitch": [0, -0.5], "size": [0.6, 0.25], "paste": "pad"},
+    {"numbers": "43", "at": [0, 0], "size": [2.05, 7.55],
+     "paste": [[-0.56, 2.925, 0.92, 0.97]],
+     "thermal_vias": {"drill": 0.2, "optional": true, "at": [[0, 0], [0, 3.525]]}}]}},
+ "land_pattern_exempt": {"JP1": "house solder jumper, no data sheet"}}
+```
 
 `nets` holds the currents for PCB-WIDTH. Net names may be shell patterns; `copper_oz`
 defaults to 1 and `temperature_rise_c` to 10. A number is the current of the whole net.
