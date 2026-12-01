@@ -7,7 +7,7 @@ import heapq
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -741,10 +741,13 @@ def silk(layout: Layout) -> GateResult:
 
 def diffpair(layout: Layout) -> GateResult:
     board = layout.board
-    return track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name)
+    return track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name,
+                       [(pos, neg) for pos, neg, _ in board.diff_pairs])
 
 
-def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[int], str]) -> GateResult:
+def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[int], str],
+                declared: Iterable[tuple[str, str]] = ()) -> GateResult:
+    """The pairs the file declares, and the nets named as a pair (USB_DP / USB_DM)."""
     gate = GateResult("PCB-DIFFPAIR", "the two nets of a differential pair match in length "
                       "and layers", limits={"length_mm": DIFFPAIR_LENGTH_MM})
     length: dict[str, float] = defaultdict(float)
@@ -758,20 +761,18 @@ def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[i
         return "+".join(layer_name(i) for i in sorted(on[net])) or "none"
 
     pairs: dict[str, list[float]] = {}
-    for name in sorted(names):
-        for plus, minus in DIFFPAIR_SUFFIXES:
-            mate = name[: -len(plus)] + minus
-            if not name.endswith(plus) or mate not in names:
-                continue
-            pairs[f"{name} / {mate}"] = [round(length[name], 3), round(length[mate], 3)]
-            delta = abs(length[name] - length[mate])
-            if delta > DIFFPAIR_LENGTH_MM:
-                gate.add(Finding("board", (name, mate), f"lengths {length[name]:.2f} and "
-                                 f"{length[mate]:.2f} mm differ", measured=delta,
-                                 limit=DIFFPAIR_LENGTH_MM))
-            if on[name] != on[mate]:
-                gate.add(Finding("board", (name, mate), f"layers differ: {shown(name)} against "
-                                 f"{shown(mate)}"))
+    found = [(n, n[: -len(plus)] + minus) for n in sorted(names) for plus, minus in DIFFPAIR_SUFFIXES
+             if n.endswith(plus) and n[: -len(plus)] + minus in names]
+    for name, mate in dict.fromkeys([*declared, *found]):
+        pairs[f"{name} / {mate}"] = [round(length[name], 3), round(length[mate], 3)]
+        delta = abs(length[name] - length[mate])
+        if delta > DIFFPAIR_LENGTH_MM:
+            gate.add(Finding("board", (name, mate), f"lengths {length[name]:.2f} and "
+                             f"{length[mate]:.2f} mm differ", measured=delta,
+                             limit=DIFFPAIR_LENGTH_MM))
+        if on[name] != on[mate]:
+            gate.add(Finding("board", (name, mate), f"layers differ: {shown(name)} against "
+                             f"{shown(mate)}"))
     gate.numbers.update(pairs=len(pairs), lengths_mm=pairs)
     return gate.close()
 
@@ -787,7 +788,11 @@ def clearance(layout: Layout) -> GateResult:
     if not any(values.values()) and board.class_clearance is None:
         return not_run(gate.id, gate.title, "the file has no DRC or net-class clearance")
 
-    def need(layer: int, a: str, b: str) -> float:
+    partner = {frozenset((pos, neg)): gap for pos, neg, gap in board.diff_pairs if gap > 0.0}
+
+    def need(layer: int, a: str, b: str, nets: frozenset[str | None] = frozenset()) -> float:
+        if nets in partner:
+            return partner[nets]
         table = values.get(layer) or {}
         key = CLEARANCE_KEYS.get((min(a, b), max(a, b)), "TraceToTrace")
         found = table.get(key, table.get("TraceToTrace", board.class_clearance))
@@ -795,7 +800,7 @@ def clearance(layout: Layout) -> GateResult:
 
     worst = _Worst()
     reach = max([v for table in values.values() for v in table.values()]
-                + [board.class_clearance or 0.0])
+                + [board.class_clearance or 0.0, *partner.values()])
     pairs = 0
     kinds: dict[str, int] = defaultdict(int)
     edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
@@ -807,13 +812,15 @@ def clearance(layout: Layout) -> GateResult:
             if a.net is not None and a.net == b.net:
                 continue
             pairs += 1
-            limit = need(layer, a.kind, b.kind)
+            limit = need(layer, a.kind, b.kind, frozenset((a.net, b.net)))
             gap = distance(a.shape, b.shape)
             if gap == 0.0 or gap < limit - CLEARANCE_ROUNDING_MM:
                 kinds["-".join(sorted((a.kind, b.kind)))] += 1
                 worst.add((where, *sorted((a.label, b.label))), Finding(
                     where, (a.label, b.label, a.net or "no net", b.net or "no net"),
                     "copper of two nets touches" if gap <= 0.0 else
+                    "the two nets of a differential pair are closer than the pair's gap"
+                    if frozenset((a.net, b.net)) in partner else
                     "copper of two nets is closer than the DRC clearance",
                     at=nearest_point(a.shape, b.shape), measured=gap, limit=limit))
         limit = need(layer, "trace", "trace")
@@ -831,6 +838,7 @@ def clearance(layout: Layout) -> GateResult:
     gate.findings.extend(worst.found.values())
     gate.limits.update(drc={str(k): v for k, v in board.clearances.items()},
                        net_class_clearance_mm=board.class_clearance,
+                       differential_pair_gap_mm=sorted(set(partner.values())),
                        outline="TraceToTrace of the layer: the file holds no edge clearance")
     gate.numbers.update(pairs_measured=pairs,
                         shorts=sum((f.measured or 0.0) <= 0.0 for f in worst.found.values()),

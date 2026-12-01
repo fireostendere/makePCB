@@ -276,6 +276,8 @@ class Pcb:
         self.ratlines = ""
         self.design_errors: int | None = None  # a number: DipTrace ran its DRC and saved this many
         self.clearance = 0.2
+        self.diff_pairs: list[tuple[str, str]] = []  # declared (positive, negative) nets
+        self.pair_gap = 0.2  # DifClearance of the pair class, which does not ask for DRC
         # DRC/LaySizes as DipTrace writes it; None: the file holds none
         self.sizes: str | None = 'MinTrace="0.15" MinDrill="0.2" MinRing="0.1"'
 
@@ -336,6 +338,8 @@ class Pcb:
 
     def xml(self) -> bytes:
         w, h = self.size
+        pairs = "".join(f'<DifferentialPair Id="{i}" NetClass="1" PosNet="{self._net(p)}" '
+                        f'NegNet="{self._net(n)}"/>' for i, (p, n) in enumerate(self.diff_pairs))
         nets = "".join(f'<Net Id="{i}"><Name>{name}</Name><Traces>{"".join(traces)}</Traces></Net>'
                        for i, (name, traces) in enumerate(self.nets.items()))
         done = "" if self.design_errors is None else "<DRCDone>Y</DRCDone>"
@@ -353,8 +357,12 @@ class Pcb:
             '</Lay></CopperLayers><ViaStyles><ViaStyle Id="0" Size="0.6" HoleSize="0.3"/>'
             f'</ViaStyles><DRC><LayClearances><LayClearance Lay="0" {rule}/>'
             f'<LayClearance Lay="1" {rule}/></LayClearances>{sizes}{done}</DRC>'
+            f'<NetClasses><NetClass Id="1" Type="Differential Pair" PerformDRC="N"><Name>Pair</Name>'
+            f'<LayProperties><LayProperty Width="0.2" Clearance="0.2" DifClearance="{self.pair_gap}"/>'
+            f'</LayProperties></NetClass></NetClasses>'
             f'<Components>{"".join(self.components)}</Components>'
             f"{errors}<Ratlines>{self.ratlines}</Ratlines><Nets>{nets}</Nets>"
+            f'<DifferentialPairs>{pairs}</DifferentialPairs>'
             f'<CopperPours>{"".join(self.pours)}</CopperPours>'
             f'<CopperPourFills>{"".join(self.fills)}</CopperPourFills>'
             f'<Shapes>{"".join(self.shapes)}</Shapes></Board></Source>').encode()

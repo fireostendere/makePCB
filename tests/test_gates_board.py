@@ -55,6 +55,24 @@ def test_the_reader_places_pads_as_diptrace_draws_them(tmp_path: Path) -> None:
     assert [(t.at, t.has_via) for t in board.turns] == [((2.0, 1.0), True)]
 
 
+def test_the_two_nets_of_a_declared_pair_keep_its_gap(tmp_path: Path) -> None:
+    """DipTrace holds a pair's DifClearance between its nets even in a class without DRC: a via
+    0.17 mm from its partner fails a 0.2 mm gap though the board's clearance is 0.09."""
+    pcb = base_board()
+    pcb.clearance = 0.09
+    pcb.diff_pairs = [("LANE_P", "LANE_N")]
+    pcb.trace("LANE_P", [(2, 12), (8, 12, 0, 0.2)])
+    pcb.trace("LANE_N", [(2, 12.67), (8, 12.67, 0, 0.2)])  # 0.47 mm apart: copper gap 0.27
+    pcb.via("LANE_P", (10.0, 14.0))
+    pcb.via("LANE_N", (10.0, 14.77))  # vias 0.6: copper gap 0.17
+    found = gate(pcb.write(tmp_path), "PCB-CLEARANCE")
+    assert {(f.where, f.message, f.limit) for f in found.findings} == {
+        (side, "the two nets of a differential pair are closer than the pair's gap", 0.2)
+        for side in ("Top", "Bottom")}  # the vias, on both layers they go through
+    pairs = gate(tmp_path / "board.dipxml", "PCB-DIFFPAIR")
+    assert "LANE_P / LANE_N" in pairs.numbers["lengths_mm"]
+
+
 def test_a_line_named_after_a_supply_is_no_supply() -> None:
     from makepcb.text import SUPPLY_NAME
     assert all(SUPPLY_NAME.match(n) for n in ("+5V", "5V 2", "VBUS", "3V3", "VCC_IO"))

@@ -210,6 +210,9 @@ class Board:
     stats: dict[str, Any]
     sizes: dict[int | None, dict[str, float]] = field(default_factory=dict)  # DRC/LaySizes
     parts: list[tuple[str, str]] = field(default_factory=list)  # (RefDes, Value), no vias
+    # the file's differential pairs: (positive net, negative net, the gap DipTrace's DRC holds
+    # between the two, DifClearance of the pair's class; 0 when it gives none)
+    diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
 
     def layer_name(self, layer: int) -> str:
         return self.layer_names.get(layer) or f"layer {layer}"
@@ -523,6 +526,14 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     checked = [c for c in board.findall("NetClasses/NetClass") if c.get("PerformDRC") != "N"]
     class_values = [_f(c, "Clearance") for k in checked for c in k.findall(".//*[@Clearance]")]
     class_values += [_f(k, "Clearance") for k in checked if k.get("Clearance")]
+    # DipTrace's DRC holds a pair's DifClearance between its two nets even in a class that does
+    # not ask for DRC (PerformDRC="N"): the KVM board's SuperSpeed via 0.17 mm from its partner
+    gap = {k.get("Id"): max([_f(c, "DifClearance") for c in k.findall(".//*[@DifClearance]")],
+                            default=0.0) for k in board.findall("NetClasses/NetClass")}
+    diff_pairs = [(nets[pos], nets[neg], gap.get(pair.get("NetClass"), 0.0))
+                  for pair in board.findall("DifferentialPairs/DifferentialPair")
+                  if (pos := pair.get("PosNet") or "") in nets
+                  and (neg := pair.get("NegNet") or "") in nets]
     ratlines = board.find("Ratlines")
     # DipTrace saves the result of its last DRC with the board: the flag, and one record per error
     errors = board.find("DesignErrors")
@@ -544,7 +555,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
-        sizes=sizes, parts=parts,
+        sizes=sizes, parts=parts, diff_pairs=diff_pairs,
     )
 
 
