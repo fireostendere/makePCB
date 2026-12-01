@@ -519,8 +519,10 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     drc = board.find("DRC")
     clearances = _per_layer(drc, "LayClearances/LayClearance")
     sizes = _per_layer(drc, "LaySizes/LaySize")
-    class_values = [_f(c, "Clearance") for c in board.findall("NetClasses/NetClass//*[@Clearance]")]
-    class_values += [_f(c, "Clearance") for c in board.findall("NetClasses/NetClass[@Clearance]")]
+    # a net class's clearance counts only when the class asks DipTrace's DRC to check it
+    checked = [c for c in board.findall("NetClasses/NetClass") if c.get("PerformDRC") != "N"]
+    class_values = [_f(c, "Clearance") for k in checked for c in k.findall(".//*[@Clearance]")]
+    class_values += [_f(k, "Clearance") for k in checked if k.get("Clearance")]
     ratlines = board.find("Ratlines")
     # DipTrace saves the result of its last DRC with the board: the flag, and one record per error
     errors = board.find("DesignErrors")
@@ -553,6 +555,9 @@ def _per_layer(drc: ET.Element | None, path: str) -> dict[int | None, dict[str, 
         values = {k: float(v) for k, v in item.attrib.items() if k != "Lay" and _number(v)}
         values.update({c.tag: float(c.text or "") for c in item.findall("ClearanceDetails/*")
                        if _number(c.text)})
+        # DipTrace 5.3 writes the details as attributes of one <ClearanceDetails/> element
+        for details in item.findall("ClearanceDetails"):
+            values.update({k: float(v) for k, v in details.attrib.items() if _number(v)})
         key = None if drc is not None and drc.get("AllLayers") == "Y" else int(item.get("Lay") or 0)
         found[key] = values
     return found

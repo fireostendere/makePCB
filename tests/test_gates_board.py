@@ -55,6 +55,22 @@ def test_the_reader_places_pads_as_diptrace_draws_them(tmp_path: Path) -> None:
     assert [(t.at, t.has_via) for t in board.turns] == [((2.0, 1.0), True)]
 
 
+def test_clearances_are_read_as_diptrace_5_3_writes_them(tmp_path: Path) -> None:
+    """Layer clearances as attributes of one <ClearanceDetails/>; a net class's clearance only when
+    the class asks for DRC (PerformDRC)."""
+    path = base_board().write(tmp_path)
+    xml = path.read_text()
+    xml = re.sub(r'<LayClearance Lay="(\d)"[^>]*/>',
+                 r'<LayClearance Lay="\1"><ClearanceDetails TraceToTrace="0.09" TraceToPad="0.09" '
+                 r'TraceToSmd="0.09" TraceToVia="0.09"/></LayClearance>', xml)
+    classes = ('<NetClasses><NetClass Id="0" PerformDRC="{}"><Name>Default</Name><LayProperties>'
+               '<LayProperty Width="0.2" Clearance="0.3"/></LayProperties></NetClass></NetClasses>')
+    for perform, expected in (("N", None), ("Y", 0.3)):
+        path.write_text(xml.replace("<Components>", classes.format(perform) + "<Components>", 1))
+        board = read_board(path)
+        assert board.clearances[0]["TraceToTrace"] == 0.09 and board.class_clearance == expected
+
+
 def test_pads_a_part_joins_inside_itself_are_one_piece(tmp_path: Path) -> None:
     """A flow-through ESD array: the line enters on one pin and leaves on its partner; DipTrace
     marks the two pads with one InternalConnection group."""
