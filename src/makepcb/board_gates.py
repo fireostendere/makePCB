@@ -96,7 +96,7 @@ class Layout:
         for layer in sorted(set(board.layers) | {s.layer for s in board.segments}):
             items: list[Copper] = []
             for node, pad in enumerate(board.pads):
-                if pad.on(layer):
+                if pad.on(layer) and (pad.drilled or not pad.via):   # a mark DipTrace does not drill is no copper
                     kind = "via" if pad.via else "pad" if pad.through else "smd"
                     items.append(Copper(kind, pad.label, pad.net, pad.shape, node, pad))
             for offset, seg in enumerate(board.segments):
@@ -252,6 +252,8 @@ def unrouted(layout: Layout) -> GateResult:
     loose_copper: dict[tuple[str, int], Pad | Segment] = {}
     items: list[Pad | Segment] = [*board.pads, *board.segments]
     for node, item in enumerate(items):
+        if isinstance(item, Pad) and item.via and not item.drilled:
+            continue                                  # a via mark DipTrace does not drill
         if item.net in with_pads and pieces[node] not in with_pads[item.net]:
             loose_copper.setdefault((item.net, pieces[node]), item)
     for (net, _), item in sorted(loose_copper.items(), key=lambda kv: (kv[0][0], kv[1].label)):
@@ -613,7 +615,7 @@ def stitch(layout: Layout) -> GateResult:
     if len(board.layers) < 2 or len(board.outline) < 3:
         return not_run(gate.id, gate.title, "needs two copper layers and a board outline")
     area = polygon_area(board.outline) / 100.0
-    ties = [pad.at for pad in board.pads if pad.via and is_ground(pad.net)]
+    ties = [pad.at for pad in board.pads if pad.via and pad.drilled and is_ground(pad.net)]
     anchors = ties + [pad.at for pad in board.pads
                       if pad.through and not pad.via and is_ground(pad.net)]
     need = math.ceil(area / STITCH_CM2_PER_VIA - 1e-9)
@@ -922,7 +924,7 @@ def fab(board: Board) -> GateResult:
                              "trace is narrower than the board's MinTrace", at=seg.a,
                              measured=seg.width, limit=limit))
     drills = [(at, size, owner) for at, size, owner in board.holes]
-    drills += [(pad.at, pad.hole, pad.label) for pad in board.pads if pad.via and pad.hole > 0]
+    drills += [(pad.at, pad.hole, pad.label) for pad in board.pads if pad.via and pad.drilled and pad.hole > 0]
     for at, size, owner in drills:
         if min_drill is not None and size < min_drill - CLEARANCE_ROUNDING_MM:
             short["drill"] += 1
@@ -1218,7 +1220,7 @@ def _land_vias(gate: GateResult, board: Board, where: str, refdes: str, name: st
     """A via inside a pad sits where the data sheet puts one, with its drill."""
     x0, y0, x1, y1 = pad.shape.box
     inside = [v for v in board.pads
-              if (v.via or (v.owner == refdes and v.hole > 0.0 and v is not pad))
+              if ((v.via and v.drilled) or (v.owner == refdes and v.hole > 0.0 and v is not pad))
               and x0 < v.at[0] < x1 and y0 < v.at[1] < y1
               and (pad.shape.radius > 0.0 or point_in_polygon(v.at, pad.shape.points))]
     spec = land.vias or {}
@@ -1316,7 +1318,7 @@ def thermal(board: Board, rules: Path | None) -> GateResult:
                 if covered:
                     gate.add(Finding(lname, objects + (pour.net or "no net",),
                                      f"a pour of {pour.net} under the thermal pad", pad.at))
-            vias = [v for v in board.pads if v.via and v.net == pad.net
+            vias = [v for v in board.pads if v.via and v.drilled and v.net == pad.net
                     and x0 < v.at[0] < x1 and y0 < v.at[1] < y1]
             own = [s.shape for s in board.segments if s.layer == layer and s.net == pad.net]
             own += [p.shape for p in board.pads if p.on(layer) and p.net == pad.net and not p.via]
@@ -1343,13 +1345,35 @@ def _steps(a: float, b: float, step: float = 0.1) -> list[float]:
 
 
 def stub(layout: Layout) -> GateResult:
-    """Every end of a trace lands on a pad, a via or another trace of its net. A pour does not
-    count: an end in the open plane is a tail left behind by a removed via or trace."""
-    gate = GateResult("PCB-STUB", "no trace ends in the air (on nothing but a pour)")
+    """Every end of a trace lands on copper of its net: a pad, a via, another trace, or the poured
+    fill of its net's pour (a tap into the plane is a connection). An end on none of these is a
+    tail left behind by a removed via or trace."""
+    gate = GateResult("PCB-STUB", "no trace ends in the air")
     board = layout.board
+    fills = defaultdict(list)
+    for pour in board.pours:
+        if pour.poured and pour.net:
+            fills[(pour.net, pour.layer)].append(pour)
     traces: dict[int, list[Segment]] = defaultdict(list)
     for seg in board.segments:
         traces[seg.trace].append(seg)
+    def via_meets(via: Pad, trace_id: int) -> bool:
+        """Does copper of the via's net other than this trace meet the via on some layer?"""
+        for layer, (items, grid) in layout.layers.items():
+            for j in grid.near(via.shape.box, 0.05):
+                c = items[j]
+                if c.net != via.net or c.ref is via or (c.kind == "trace" and c.ref.trace == trace_id):
+                    continue
+                if c.kind == "via" and c.ref.trace == trace_id:
+                    continue
+                if distance(via.shape, c.shape) <= CONTACT_TOLERANCE_MM:
+                    return True
+            for pour in fills[(via.net, layer)]:
+                if (pour.fill.islands_of(via.shape, CONTACT_TOLERANCE_MM) if pour.fill is not None
+                        else len(pour.outline) > 2 and point_in_polygon(via.at, pour.outline)):
+                    return True
+        return False
+
     ends = 0
     for trace_id, segs in traces.items():
         for end, seg in ((segs[0].a, segs[0]), (segs[-1].b, segs[-1])):
@@ -1364,9 +1388,17 @@ def stub(layout: Layout) -> GateResult:
                 if c.kind == "trace" and c.ref.trace == trace_id:
                     if end in (c.ref.a, c.ref.b):
                         continue                    # its own neighbour segment
+                if c.kind == "via" and c.ref.trace == trace_id and not via_meets(c.ref, trace_id):
+                    continue                        # its own via, and nothing else meets it
                 if distance(tip, c.shape) <= CONTACT_TOLERANCE_MM:   # the end's copper meets it
                     landed = True
                     break
+            if not landed:
+                for pour in fills[(seg.net, seg.layer)]:
+                    if (pour.fill.islands_of(tip, CONTACT_TOLERANCE_MM) if pour.fill is not None
+                            else len(pour.outline) > 2 and point_in_polygon(end, pour.outline)):
+                        landed = True
+                        break
             if not landed:
                 gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
                                  "trace end on nothing of its net: a stub", end))

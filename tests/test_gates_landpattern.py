@@ -162,7 +162,7 @@ def stub(path: Path) -> GateResult:
     return next(g for g in run_gates(path) if g.id == "PCB-STUB")
 
 
-def test_a_trace_ending_in_the_air_or_only_in_a_pour_is_a_stub(tmp_path: Path) -> None:
+def test_a_trace_ending_in_the_air_is_a_stub_one_tapping_its_pour_is_not(tmp_path: Path) -> None:
     from makepcb.synthetic import base_board
 
     assert stub(base_board().write(tmp_path)).status == "PASS"
@@ -171,5 +171,12 @@ def test_a_trace_ending_in_the_air_or_only_in_a_pour_is_a_stub(tmp_path: Path) -
     gate = stub(pcb.write(tmp_path))
     assert gate.status == "FAIL" and "a stub" in text(gate)
     pcb = base_board()
-    pcb.trace("GND", [(15, 10), (16, 13, 0, 0.25)])          # off R2.2 into the GND pour only
-    assert stub(pcb.write(tmp_path)).status == "FAIL"
+    pcb.trace("GND", [(15, 10), (16, 13, 0, 0.25)])          # off R2.2 into the GND pour: a tap
+    assert stub(pcb.write(tmp_path)).status == "PASS"
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (11, 10, 0, 0.25, "via"), (11, 13, 1, 0.25)])   # down a via into nothing
+    gate = stub(pcb.write(tmp_path))
+    assert gate.status == "FAIL" and len(gate.findings) == 1
+    pcb = base_board()
+    pcb.trace("GND", [(15, 10), (16, 11, 0, 0.25, "via"), (16, 13, 1, 0.25)])  # via into the bottom GND pour
+    assert stub(pcb.write(tmp_path)).status == "PASS"

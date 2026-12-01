@@ -55,6 +55,19 @@ def test_the_reader_places_pads_as_diptrace_draws_them(tmp_path: Path) -> None:
     assert [(t.at, t.has_via) for t in board.turns] == [((2.0, 1.0), True)]
 
 
+def test_a_via_mark_is_drilled_only_where_copper_changes_layer(tmp_path: Path) -> None:
+    """DipTrace writes ViaStyle on trace points where nothing changes layer and draws no via there."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (10, 10), {1: "A", 2: "B"})
+    pcb.trace("A", [(1, 1), (2, 1, 0, 0.25, "via"), (3, 1, 0, 0.25, "via"), (4, 1, 1, 0.25)])
+    # (2, 1): a mark where the trace stays on Top; (3, 1): the turn to Bottom
+    pcb.trace("B", [(5, 5), (6, 5, 0, 0.25, "via")])            # a mark on a free end
+    board = read_board(pcb.write(tmp_path))
+    marks = {p.at: p.drilled for p in board.pads if p.via}
+    assert marks[(2.0, 1.0)] is False and marks[(3.0, 1.0)] is True and marks[(6.0, 5.0)] is False
+    assert board.stats["via_marks_not_drilled"] == 2
+
+
 # ------------------------------------------------------------------------- PCB-UNROUTED
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .xml_load import Export, load_export
-from .geom import Point, Shape, box_of, distance, rectangle, transform
+from .geom import Point, Shape, box_of, distance, point_in_polygon, rectangle, transform
 from .text import HEIGHT_MM_PER_PT, block_size, text_corners
 
 ELLIPSE_SIDES = 24  # a non-round ellipse pad becomes a polygon of this many sides
@@ -75,6 +75,7 @@ class Pad:
     via: bool = False
     paste: tuple[Shape, ...] = ()  # stencil openings in board axes; () for none
     drilled: bool = True  # False: a via mark on a trace point where the layer does not change
+    trace: int | None = None  # the trace a via sits on (None: a static via or a pad)
 
     @property
     def through(self) -> bool:
@@ -436,6 +437,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     turns: list[Turn] = []
     arcs = trace_vias = 0
     trace_id = 0
+    end_vias: list[tuple[Pad, int]] = []  # a via mark on a trace end, and that end's layer
     for net in board.findall("Nets/Net"):
         name = net.findtext("Name") or ""
         for trace in net.findall("Traces/Trace"):
@@ -447,9 +449,13 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 if on_via:
                     trace_vias += 1
                     pads.append(via(name, here, point.get("ViaStyle")))
-                    # DipTrace drills only where the trace changes layer (an end may change it to its pad's)
-                    pads[-1].drilled = (i in (0, len(pts) - 1) or
-                                        (point.get("Lay") or "0") != (pts[i + 1].get("Lay") or "0"))
+                    pads[-1].trace = trace_id
+                    if 0 < i < len(pts) - 1:
+                        # DipTrace drills only where the trace changes layer
+                        pads[-1].drilled = (point.get("Lay") or "0") != (pts[i + 1].get("Lay") or "0")
+                    elif len(pts) > 1:      # an end: decided below, once every pad and trace is read
+                        end_layer = int((pts[1] if i == 0 else point).get("Lay") or 0)
+                        end_vias.append((pads[-1], end_layer))
                 if i == 0:
                     continue
                 copper = int(point.get("Lay") or pts[i - 1].get("Lay") or 0)
@@ -464,12 +470,28 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 segments.append(Segment(name, copper, _f(point, "Width") or _f(trace, "Width"),
                                         start, here, trace_id, arc))
             trace_id += 1
-
     fills = {f.get("Id"): f for f in board.findall("CopperPourFills/Fill")}
     pours = [Pour(nets.get(p.get("NetId") or "") or None, int(p.get("Lay") or 0),
                   p.get("Poured") == "Y", p.get("Spoke") or "", tuple(_points(p)),
                   _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)))
              for p in board.findall("CopperPours/CopperPour")]
+    # A via mark on a trace end is drilled when copper of its net on another layer meets it there:
+    # an SMD pad, another trace's end, or a pour (a tap to the plane). A mark on an end that meets
+    # nothing on another layer is kept in the file and drawn by DipTrace as no via.
+    smd = [p for p in pads if not p.via and p.layers is not None and p.net]
+    ends_at: dict[tuple[str, float, float], set[int]] = {}
+    for seg in segments:
+        for q in (seg.a, seg.b):
+            ends_at.setdefault((seg.net, round(q[0], 4), round(q[1], 4)), set()).add(seg.layer)
+    for mark, layer in end_vias:
+        here = Shape((mark.at,), 0.0)
+        on_pad = any(p.net == mark.net and layer not in (p.layers or ()) and
+                     distance(here, p.shape) <= 0.0 for p in smd)
+        meets = ends_at.get((mark.net or "", round(mark.at[0], 4), round(mark.at[1], 4)), set())
+        in_pour = any(pour.net == mark.net and pour.layer != layer and len(pour.outline) > 2 and
+                      point_in_polygon(mark.at, pour.outline) for pour in pours)
+        mark.drilled = on_pad or bool(meets - {layer}) or in_pour
+    stats["via_marks_not_drilled"] = sum(not p.drilled for p in pads if p.via)
     for shape_el in board.findall("Shapes/Shape"):
         layer, kind = shape_el.get("Layer") or "", shape_el.get("Type") or "?"
         if "Silk" not in layer and "Assy" not in layer:

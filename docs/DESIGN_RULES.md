@@ -82,7 +82,7 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - **Under a thermal pad every layer is the pad's net**, stitched by its vias: no other signal, pour or
   part passes under it, and on a power layer the pad's net gets its own island there.
 - **No copper is left behind**: when a via or a trace goes, the traces that ended on it go too or are
-  re-landed; no trace end rests on nothing but a pour.
+  re-landed; every trace end lands on copper of its net (a tap into its pour counts).
 - A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance
   (the module maker's keep-out figure, e.g. Espressif's: 15 mm beside the antenna) is a copper keep-out on every
   copper layer: no trace, via, pad or pour there, bare laminate under and beside the antenna. The outline is not
