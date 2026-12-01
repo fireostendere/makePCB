@@ -434,7 +434,9 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
     currents: dict[str, float] = {}
     feeds: dict[str, _Feed] = {}
     copper, rise = DEFAULT_COPPER_OZ, DEFAULT_TEMPERATURE_RISE_C
-    if rules is not None:
+    # a readable rules file with nothing on currents (only land patterns, say) leaves the defaults
+    data = _rules_data(rules) if rules is not None else {}
+    if rules is not None and (not data or {"nets", "copper_oz", "temperature_rise_c"} & set(data)):
         try:
             currents, copper, rise, feeds = _rules(rules)
         except (OSError, ValueError, TypeError) as error:
@@ -995,8 +997,34 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     drawn_only = {str(name) for name in _rules_data(rules).get("no_footprint") or []}
     sch_values: dict[str, str] = {}
     sch_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    # A hierarchy block's pin and its connector in the block's sheet are one net, whatever each
+    # side calls it. DipTrace links them by the pin's PadId, the connector part's Id (a block may
+    # have two pins of one name); without it, by the connector's name in the block's sheet.
+    same: dict[str, str] = {}
+
+    def root(net: str) -> str:
+        while same.get(net, net) != net:
+            net = same[net]
+        return net
+
+    connectors = defaultdict(list)
     for part in sch.parts.values():
-        if part.port or part.refdes in drawn_only:
+        if part.hierarchy == "connector" and part.pins and part.pins[0].net:
+            connectors[(part.sheet, part.name)].append(part.pins[0].net)
+    for part in sch.parts.values():
+        if part.hierarchy == "block":
+            for pin in part.pins:
+                linked = sch.parts.get(pin.pad)
+                if linked is not None and linked.hierarchy == "connector":
+                    inners = [linked.pins[0].net] if linked.pins and linked.pins[0].net else []
+                else:
+                    inners = connectors.get((part.subsheet, pin.name), [])
+                for inner in inners if pin.net else []:
+                    a, b = root(pin.net), root(inner)
+                    if a != b:
+                        same[b] = a
+    for part in sch.parts.values():
+        if part.port or part.hierarchy or part.refdes in drawn_only:
             continue
         sch_values.setdefault(part.refdes, part.value)
         sections = [p for p in sch.parts.values() if p.refdes == part.refdes and not p.port]
@@ -1004,7 +1032,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
                         if p.pattern in sch.patterns), {})
         for pin in part.pins:
             if pin.net:
-                sch_nets[pin.net].add((part.refdes, pattern.get(pin.pad) or pin.number))
+                sch_nets[root(pin.net)].add((part.refdes, pattern.get(pin.pad) or pin.number))
     board_values = dict(board.parts)
     for refdes, count in sorted(Counter(r for r, _ in board.parts).items()):
         if count > 1:
@@ -1029,8 +1057,16 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
                              f"board, {sch_values[refdes]!r} in the schematic"))
     both = set(sch_values) & set(board_values)
 
+    # A board pad that no schematic pin stands for (the partner pad of a flow-through line,
+    # which the part joins inside itself) takes its net from the part, not from the drawing.
+    drawn = {pad for pads in sch_nets.values() for pad in pads}
+    drawn |= {(part.refdes, (sch.patterns.get(part.pattern, ("", {}))[1].get(pin.pad) or pin.number))
+              for part in sch.parts.values() if not part.port and not part.hierarchy
+              for pin in part.pins}
+
     def groups(nets: dict[str, set[tuple[str, str]]]) -> dict[frozenset[tuple[str, str]], str]:
-        kept = {name: frozenset(p for p in pads if p[0] in both) for name, pads in nets.items()}
+        kept = {name: frozenset(p for p in pads if p[0] in both and p in drawn)
+                for name, pads in nets.items()}
         return {pads: name for name, pads in sorted(kept.items()) if len(pads) > 1}
 
     sch_groups, board_groups = groups(sch_nets), groups(board_nets)

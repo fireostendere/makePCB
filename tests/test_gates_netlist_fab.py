@@ -89,3 +89,22 @@ def test_duplicate_refdes_fails_sch_net(tmp_path: Path) -> None:
     sch.part("R1", "TwoPin", (40, -15), ["+5V", "GND"], value="1k")
     result = gate(sch.write(tmp_path), "SCH-NET")
     assert "2 parts carry this RefDes" in [f.message for f in result.findings]
+
+
+def test_a_net_through_a_hierarchy_block_is_one_net(tmp_path: Path) -> None:
+    """R1 on the main sheet reaches R2 in the block's sheet through the block pin X and the
+    connector it names by PadId (part Id 2); the two sides name the net differently."""
+    from makepcb.synthetic import Pcb, Sch
+
+    sch = Sch()
+    sch.part("R1", "TwoPin", (50, 50), ["A", "OUTER"])
+    sch.part("Block1", "Block", (80, 50), ["OUTER"])
+    sch.part("HConnector1", "HConn", (50, 50), ["INNER"], value="X", sheet=1)
+    sch.part("R2", "TwoPin", (80, 50), ["INNER", "B"], sheet=1)
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (5, 10), {1: "A", 2: "SIG"})
+    pcb.comp("R2", "Chip", (15, 10), {1: "SIG", 2: "B"})
+    pcb.trace("SIG", [(6, 10), (14, 10, 0, 0.25)])
+    gate = next(g for g in run_gates(pcb.write(tmp_path), schematic=sch.write(tmp_path))
+                if g.id == "PCB-NETLIST")
+    assert gate.status == "PASS", [f.message for f in gate.findings]

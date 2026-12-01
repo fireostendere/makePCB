@@ -55,6 +55,19 @@ def test_the_reader_places_pads_as_diptrace_draws_them(tmp_path: Path) -> None:
     assert [(t.at, t.has_via) for t in board.turns] == [((2.0, 1.0), True)]
 
 
+def test_a_line_named_after_a_supply_is_no_supply() -> None:
+    from makepcb.text import SUPPLY_NAME
+    assert all(SUPPLY_NAME.match(n) for n in ("+5V", "5V 2", "VBUS", "3V3", "VCC_IO"))
+    assert not any(SUPPLY_NAME.match(n) for n in ("5V_EN", "VBUS_SENSE", "3V3_PG", "VIN_OK"))
+
+
+def test_a_rules_file_without_currents_leaves_the_default_widths(tmp_path: Path) -> None:
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"land_patterns": {}}))
+    path = base_board().write(tmp_path)
+    assert gate(path, "PCB-WIDTH", rules=rules).status == gate(path, "PCB-WIDTH").status == "PASS"
+
+
 def test_clearances_are_read_as_diptrace_5_3_writes_them(tmp_path: Path) -> None:
     """Layer clearances as attributes of one <ClearanceDetails/>; a net class's clearance only when
     the class asks for DRC (PerformDRC)."""

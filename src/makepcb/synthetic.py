@@ -49,6 +49,17 @@ SCHEMATIC_LIBRARY = """
    <Name>1</Name><PadNumber>1</PadNumber></Pin></Pins>
   <Shapes><Shape Type="Polyline"><Points><Point X="0" Y="1.27"/><Point X="1.27" Y="0"/>
    <Point X="0" Y="-1.27"/></Points></Shape></Shapes></Part></Component>
+ <Component Id="4" ComponentStyle="Block"><Part Id="0" RefDes="Block" PartType="Hierarchy Block"
+  Int1="1"><Pins><Pin X="0" Y="0" Orientation="0" Length="2.54" ElectricType="Undefined"
+   PadId="2">
+   <Name>X</Name><PadNumber>1</PadNumber></Pin></Pins>
+  <Shapes><Shape Type="Rectangle"><Points><Point X="0" Y="-2"/><Point X="8" Y="2"/></Points>
+  </Shape></Shapes></Part></Component>
+ <Component Id="5" ComponentStyle="HConn"><Part Id="0" RefDes="HConnector"
+  PartType="Hierarchy Connector"><Pins><Pin X="0" Y="0" Orientation="0" Length="2.54"
+   ElectricType="Undefined"><Name>1</Name><PadNumber>1</PadNumber></Pin></Pins>
+  <Shapes><Shape Type="Polyline"><Points><Point X="0" Y="1.27"/><Point X="1.27" Y="0"/>
+   <Point X="0" Y="-1.27"/></Points></Shape></Shapes></Part></Component>
 </Components></Library>"""
 
 
@@ -67,7 +78,7 @@ class Sch:
 
     def part(self, refdes: str, style: str, at: tuple[float, float], nets: list[str | None], *,
              marks: dict[str, tuple[float, float]] | None = None, value: str = "",
-             angle: float = 0.0, align: str = "Position") -> int:
+             angle: float = 0.0, align: str = "Position", sheet: int = 0) -> int:
         """Place a part; `marks` maps RefDes/Value/Name to the offset of a shown marking."""
         part_id = len(self.parts)
         pins = ""
@@ -83,7 +94,7 @@ class Sch:
             f'Y="{(marks or {}).get(tag, (0, 0))[1]}" Angle="0"/>'
             for tag in ("RefDes", "Value", "Name"))
         self.parts.append(
-            f'<Part Id="{part_id}" ComponentStyle="{style}" ComponentPart="0" Sheet="0" '
+            f'<Part Id="{part_id}" ComponentStyle="{style}" ComponentPart="0" Sheet="{sheet}" '
             f'X="{at[0]}" Y="{at[1]}" Angle="{angle}"><RefDes>{refdes}</RefDes>'
             f"<Value>{value}</Value><Name>{value}</Name>{shown}<Pins>{pins}</Pins></Part>")
         return part_id

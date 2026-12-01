@@ -108,6 +108,8 @@ class Part:
     texts: list[Text] = field(default_factory=list)
     library_pin_count: int = 0  # pins of the whole library component, all sections
     pattern: str = ""  # footprint style of the library symbol; "" when it has none
+    hierarchy: str = ""  # "block" (a hierarchy block symbol) or "connector" (its port in the sheet)
+    subsheet: str = ""  # a block's own sheet (its library symbol's Int1)
 
     @property
     def net(self) -> str | None:
@@ -270,6 +272,9 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
             name=element.findtext("Name") or "", at=at,
             library_pin_count=pin_counts.get(style, 0),
             pattern=(footprint.get("Style") or "") if footprint is not None else "",
+            hierarchy={"Hierarchy Block": "block", "Hierarchy Connector": "connector"}.get(
+                lib.get("PartType") or "", "") if lib is not None else "",
+            subsheet=(lib.get("Int1") or "") if lib is not None else "",
         )
         parts[part.id] = part
         if lib is None:

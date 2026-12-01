@@ -14,7 +14,9 @@ HEIGHT_MM_PER_PT = 0.28
 LINE_PITCH_MM_PER_PT = 0.52
 
 GROUND_NAME = re.compile(r"^(?:[ADP]?GND|GND[ADP]?|VSS[A-Z]?)(?:[_\-.].*)?$", re.IGNORECASE)
-SUPPLY_NAME = re.compile(r"^(?:\+.+|VBUS.*|VCC.*|VDD.*|VIN.*|VBAT.*|\d+V\d*.*)$", re.IGNORECASE)
+SUPPLY_NAME = re.compile(r"^(?!.*_(?:EN|ENABLE|PG|GOOD|SENSE|OK)$)"
+                         r"(?:\+.+|VBUS.*|VCC.*|VDD.*|VIN.*|VBAT.*|\d+V\d*.*)$", re.IGNORECASE)
+"""A supply rail by its name; a control or status line named after one (5V_EN, VBUS_SENSE) is not."""
 
 
 def text_size(text: str, points: float) -> tuple[float, float]:
