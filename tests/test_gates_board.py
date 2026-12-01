@@ -55,6 +55,19 @@ def test_the_reader_places_pads_as_diptrace_draws_them(tmp_path: Path) -> None:
     assert [(t.at, t.has_via) for t in board.turns] == [((2.0, 1.0), True)]
 
 
+def test_pads_a_part_joins_inside_itself_are_one_piece(tmp_path: Path) -> None:
+    """A flow-through ESD array: the line enters on one pin and leaves on its partner; DipTrace
+    marks the two pads with one InternalConnection group."""
+    for internal, status in (({1: 0, 2: 0}, "PASS"), (None, "FAIL")):
+        pcb = Pcb()
+        pcb.comp("U1", "Chip", (10, 10), {1: "SIG", 2: "SIG"}, internal=internal)
+        pcb.comp("R1", "Chip", (5, 10), {1: "A", 2: "SIG"})
+        pcb.comp("R2", "Chip", (15, 10), {1: "SIG", 2: "B"})
+        pcb.trace("SIG", [(6, 10), (9, 10, 0, 0.25)])
+        pcb.trace("SIG", [(11, 10), (14, 10, 0, 0.25)])
+        assert unrouted(Layout(read_board(pcb.write(tmp_path)))).status == status
+
+
 def test_a_via_mark_is_drilled_only_where_copper_changes_layer(tmp_path: Path) -> None:
     """DipTrace writes ViaStyle on trace points where nothing changes layer and draws no via there."""
     pcb = Pcb()

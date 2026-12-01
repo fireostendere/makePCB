@@ -76,6 +76,7 @@ class Pad:
     paste: tuple[Shape, ...] = ()  # stencil openings in board axes; () for none
     drilled: bool = True  # False: a via mark on a trace point where the layer does not change
     trace: int | None = None  # the trace a via sits on (None: a static via or a pad)
+    internal: int = -1  # pads of one part with the same group are joined inside it (InternalConnection)
 
     @property
     def through(self) -> bool:
@@ -354,6 +355,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         at = (_f(comp, "X"), _f(comp, "Y"))
         pad_nets = {p.get("Id") or "": nets.get(p.get("NetId") or "") or None
                     for p in comp.findall("Pads/Pad")}
+        internal = {p.get("Id") or "": int(p.get("InternalConnection") or -1)
+                    for p in comp.findall("Pads/Pad")}
         if comp.get("Type") == "Via":
             pads.append(via(next(iter(pad_nets.values()), None), at, comp.get("ViaStyle")))
             continue
@@ -396,7 +399,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
             pads.append(Pad(refdes, pad.findtext("Number") or pad.get("Id") or "",
                             pad_nets.get(pad.get("Id") or ""),
                             None if through else frozenset({side}), shape, centre, hole,
-                            paste=paste))
+                            paste=paste, internal=internal.get(pad.get("Id") or "", -1)))
             if hole:
                 holes.append((centre, hole, refdes))
         for hole_el in pattern.findall("Holes/Hole") if pattern is not None else []:

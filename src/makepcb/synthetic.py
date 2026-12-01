@@ -275,8 +275,11 @@ class Pcb:
     def comp(self, refdes: str, pattern: str, at: tuple[float, float],
              nets: dict[int, str], *, angle: float = 0.0, side: str = "Top",
              silk: tuple[float, float] | None = (0.0, 2.0), font: float = 3.0,
-             mark: str = 'Align="Position" Angle="0"', value: str = "") -> None:
-        pads = "".join(f'<Pad Id="{pad}" NetId="{self._net(net)}"/>' for pad, net in nets.items())
+             mark: str = 'Align="Position" Angle="0"', value: str = "",
+             internal: dict[int, int] | None = None) -> None:
+        pads = "".join(f'<Pad Id="{pad}" NetId="{self._net(net)}" '
+                       f'InternalConnection="{(internal or {}).get(pad, -1)}"/>'
+                       for pad, net in nets.items())
         x, y = silk or (0.0, 0.0)
         self.components.append(
             f'<Component Id="{len(self.components)}" PatternStyle="{pattern}" X="{at[0]}" '

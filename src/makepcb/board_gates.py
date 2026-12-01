@@ -192,6 +192,12 @@ def _pieces(layout: Layout, with_pours: bool) -> list[int]:
                 parent[find(a.node)] = find(b.node)
     for copper_node, pour_node in links:
         parent[find(copper_node)] = find(pour_node)
+    # pads a part joins inside itself (a flow-through ESD array's two pins of one line)
+    inside: dict[tuple[str, int], int] = {}
+    for node, pad in enumerate(layout.board.pads):
+        if not pad.via and pad.internal >= 0:
+            first = inside.setdefault((pad.owner, pad.internal), node)
+            parent[find(node)] = find(first)
     return [find(node) for node in range(layout.node_count)]
 
 
