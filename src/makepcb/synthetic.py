@@ -277,6 +277,7 @@ class Pcb:
         self.design_errors: int | None = None  # a number: DipTrace ran its DRC and saved this many
         self.clearance = 0.2
         self.diff_pairs: list[tuple[str, str]] = []  # declared (positive, negative) nets
+        self.via_size = (0.6, 0.3)  # the via style: pad and drill
         self.pair_gap = 0.2  # DifClearance of the pair class, which does not ask for DRC
         # DRC/LaySizes as DipTrace writes it; None: the file holds none
         self.sizes: str | None = 'MinTrace="0.15" MinDrill="0.2" MinRing="0.1"'
@@ -354,7 +355,8 @@ class Pcb:
             f'<BoardOutline><Points><Point X="0" Y="0"/><Point X="{w}" Y="0"/>'
             f'<Point X="{w}" Y="{h}"/><Point X="0" Y="{h}"/></Points></BoardOutline>'
             '<CopperLayers><Lay Id="0"><Name>Top</Name></Lay><Lay Id="1"><Name>Bottom</Name>'
-            '</Lay></CopperLayers><ViaStyles><ViaStyle Id="0" Size="0.6" HoleSize="0.3"/>'
+            '</Lay></CopperLayers>'
+            f'<ViaStyles><ViaStyle Id="0" Size="{self.via_size[0]}" HoleSize="{self.via_size[1]}"/>'
             f'</ViaStyles><DRC><LayClearances><LayClearance Lay="0" {rule}/>'
             f'<LayClearance Lay="1" {rule}/></LayClearances>{sizes}{done}</DRC>'
             f'<NetClasses><NetClass Id="1" Type="Differential Pair" PerformDRC="N"><Name>Pair</Name>'

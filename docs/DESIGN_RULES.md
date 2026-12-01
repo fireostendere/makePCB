@@ -69,6 +69,7 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 
 ## Board layout
 
+- **The fab's published limits are the standard**, JLCPCB's unless the owner names another fab: trace and gap, a via's hole 0.2 mm from any trace and from another hole, a pin's hole 0.28 mm from a trace, rings, pad spacing, copper 0.2 mm from the routed edge. The board file's own DRC values are what DipTrace checks, not what the fab makes; vias the fab makes only at extra cost are used only where nothing standard fits.
 - **Every part is laid out on its data sheet's PCB recommendation**, not on a library footprint as it
   comes: the land pattern (pad sizes and places), the vias the data sheet puts in a thermal pad (their
   places and drill, or none), the stencil (paste windows, coverage), the mask, and the layout example

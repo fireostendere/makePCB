@@ -1061,6 +1061,183 @@ def fab(board: Board) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-FABLIMITS
+
+# The house standard: JLCPCB's published limits (jlcpcb.com/capabilities/pcb-capabilities, read
+# 2026-12-01), 1 oz outer copper. A value given per layer count applies to boards of more than two
+# layers ("multilayer") or of one or two; a missing one is not checked. A rules file names another
+# fab with "fab": {...} (the same keys) or none with "fab": "none".
+JLCPCB_LIMITS: dict[str, Any] = {
+    "name": "JLCPCB",
+    "source": "jlcpcb.com/capabilities/pcb-capabilities, read 2026-12-01, 1 oz outer copper",
+    "trace_mm": {"multilayer": 0.09, "two_layer": 0.10},
+    "space_mm": {"multilayer": 0.09, "two_layer": 0.10},
+    "via_drill_mm": {"multilayer": 0.15},     # 1-2 layers: not recorded
+    "via_pad_mm": {"multilayer": 0.25},
+    "via_pad_over_drill_mm": 0.10,
+    "via_hole_to_trace_mm": 0.20,
+    "via_hole_to_hole_mm": 0.20,
+    "pth_hole_to_hole_mm": 0.45,
+    "pth_hole_to_trace_mm": 0.28,
+    "npth_hole_to_trace_mm": 0.20,
+    "pad_to_trace_mm": 0.10,
+    "smd_pad_to_pad_mm": 0.15,
+    "pth_ring_mm": {"multilayer": 0.15, "two_layer": 0.18},
+    "copper_to_edge_mm": 0.20,
+    # standard price: a via drill under 0.2 mm, or of 0.2-0.25 mm with a pad under 0.45 mm, costs extra
+    "paid_via": {"drill_below_mm": 0.2, "small_drill_up_to_mm": 0.25, "pad_below_mm": 0.45},
+}
+
+
+def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
+    """The board against its fab's published limits, JLCPCB unless the rules file says otherwise.
+    The board's own DRC values (PCB-CLEARANCE, PCB-FAB) do not stand in for them: a board drawn
+    to 0.09 mm everywhere still puts a trace 0.18 mm from a via's hole."""
+    board = layout.board
+    data = _rules_data(rules) if rules is not None else {}
+    spec = data.get("fab", JLCPCB_LIMITS)
+    gate = GateResult("PCB-FABLIMITS", "the board is within its fab's published limits")
+    if spec == "none":
+        return not_run(gate.id, gate.title, 'the rules file names no fab ("fab": "none")')
+    if not isinstance(spec, dict):
+        gate.add(Finding("rules", (str(rules),), 'rules file cannot be used: "fab" is "none" or '
+                         "a set of limits"))
+        return gate.close()
+    multi = len(board.layers) > 2
+
+    def limit(key: str) -> float | None:
+        value = spec.get(key)
+        if isinstance(value, dict):
+            value = value.get("multilayer" if multi else "two_layer")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    worst = _Worst()
+    rounding = CLEARANCE_ROUNDING_MM
+
+    def flag(rule: str, where: str, objects: tuple[str, ...], message: str, at: Point,
+             measured: float, value: float) -> None:
+        worst.add((rule, *sorted(objects)), Finding(where, objects, message, at=at,
+                                                     measured=measured, limit=value))
+
+    trace_min = limit("trace_mm")
+    for seg in board.segments:
+        if trace_min is not None and seg.width < trace_min - rounding:
+            flag("trace", board.layer_name(seg.layer), (seg.label,), "trace is narrower than the "
+                 "fab makes", seg.a, seg.width, trace_min)
+    space, pad_trace, smd_smd = limit("space_mm"), limit("pad_to_trace_mm"), limit("smd_pad_to_pad_mm")
+    reach = max(v or 0.0 for v in (space, pad_trace, smd_smd))
+    for layer in sorted(layout.layers):
+        where = board.layer_name(layer)
+        for a, b in layout.pairs(layer, reach):
+            if a.net is not None and a.net == b.net:
+                continue
+            kinds = {a.kind, b.kind}
+            if kinds <= {"trace", "via"}:
+                rule, value, text = "space", space, "copper of two nets is closer than the fab spaces it"
+            elif "trace" in kinds:
+                rule, value, text = "pad_trace", pad_trace, "a trace is closer to a pad than the fab allows"
+            elif kinds == {"smd"} and a.ref.owner != b.ref.owner:
+                rule, value, text = "smd_smd", smd_smd, "pads of two parts are closer than the fab allows"
+            else:
+                continue                      # a part's own pads, and holes below
+            if value is None:
+                continue
+            gap = distance(a.shape, b.shape)
+            if gap < value - rounding:
+                flag(rule, where, (a.label, b.label), text, nearest_point(a.shape, b.shape), gap, value)
+
+    # holes: a via's, a through-hole pad's, a footprint's unplated one
+    holes: list[tuple[Point, float, str, str, str | None, str]] = []
+    paid = 0
+    cost = spec.get("paid_via") if isinstance(spec.get("paid_via"), dict) else {}
+    lands: dict[str, list[Pad]] = defaultdict(list)   # a part's pads without a hole
+    for pad in board.pads:
+        if not pad.via and pad.hole <= 0:
+            lands[pad.owner].append(pad)
+    for pad in board.pads:
+        if pad.hole <= 0 or (pad.via and not pad.drilled):
+            continue
+        # a plated hole inside another pad of its part is that pad's thermal via, not a pin
+        via = pad.via or any(distance(land.shape, pad.shape) <= 0.0 for land in lands[pad.owner])
+        holes.append((pad.at, pad.hole / 2.0, "via" if via else "pth", pad.owner, pad.net, pad.label))
+        if via:
+            size = 2.0 * pad.shape.radius
+            for key, value, measured, text in (
+                    ("via_drill_mm", limit("via_drill_mm"), pad.hole, "via drill is smaller than the fab drills"),
+                    ("via_pad_mm", limit("via_pad_mm"), size, "via pad is smaller than the fab makes"),
+                    ("via_pad_over_drill_mm", limit("via_pad_over_drill_mm"), size - pad.hole,
+                     "via pad is not wide enough over its drill")):
+                if value is not None and measured < value - rounding:
+                    flag(key, "board", (pad.label,), text, pad.at, measured, value)
+            if cost and (pad.hole < cost.get("drill_below_mm", 0.0) - rounding or (
+                    pad.hole <= cost.get("small_drill_up_to_mm", 0.0) + rounding
+                    and size < cost.get("pad_below_mm", 0.0) - rounding)):
+                paid += 1
+        else:
+            ring, value = _ring(pad), limit("pth_ring_mm")
+            if value is not None and ring < value - rounding:
+                flag("pth_ring", "board", (pad.label,), "annular ring is below what the fab makes",
+                     pad.at, ring, value)
+    plated = [(at, owner) for at, _r, _k, owner, _n, _l in holes]
+    holes += [(at, size / 2.0, "npth", owner, None, f"{owner} hole") for at, size, owner in board.holes
+              if not any(o == owner and math.dist(at, q) < 1e-3 for q, o in plated)]   # a pad's own
+    to_trace = {"via": limit("via_hole_to_trace_mm"), "pth": limit("pth_hole_to_trace_mm"),
+                "npth": limit("npth_hole_to_trace_mm")}
+    for at, radius, kind, owner, net, label in holes:
+        value = to_trace[kind]
+        if value is None:
+            continue
+        hole = Shape((at,), radius)
+        for layer, (items, grid) in layout.layers.items():
+            for j in grid.near(hole.box, value):
+                item = items[j]
+                if item.kind != "trace" or (net is not None and item.net == net):
+                    continue
+                gap = distance(hole, item.shape)
+                if gap < value - rounding:
+                    flag(f"{kind}_hole_trace", board.layer_name(layer), (label, item.label),
+                         f"a trace is closer to a {kind.upper() if kind != 'via' else 'via'} hole "
+                         "than the fab allows", at, gap, value)
+    via_hole, pth_hole = limit("via_hole_to_hole_mm"), limit("pth_hole_to_hole_mm")
+    cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for k, (at, *_rest) in enumerate(holes):
+        cells[(math.floor(at[0]), math.floor(at[1]))].append(k)
+    for k, (at, radius, kind, owner, _net, label) in enumerate(holes):
+        cx, cy = math.floor(at[0]), math.floor(at[1])
+        for m in (m for i in (cx - 1, cx, cx + 1) for j in (cy - 1, cy, cy + 1)
+                  for m in cells.get((i, j), ()) if m > k):
+            at2, radius2, kind2, owner2, _net2, label2 = holes[m]
+            if "via" in (kind, kind2):
+                value = via_hole
+            elif owner == owner2:
+                continue                      # a part's own holes: its footprint
+            else:
+                value = pth_hole
+            if value is None:
+                continue
+            gap = math.dist(at, at2) - radius - radius2
+            if gap < value - rounding:
+                flag("hole_hole", "board", (label, label2), "two holes are closer than the fab "
+                     "drills them", at, gap, value)
+    edge_min = limit("copper_to_edge_mm")
+    edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
+    for layer, (items, _grid) in layout.layers.items():
+        for item in items if edges and edge_min is not None else []:
+            if item.kind not in ("trace", "via"):
+                continue                      # a connector's pads may meet the edge by design
+            gap = min(distance(item.shape, Shape((p, q))) for p, q in edges)
+            if gap < edge_min - rounding and all(point_in_polygon(q, board.outline)
+                                                for q in item.shape.points):
+                flag("edge", board.layer_name(layer), (item.label,), "copper is closer to the "
+                     "board edge than the fab allows", item.shape.centre(), gap, edge_min)
+    gate.findings.extend(worst.found.values())
+    by_rule = Counter(key[0] for key in worst.found)
+    gate.limits.update({k: v for k, v in spec.items() if k != "paid_via"},
+                       layer_count="multilayer" if multi else "one or two layers")
+    gate.numbers.update(vias_at_extra_cost=paid, **{f"under_{k}": n for k, n in sorted(by_rule.items())})
+    return gate.close()
+
+
 # Two-pin parts whose ends are interchangeable: a resistor, inductor or ferrite bead placed
 # end for end is the same circuit. Capacitors and diodes are left out: some are polarised.
 UNPOLARIZED_PREFIXES = ("R", "L", "FB")
@@ -1564,6 +1741,6 @@ def run_board_gates(
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
             stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
-            fab(board),
+            fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), netlist(board, schematic, rules), native(board, native_folder)]

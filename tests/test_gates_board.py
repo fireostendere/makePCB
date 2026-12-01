@@ -34,7 +34,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
                         schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-LANDPATTERN", "PCB-VIAINPAD",
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
+        "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
@@ -172,6 +173,54 @@ def test_a_via_mark_on_an_end_in_a_pour_of_its_net_is_not_drilled(tmp_path: Path
     board = read_board(pcb.write(tmp_path))
     marks = {p.at: p.drilled for p in board.pads if p.via}
     assert marks[(6.0, 5.0)] is False and marks[(8.0, 5.0)] is True
+
+
+# ------------------------------------------------------------------------- PCB-FABLIMITS
+
+
+def _fab_board(tmp_path: Path, via_size: tuple[float, float], trace_y: float,
+               rules: dict | None = None) -> GateResult:
+    """A via of net A at (10, 10) and a trace of net B passing above it at trace_y."""
+    pcb = Pcb()
+    pcb.clearance = 0.09
+    pcb.via_size = via_size
+    pcb.via("A", (10.0, 10.0))
+    pcb.trace("B", [(5, trace_y), (15, trace_y, 0, 0.2)])
+    path = pcb.write(tmp_path)
+    kwargs = {}
+    if rules is not None:
+        kwargs["rules"] = tmp_path / "rules.json"
+        kwargs["rules"].write_text(json.dumps(rules))
+    return gate(path, "PCB-FABLIMITS", **kwargs)
+
+
+def test_a_trace_too_near_a_via_hole_fails_the_fab_limits(tmp_path: Path) -> None:
+    """JLCPCB keeps a trace 0.2 mm from a via's hole. A 0.38/0.2 via with 0.10 mm of copper
+    between it and a trace meets the board's clearance and puts the hole 0.19 mm away."""
+    found = _fab_board(tmp_path, (0.38, 0.2), 10.0 + 0.19 + 0.10 + 0.1)
+    assert [f.message for f in found.findings] == ["a trace is closer to a via hole than the fab allows"]
+    assert round(found.findings[0].measured, 3) == 0.19 and found.findings[0].limit == 0.2
+    assert found.numbers["vias_at_extra_cost"] == 1   # a 0.2 mm drill under a 0.45 mm pad
+
+
+def test_a_standard_via_with_room_passes_the_fab_limits(tmp_path: Path) -> None:
+    found = _fab_board(tmp_path, (0.45, 0.3), 10.0 + 0.225 + 0.15 + 0.1)
+    assert found.status == "PASS" and found.numbers["vias_at_extra_cost"] == 0
+
+
+def test_two_via_holes_too_close_fail_the_fab_limits(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.via("A", (10.0, 10.0))
+    pcb.via("B", (10.0, 10.45))   # 0.3 mm holes: 0.15 mm apart, JLCPCB drills 0.2
+    found = gate(pcb.write(tmp_path), "PCB-FABLIMITS")
+    assert "two holes are closer than the fab drills them" in messages(found)
+
+
+def test_the_rules_file_names_another_fab_or_none(tmp_path: Path) -> None:
+    y = 10.0 + 0.225 + 0.15 + 0.1
+    assert _fab_board(tmp_path, (0.45, 0.3), y, {"fab": "none"}).status == "NOT_RUN"
+    strict = _fab_board(tmp_path, (0.45, 0.3), y, {"fab": {"name": "strict", "trace_mm": 0.25}})
+    assert [f.message for f in strict.findings] == ["trace is narrower than the fab makes"]
 
 
 # ------------------------------------------------------------------------- PCB-UNROUTED
@@ -556,7 +605,8 @@ def test_copper_too_close_fails_the_clearance_gate(tmp_path, net, points, said, 
     pcb = base_board()
     pcb.trace(net, points)
     path = pcb.write(tmp_path)
-    assert failed(path) == {"PCB-CLEARANCE", "PCB-STUB"}  # the probe trace ends in the air on purpose
+    # the probe trace ends in the air on purpose; closer than the fab's own limits too, mostly
+    assert {"PCB-CLEARANCE", "PCB-STUB"} <= failed(path) <= {"PCB-CLEARANCE", "PCB-STUB", "PCB-FABLIMITS"}
     result = gate(path, "PCB-CLEARANCE")
     assert said in messages(result)
     assert min(f.measured for f in result.findings if f.measured is not None) == \
