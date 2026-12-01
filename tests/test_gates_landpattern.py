@@ -180,3 +180,18 @@ def test_a_trace_ending_in_the_air_is_a_stub_one_tapping_its_pour_is_not(tmp_pat
     pcb = base_board()
     pcb.trace("GND", [(15, 10), (16, 11, 0, 0.25, "via"), (16, 13, 1, 0.25)])  # via into the bottom GND pour
     assert stub(pcb.write(tmp_path)).status == "PASS"
+
+
+def test_a_via_in_a_test_point_fails_the_via_in_pad_gate(tmp_path: Path) -> None:
+    """A probe lands on a test point's pad; a via in it puts a hole there (the KVM board's CC_BP)."""
+    from makepcb.synthetic import Pcb
+    pcb = Pcb()
+    pcb.comp("TP1", "TestPoint", (10, 10), {1: "A"})
+    pcb.comp("TP2", "TestPoint", (14, 10), {1: "B"})
+    pcb.via("A", (10.0, 10.0))     # in TP1
+    pcb.via("B", (15.6, 10.0))     # beside TP2
+    found = run_gates(pcb.write(tmp_path))
+    gate = next(g for g in found if g.id == "PCB-VIAINPAD")
+    assert [(f.objects[0], f.message) for f in gate.findings] == [
+        ("TP1 pad TP", "via in a test point: the probe lands on its hole")]
+    assert gate.numbers["test_points"] == 2

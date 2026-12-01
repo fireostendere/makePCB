@@ -224,8 +224,13 @@ BOARD_LIBRARY = """
     </TopSegments>
     <BotSegments><Item X1="-0.9" Y1="0.1" X2="-0.1" Y2="0.9"/><Item X1="0.1" Y1="-0.9" X2="0.9" Y2="-0.1"/>
     </BotSegments></MaskPaste></PadStyle>
+  <PadStyle Name="Probe" Type="Surface"><MainStack Shape="Rectangle" Width="1" Height="1"/>
+   <MaskPaste TopPaste="No Solder" BotPaste="No Solder"/></PadStyle>
  </PadStyles>
  <Patterns>
+  <Pattern PatternStyle="TestPoint"><Name>TP</Name><Pads>
+   <Pad Id="1" Style="Probe" X="0" Y="0" Angle="0" Side="Top"><Number>TP</Number></Pad>
+  </Pads></Pattern>
   <Pattern PatternStyle="Chip"><Name>CHIP</Name><Pads>
    <Pad Id="1" Style="Smd" X="-1" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
    <Pad Id="2" Style="Smd" X="1" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad>

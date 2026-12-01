@@ -1608,8 +1608,21 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
             what = ("via in the pad: solder runs down its drill" if gap <= 0.0 else
                     "via against the pad: no solder-mask web between them")
             gate.add(Finding(where, (p.label, v.label), what, v.at, max(gap, 0.0), VIA_PAD_WEB_MM))
+    # A test point (a part of one unsoldered pad) is where a probe lands: not on a hole.
+    pads_of: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if not p.via:
+            pads_of[p.owner].append(p)
+    probes = [ps[0] for ps in pads_of.values() if len(ps) == 1 and not ps[0].paste and ps[0].hole <= 0]
+    for v in drilled:
+        for p in probes:
+            if distance(v.shape, p.shape) <= 0.0 and (p.layers is None or p.layers & set(board.layers)):
+                where = board.layer_name(next(iter(p.layers))) if p.layers else "board"
+                gate.add(Finding(where, (p.label, v.label), "via in a test point: the probe lands "
+                                 "on its hole", v.at, 0.0, 0.0))
     gate.limits.update(web_mm=VIA_PAD_WEB_MM)
-    gate.numbers.update(vias=len(drilled), soldered_pads=len(pads), thermal_pads_left_out=len(listed))
+    gate.numbers.update(vias=len(drilled), soldered_pads=len(pads), thermal_pads_left_out=len(listed),
+                        test_points=len(probes))
     return gate.close()
 
 
