@@ -91,6 +91,7 @@ class Layout:
         self.node_count = len(board.pads) + len(board.segments)
         self._pour_links: list[tuple[str, int, int]] | None = None
         self.pour_nodes = 0
+        self.pour_layer: dict[int, int] = {}  # pour node -> its layer
         self.pours_by_outline = 0
         self.layers: dict[int, tuple[list[Copper], Grid]] = {}
         for layer in sorted(set(board.layers) | {s.layer for s in board.segments}):
@@ -126,12 +127,14 @@ class Layout:
                         links += [(item.net, c.node, node) for c in coppers
                                   if point_in_polygon(c.shape.centre(), item.outline)]
                         self.pours_by_outline += 1
+                    self.pour_layer[node] = item.layer
                     node += 1
                     continue
                 islands: dict[int, int] = {}
                 for c in coppers:
                     for island in item.fill.islands_of(c.shape, CONTACT_TOLERANCE_MM):
                         target = islands.setdefault(island, node + len(islands))
+                        self.pour_layer[target] = item.layer
                         links.append((item.net, c.node, target))
                 node += len(islands)
             self._pour_links, self.pour_nodes = links, node - self.node_count
@@ -434,7 +437,8 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
     currents: dict[str, float] = {}
     feeds: dict[str, _Feed] = {}
     copper, rise = DEFAULT_COPPER_OZ, DEFAULT_TEMPERATURE_RISE_C
-    # a readable rules file with nothing on currents (only land patterns, say) leaves the defaults
+    # a rules file with nothing on currents (only land patterns, say) is read as declaring none:
+    # each supply net then fails until the file gives its current
     data = _rules_data(rules) if rules is not None else {}
     if rules is not None and (not data or {"nets", "copper_oz", "temperature_rise_c"} & set(data)):
         try:
@@ -459,9 +463,15 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
     narrowest: dict[str, float] = {}
     required: dict[str, float] = {}
     on_path: dict[str, dict[str, float]] = {}
+    undeclared: list[str] = []
     for name in names:
         match = ruled[name]
         if match is None and (is_ground(name) or not SUPPLY_NAME.match(name)):
+            continue
+        if match is None and rules is not None:  # the rules file is the place for its current
+            undeclared.append(name)
+            gate.add(Finding("rules", (name,), "supply net has no current in the rules file: "
+                             'declare its current ("nets")'))
             continue
         nodes = by_net.get(name, [])
         if not nodes:
@@ -517,6 +527,7 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
                              f"{wanted:.2f} mm (IPC-2221 for {amperes:g} A): {said}",
                              at=_mid(segs[0]), measured=segs[0].width, limit=round(wanted, 3)))
     gate.numbers.update(power_nets=len(narrowest), rules_file=rules is not None,
+                        supply_nets_without_current=undeclared,
                         narrowest_mm=narrowest,
                         required_mm={k: round(v, 3) for k, v in required.items()},
                         narrowest_on_the_path_mm=on_path)
@@ -688,8 +699,8 @@ def _on_board(shape: Shape, outline: tuple[Point, ...]) -> bool:
 def silk(layout: Layout) -> GateResult:
     board = layout.board
     margin = board.silk_clearance or 0.0
-    gate = GateResult("PCB-SILK", "silk texts are readable, clear of pads, vias and holes, "
-                      "and on the board",
+    gate = GateResult("PCB-SILK", "silk texts are readable; silk texts, lines and footprint marks "
+                      "are clear of pads, vias, holes and texts, and on the board",
                       limits={"min_height_mm": SILK_MIN_HEIGHT_MM, "clearance_mm": margin,
                               "upside_down_tolerance_deg": SILK_UPSIDE_DOWN_TOLERANCE_DEG})
     texts = [t for t in board.texts if "Silk" in t.layer]
@@ -740,9 +751,10 @@ def silk(layout: Layout) -> GateResult:
                         at=nearest_point(items[i][0], shape), measured=gap, limit=margin))
         for i, (shape, label, is_text) in enumerate(items):
             for j in grid.near(shape.box, 0.0):
-                if j > i and is_text and items[j][2] and distance(shape, items[j][0]) <= 0.0:
+                if j > i and (is_text or items[j][2]) and distance(shape, items[j][0]) <= 0.0:
                     worst.add((layer, label, items[j][1]), Finding(
-                        layer, (label, items[j][1]), "two silk texts overlap",
+                        layer, (label, items[j][1]), "two silk texts overlap" if is_text and items[j][2]
+                        else "a silk line or mark lies on a silk text",
                         at=nearest_point(shape, items[j][0]), measured=0.0))
     gate.findings.extend(worst.found.values())
     gate.numbers.update(silk_texts=len(texts), silk_strokes=len(strokes),
@@ -1089,6 +1101,14 @@ JLCPCB_LIMITS: dict[str, Any] = {
 }
 
 
+def _fab_value(spec: dict[str, Any], key: str, multi: bool) -> float | None:
+    """One of a fab's limits for a board of more than two layers (multi) or of one or two."""
+    value = spec.get(key)
+    if isinstance(value, dict):
+        value = value.get("multilayer" if multi else "two_layer")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     """The board against its fab's published limits, JLCPCB unless the rules file says otherwise.
     The board's own DRC values (PCB-CLEARANCE, PCB-FAB) do not stand in for them: a board drawn
@@ -1106,10 +1126,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     multi = len(board.layers) > 2
 
     def limit(key: str) -> float | None:
-        value = spec.get(key)
-        if isinstance(value, dict):
-            value = value.get("multilayer" if multi else "two_layer")
-        return float(value) if isinstance(value, (int, float)) else None
+        return _fab_value(spec, key, multi)
 
     worst = _Worst()
     rounding = CLEARANCE_ROUNDING_MM
@@ -1746,6 +1763,580 @@ def stub(layout: Layout) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-APPENDIX
+
+APPENDIX_OVERHANG_MM = 0.01  # a trace's tip past the pad it ends on; less is file rounding
+
+
+def _cut_segments(touch: dict[int, set[int]], first: int, last: int,
+                  is_pad: Callable[[int], bool]) -> set[int]:
+    """Segment nodes (first <= node < last) whose removal splits the pads of their piece of
+    copper apart: Tarjan's cut vertices, with the pads counted below each one."""
+    disc: dict[int, int] = {}
+    low: dict[int, int] = {}
+    pads: dict[int, int] = {}
+    needed: set[int] = set()
+    for root in list(touch):
+        if root in disc:
+            continue
+        cut_off: dict[int, list[int]] = defaultdict(list)  # node -> the children it cuts off
+        disc[root] = low[root] = len(disc)
+        pads[root] = is_pad(root)
+        stack: list[tuple[int, int | None, Iterator[int]]] = [(root, None, iter(touch[root]))]
+        while stack:
+            node, parent, rest = stack[-1]
+            for nxt in rest:
+                if nxt == parent:
+                    continue
+                if nxt in disc:
+                    low[node] = min(low[node], disc[nxt])
+                    continue
+                disc[nxt] = low[nxt] = len(disc)
+                pads[nxt] = is_pad(nxt)
+                stack.append((nxt, node, iter(touch.get(nxt, ()))))
+                break
+            else:
+                stack.pop()
+                if parent is not None:
+                    low[parent] = min(low[parent], low[node])
+                    pads[parent] += pads[node]
+                    if low[node] >= disc[parent]:
+                        cut_off[parent].append(node)
+        for node, children in cut_off.items():
+            if first <= node < last:
+                below = [pads[c] for c in children]
+                parts = sum(1 for n in below if n) + (pads[root] - sum(below) > 0)
+                if parts >= 2:
+                    needed.add(node)
+    return needed
+
+
+def _covered(seg: Segment, others: list[Shape]) -> bool:
+    """The trace's copper lies wholly inside other copper: every point of its outline, 0.01 mm
+    apart, is inside one of the shapes (the pad it runs into, the traces it turns between)."""
+    r = max(seg.width / 2.0 - CONTACT_TOLERANCE_MM, 0.0)
+    (ax, ay), (bx, by) = seg.a, seg.b
+    length = math.dist(seg.a, seg.b)
+    ux, uy = ((bx - ax) / length, (by - ay) / length) if length else (1.0, 0.0)
+    rim = [(e[0] + r * math.cos(t), e[1] + r * math.sin(t)) for e in (seg.a, seg.b)
+           for t in (2.0 * math.pi * k / 24 for k in range(24))]
+    steps = max(1, math.ceil(length / 0.01))
+    rim += [(ax + (bx - ax) * k / steps + side * -uy * r, ay + (by - ay) * k / steps + side * ux * r)
+            for k in range(steps + 1) for side in (-1.0, 0.0, 1.0)]
+    return all(any(distance(Shape((q,)), shape) <= 0.0 for shape in others) for q in rim)
+
+
+def appendix(layout: Layout) -> GateResult:
+    """Copper with no electrical job. (a) A trace, or a chain of traces, whose removal leaves every
+    pad-to-pad connection of its net as it is and that taps no pour of its net (through the traces
+    and vias it joins without passing a pad): dead ends, pieces from a pad back to it, second
+    paths. (b) The tip of a
+    trace past the pad or via it ends on, touching nothing else. (c) A via that at most one trace
+    reaches and that joins no pour and no copper of its net on another layer. PCB-STUB passes these:
+    their ends lie on copper of their own net."""
+    board = layout.board
+    gate = GateResult("PCB-APPENDIX", "no copper without a job: no trace that joins nothing new, "
+                      "no overhang past a pad, no orphan via",
+                      limits={"overhang_mm": APPENDIX_OVERHANG_MM,
+                              "contact_tolerance_mm": CONTACT_TOLERANCE_MM})
+    first, last = len(board.pads), layout.node_count
+    nets = {s.net for s in board.segments} | {p.net for p in board.pads if p.via and p.net}
+    touch = _net_copper(layout, nets)
+    groups: dict[tuple[str, int], int] = {}
+    for node, pad in enumerate(board.pads):   # pads a part joins inside itself
+        if not pad.via and pad.internal >= 0 and pad.net in nets:
+            other = groups.setdefault((pad.owner, pad.internal), node)
+            if other != node:
+                touch[node].add(other)
+                touch[other].add(node)
+
+    def is_pad(node: int) -> bool:
+        return node < first and not board.pads[node].via
+
+    def is_via(node: int) -> bool:
+        return node < first and board.pads[node].via
+
+    def seg(node: int) -> Segment:
+        return board.segments[node - first]
+
+    # (a) Traces, whole or from one end, that can go without splitting any pads their net joins.
+    # A trace joins a pad or via where its centre line reaches it: copper that only grazes one (a
+    # trace that leaves a pad, turns and runs on along its edge) does not stand in for the trace
+    # that enters it. A run of traces and vias that reaches a pour or plane of its net without
+    # passing a pad taps it and is left alone. Pieces are taken one after another, each tested with
+    # those before it gone, so that of two paths between the same pads only one is called spare.
+    copper = touch
+    touch = defaultdict(set)
+    for n, near in copper.items():
+        for m in near:
+            a, b = (n, m) if n >= m else (m, n)   # a: the segment, if one is
+            if first <= a < last and b < first and distance(
+                    Shape(tuple(dict.fromkeys((seg(a).a, seg(a).b)))), board.pads[b].shape) > CONTACT_TOLERANCE_MM:
+                continue
+            touch[n].add(m)
+    cut = _cut_segments(touch, first, last, is_pad)
+    run = list(range(last))
+
+    def root(n: int) -> int:
+        while run[n] != n:
+            run[n] = run[run[n]]
+            n = run[n]
+        return n
+
+    for n in range(last):
+        if n >= first or is_via(n):
+            for m in touch.get(n, ()):
+                if m < last and (m >= first or is_via(m)):
+                    run[root(n)] = root(m)
+    tapping = {root(n) for n in range(last) if (n >= first or is_via(n))
+               and any(m >= last for m in touch.get(n, ()))}
+    piece_of: dict[int, int] = {}   # node -> its piece of copper, before anything is taken away
+    for n in list(touch):
+        if n not in piece_of:
+            stack = [n]
+            while stack:
+                m = stack.pop()
+                if m not in piece_of:
+                    piece_of[m] = n
+                    stack += touch.get(m, ())
+
+    def splits(removed: set[int]) -> bool:
+        seen, parts = set(removed), Counter()
+        for begin in {m for n in removed for m in touch.get(n, ())} - removed:
+            if begin in seen:
+                continue
+            found, stack = False, [begin]
+            while stack:
+                node = stack.pop()
+                if node not in seen:
+                    seen.add(node)
+                    found = found or is_pad(node)
+                    stack += touch.get(node, ())
+            parts[piece_of[begin]] += found
+        return any(n >= 2 for n in parts.values())
+
+    by_trace: dict[int, list[int]] = defaultdict(list)
+    for offset, item in enumerate(board.segments):
+        by_trace[item.trace].append(first + offset)
+    removed: dict[str, set[int]] = defaultdict(set)
+    taps = hidden = 0
+    for nodes in by_trace.values():
+        net = seg(nodes[0]).net
+        if {root(n) for n in nodes} & tapping:
+            taps += 1
+            continue
+        if nodes[0] in cut and nodes[-1] in cut:
+            continue
+        gone = removed[net]
+        if not splits(gone | set(nodes)):
+            piece = list(nodes)
+        else:
+            ends = []
+            for ordered in (nodes, nodes[::-1]):
+                taken: list[int] = []
+                for n in ordered:
+                    if n in cut or splits(gone | set(taken) | {n}):
+                        break
+                    taken.append(n)
+                ends.append(taken)
+            piece = max(ends, key=lambda k: sum(seg(n).length for n in k))
+        # a piece wholly inside the copper it touches (the end of a trace run in to a pad's middle)
+        # adds no copper and is no appendix
+        shown = [n for n in piece if not _covered(seg(n), [
+            board.pads[m].shape if m < first else seg(m).shape
+            for m in touch.get(n, ()) if m < last and m not in piece])]
+        hidden += len(piece) - len(shown)
+        if not shown:
+            continue
+        gone |= set(shown)
+        segs = sorted((seg(n) for n in shown), key=lambda x: (-x.length, x.trace))
+        lands = sorted({board.pads[m].label for n in shown for m in touch.get(n, ()) if m < first})
+        said = ", ".join(lands[:3]) + (" ..." if len(lands) > 3 else "") or "nothing else"
+        length = sum(x.length for x in segs)
+        whole = "the whole trace" if len(shown) == len(nodes) else f"{len(shown)} segment(s) of the trace"
+        gate.add(Finding(board.layer_name(segs[0].layer), (net, segs[0].label),
+                         f"{whole}, {length:.2f} mm, join(s) nothing the net does not join without "
+                         f"it: it touches {said}", at=_mid(segs[0]), measured=length, limit=0.0))
+    spare = sum(len(v) for v in removed.values())
+
+    # (b) the tip of a trace past the pad or via it ends on
+    fills: dict[tuple[str, int], list[Any]] = defaultdict(list)
+    for item in board.pours:
+        if item.poured and item.net and item.fill is not None:
+            fills[(item.net, item.layer)].append(item.fill)
+    traces: dict[int, list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        traces[s.trace].append(s)
+    overhangs = 0
+    for trace_id, segs in traces.items():
+        for s, end, back in ((segs[0], segs[0].a, segs[0].b), (segs[-1], segs[-1].b, segs[-1].a)):
+            step = math.dist(end, back)
+            if step <= 0.0:
+                continue
+            r = s.width / 2.0
+            tip = Shape(((end[0] + (end[0] - back[0]) / step * r, end[1] + (end[1] - back[1]) / step * r),))
+            items, grid = layout.layers[s.layer]
+            spot = Shape((end,))
+            under = [c for j in grid.near(spot.box, CONTACT_TOLERANCE_MM) if (c := items[j]).kind != "trace"
+                     and c.net == s.net and distance(spot, c.shape) <= CONTACT_TOLERANCE_MM]
+            if not under or any(c.net == s.net and not (c.kind == "trace" and c.ref.trace == trace_id)
+                                and distance(tip, c.shape) <= CONTACT_TOLERANCE_MM
+                                for j in grid.near(tip.box, CONTACT_TOLERANCE_MM) for c in [items[j]]):
+                continue
+            if any(f.island_at(tip.points[0]) is not None for f in fills[(s.net, s.layer)]):
+                continue
+            past = min(distance(tip, c.shape) for c in under)
+            if past > APPENDIX_OVERHANG_MM:
+                overhangs += 1
+                gate.add(Finding(board.layer_name(s.layer), (s.net, s.label, under[0].label),
+                                 f"trace runs {past:.3f} mm past the edge of {under[0].label} it "
+                                 "ends on, into nothing", at=tip.points[0], measured=past,
+                                 limit=APPENDIX_OVERHANG_MM))
+
+    # (c) a via that at most one trace reaches and that joins no pour and no other layer
+    orphans = 0
+    for node, via in enumerate(board.pads):
+        if not (via.via and via.drilled and via.net in nets):
+            continue
+        near = copper.get(node, set())
+        if any(n >= last for n in near):
+            continue
+        reaching = {seg(n).trace for n in near if first <= n < last}
+        layers = {seg(n).layer for n in near if first <= n < last}
+        for n in near:
+            if n < first:
+                layers |= set(board.layers) if board.pads[n].layers is None else set(board.pads[n].layers)
+        if len(reaching) <= 1 and len(layers) < 2:
+            orphans += 1
+            gate.add(Finding("board", (via.net or "no net", via.label),
+                             f"via joins nothing: {len(reaching)} trace(s) reach it, on "
+                             f"{'+'.join(board.layer_name(x) for x in sorted(layers)) or 'no layer'} "
+                             "only, and it touches no pour", at=via.at, measured=float(len(reaching)),
+                             limit=2.0))
+    gate.numbers.update(segments=len(board.segments), spare_segments=spare,
+                        spare_inside_other_copper=hidden, traces_that_tap_a_pour=taps,
+                        overhangs=overhangs, orphan_vias=orphans)
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-PADENTRY
+
+PADENTRY_SQUARE_DEG = 10.0  # a trace enters a pad square to the edge it crosses, within this
+PADENTRY_FIT_MM = 0.01      # the trace's copper fits inside that edge, within this
+
+
+def _rect_frame(shape: Shape) -> tuple[Point, float, float, float] | None:
+    """Centre, turn, half length and half width of a pad that is a rectangle (corners rounded or
+    not), in its own axes; None for a round, oval or other pad."""
+    pts = shape.points
+    if not shape.filled or len(pts) < 4:
+        return None
+    a, b = max(zip(pts, (*pts[1:], pts[0]), strict=True), key=lambda e: math.dist(*e))
+    turn = math.atan2(b[1] - a[1], b[0] - a[0])
+    c, s = math.cos(turn), math.sin(turn)
+    x0, y0, x1, y1 = box_of([(p[0] * c + p[1] * s, -p[0] * s + p[1] * c) for p in pts])
+    if polygon_area(pts) < 0.85 * (x1 - x0) * (y1 - y0):
+        return None
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    return (cx * c - cy * s, cx * s + cy * c), turn, (x1 - x0) / 2.0, (y1 - y0) / 2.0
+
+
+def _off(u: Point, n: Point) -> float:
+    """Angle between two unit directions, degrees."""
+    return math.degrees(math.acos(max(-1.0, min(1.0, u[0] * n[0] + u[1] * n[1]))))
+
+
+def _side_entry(u: Point, r: float, along: float, half: float,
+                n: Point) -> list[tuple[str, float, float]]:
+    """What is wrong with a trace of half width r crossing a straight edge of half length `half`
+    at `along` from its middle, in direction u, the edge's inward normal n: (reason, measured, limit)."""
+    off = _off(u, n)
+    if off > 80.0:
+        return [("runs along the pad's edge instead of into it", off, PADENTRY_SQUARE_DEG)]
+    band = r / math.cos(math.radians(off))
+    found = []
+    if 2.0 * r > 2.0 * half + PADENTRY_FIT_MM:
+        found.append((f"is {2 * r:.2f} mm wide, wider than the {2 * half:.2f} mm pad edge it enters",
+                      2.0 * r, round(2.0 * half, 4)))
+    elif abs(along) + band > half + PADENTRY_FIT_MM:
+        found.append((f"enters across the pad's corner: its copper reaches "
+                      f"{abs(along) + band - half:.3f} mm past the edge's end",
+                      abs(along) + band - half, PADENTRY_FIT_MM))
+    if off > PADENTRY_SQUARE_DEG:
+        found.append((f"enters {off:.0f} degrees off square to the pad's edge", off,
+                       PADENTRY_SQUARE_DEG))
+    return found
+
+
+def _entry_faults(pad: Pad, x: Point, u: Point, r: float) -> list[tuple[str, float, float]]:
+    shape = pad.shape
+    frame = _rect_frame(shape)
+    if frame is not None:
+        (cx, cy), turn, hx, hy = frame
+        c, s = math.cos(turn), math.sin(turn)
+        lx, ly = (x[0] - cx) * c + (x[1] - cy) * s, -(x[0] - cx) * s + (x[1] - cy) * c
+        lu = (u[0] * c + u[1] * s, -u[0] * s + u[1] * c)
+        # the edge it crosses: at a corner, the one it runs into most squarely
+        sides = sorted([(_off(lu, (-math.copysign(1.0, lx), 0.0)), hx - abs(lx), ly, hy,
+                         (-math.copysign(1.0, lx), 0.0)),
+                        (_off(lu, (0.0, -math.copysign(1.0, ly))), hy - abs(ly), lx, hx,
+                         (0.0, -math.copysign(1.0, ly)))], key=lambda e: (e[0], e[1]))
+        near = min(e[1] for e in sides)
+        _off_deg, _gap, along, half, normal = next(e for e in sides if e[1] <= near + r)
+        return _side_entry(lu, r, along, half, normal)
+    if shape.filled:   # another polygon: square to the edge it crosses
+        a, b = min(shape.edges(), key=lambda e: point_segment_distance(x, *e))
+        length = math.dist(a, b) or 1.0
+        n = (-(b[1] - a[1]) / length, (b[0] - a[0]) / length)
+        if (shape.centre()[0] - x[0]) * n[0] + (shape.centre()[1] - x[1]) * n[1] < 0:
+            n = (-n[0], -n[1])
+        off = _off(u, n)
+        return [(f"enters {off:.0f} degrees off square to the pad's edge", off,
+                 PADENTRY_SQUARE_DEG)] if off > PADENTRY_SQUARE_DEG else []
+    p, q = shape.points[0], shape.points[-1]
+    axis = math.dist(p, q)
+    t = ((x[0] - p[0]) * (q[0] - p[0]) + (x[1] - p[1]) * (q[1] - p[1])) / axis ** 2 if axis else -1.0
+    if 0.0 < t < 1.0:   # the straight side of an oval pad
+        foot = (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+        d = math.dist(x, foot) or 1.0
+        return _side_entry(u, r, (t - 0.5) * axis, axis / 2.0,
+                           ((foot[0] - x[0]) / d, (foot[1] - x[1]) / d))
+    centre = p if t <= 0.0 else q      # a round pad, or the round end of an oval one: radial
+    d = math.dist(x, centre) or 1.0
+    off = _off(u, ((centre[0] - x[0]) / d, (centre[1] - x[1]) / d))
+    found = []
+    if 2.0 * r > 2.0 * shape.radius + PADENTRY_FIT_MM:
+        found.append((f"is {2 * r:.2f} mm wide, wider than the {2 * shape.radius:.2f} mm round pad",
+                      2.0 * r, round(2.0 * shape.radius, 4)))
+    if off > PADENTRY_SQUARE_DEG:
+        found.append((f"enters {off:.0f} degrees off the round pad's radius", off, PADENTRY_SQUARE_DEG))
+    return found
+
+
+def pad_entry(layout: Layout) -> GateResult:
+    """A trace that ends on a pad enters it through one edge, square to it, no wider than it and not
+    across a corner; a round pad, and the round end of an oval one, along its radius. Judged where
+    the trace's centre line crosses into the pad. A trace that never leaves the pad (between the
+    thermal vias of an exposed pad) is not judged, nor are a pour's spokes. A soldered SMD pad (with a
+    stencil opening) fails; a through-hole pad is a remark; an SMD pad without paste (a test point)
+    is counted, not judged."""
+    board = layout.board
+    gate = GateResult("PCB-PADENTRY", "traces enter pads through one edge, square to it",
+                      limits={"square_deg": PADENTRY_SQUARE_DEG, "fit_mm": PADENTRY_FIT_MM})
+    by_trace: dict[int, list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        by_trace[s.trace].append(s)
+    judged = soldered = through = skipped = 0
+    for segs in by_trace.values():
+        for path, s in ((_path(segs, True), segs[0]), (_path(segs, False), segs[-1])):
+            items, grid = layout.layers[s.layer]
+            end = Shape(tuple(path[:1]))
+            pads = sorted((distance(end, c.shape), c.label, c.ref) for j in grid.near(end.box, s.width)
+                          if (c := items[j]).kind in ("smd", "pad") and c.net == s.net
+                          and distance(end, c.shape) <= s.width / 2.0)
+            if not pads:
+                continue
+            pad = pads[0][2]       # the pad the end lies on, else the one its copper touches
+            if not (pad.through or pad.paste):
+                skipped += 1      # an SMD pad without paste: a test point, not soldered
+                continue
+            run = math.dist(path[0], path[1])
+            tip = (path[0][0] + (path[0][0] - path[1][0]) / run * s.width / 2.0,
+                   path[0][1] + (path[0][1] - path[1][1]) / run * s.width / 2.0) if run else path[0]
+
+            def inside(q: Point, pad: Pad = pad) -> bool:
+                return distance(Shape((q,)), pad.shape) <= 0.0
+
+            walk = [tip, *path] if inside(tip) else path
+            k = next((i for i, q in enumerate(walk) if not inside(q)), None)
+            if not k:
+                continue          # never leaves the pad, or only touches it from outside
+            out, into = walk[k], walk[k - 1]
+            for _ in range(30):   # where the centre line crosses the pad's edge
+                mid = ((out[0] + into[0]) / 2.0, (out[1] + into[1]) / 2.0)
+                out, into = (out, mid) if inside(mid) else (mid, into)
+            length = math.dist(walk[k], walk[k - 1])
+            u = ((walk[k - 1][0] - walk[k][0]) / length, (walk[k - 1][1] - walk[k][1]) / length)
+            judged += 1
+            faults = _entry_faults(pad, into, u, s.width / 2.0)
+            if not faults:
+                continue
+            soldered += not pad.through
+            through += pad.through
+            _reason, measured, limit = faults[0]
+            text = "; ".join(f[0] for f in faults)
+            gate.add(Finding(board.layer_name(s.layer), (pad.label, s.label, s.net),
+                             f"trace {text}" + (" (through-hole pad: a remark)" if pad.through else ""),
+                             at=into, measured=measured, limit=limit))
+    gate.blocks = soldered > 0 or not through   # only through-hole pads found: a remark
+    gate.numbers.update(entries=judged, soldered_pad_entries=soldered, through_hole_entries=through,
+                        unsoldered_pads_skipped=skipped)
+    return gate.close()
+
+
+def _path(segs: list[Segment], start: bool) -> list[Point]:
+    """The points of a trace from one end inward, on that end's layer."""
+    ordered = segs if start else segs[::-1]
+    layer = ordered[0].layer
+    points = [ordered[0].a if start else ordered[0].b]
+    for s in ordered:
+        if s.layer != layer:
+            break
+        points.append(s.b if start else s.a)
+    return points
+
+
+# --------------------------------------------------------------------------- PCB-SLIVER
+
+SLIVER_STEP_MM = 0.01       # the island outlines are measured at points this far apart
+SLIVER_ISLAND_MM2 = 1.0     # house: an island smaller than an 0805 part's two pads is no plane
+
+
+def _thin_places(rings: list[tuple[Point, ...]], room: float) -> list[tuple[float, Point]]:
+    """(width, place) at every point of an island's outline, SLIVER_STEP_MM apart, where the region
+    the outline encloses is narrower than `room` along the inward normal."""
+    edges: list[tuple[Point, Point, float, float, float]] = []
+    boxes = [box_of(r) for r in rings]
+    for k, ring in enumerate(rings):
+        depth = sum(1 for j, other in enumerate(rings) if j != k
+                    and boxes[j][0] <= ring[0][0] <= boxes[j][2] and boxes[j][1] <= ring[0][1] <= boxes[j][3]
+                    and point_in_polygon(ring[0], other))
+        turn = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, (*ring[1:], ring[0]), strict=True))
+        left = (turn > 0.0) == (depth % 2 == 0)   # the region lies left of the walking direction
+        for a, b in zip(ring, (*ring[1:], ring[0]), strict=True):
+            length = math.dist(a, b)
+            if length > 0.0:
+                dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+                edges.append((a, b, -dy if left else dy, dx if left else -dx, length))
+    cell = 0.25
+    cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, (a, b, *_rest) in enumerate(edges):
+        for gx in range(math.floor(min(a[0], b[0]) / cell), math.floor(max(a[0], b[0]) / cell) + 1):
+            for gy in range(math.floor(min(a[1], b[1]) / cell), math.floor(max(a[1], b[1]) / cell) + 1):
+                cells[(gx, gy)].append(i)
+    found = []
+    for i, (a, b, nx, ny, length) in enumerate(edges):
+        steps = max(1, math.ceil(length / SLIVER_STEP_MM))
+        for k in range(steps):
+            ox, oy = a[0] + (b[0] - a[0]) * k / steps, a[1] + (b[1] - a[1]) * k / steps
+            ex, ey = ox + nx * room, oy + ny * room
+            best = room
+            for gx in range(math.floor(min(ox, ex) / cell), math.floor(max(ox, ex) / cell) + 1):
+                for gy in range(math.floor(min(oy, ey) / cell), math.floor(max(oy, ey) / cell) + 1):
+                    for j in cells.get((gx, gy), ()):
+                        if j == i:
+                            continue
+                        (px, py), (qx, qy) = edges[j][0], edges[j][1]
+                        sx, sy = qx - px, qy - py
+                        den = nx * sy - ny * sx
+                        if abs(den) < 1e-12:
+                            continue
+                        wx, wy = px - ox, py - oy
+                        t = (wx * sy - wy * sx) / den
+                        if 1e-6 < t < best and -1e-9 <= (wx * ny - wy * nx) / den <= 1.0 + 1e-9:
+                            best = t
+            if best < room:
+                found.append((best, (ox, oy)))
+    return found
+
+
+def _stretches(places: list[tuple[float, Point]], reach: float) -> list[list[tuple[float, Point]]]:
+    """The thin places in groups: a needle's two sides, or a neck's, lie within `reach`."""
+    cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, (_w, q) in enumerate(places):
+        cells[(math.floor(q[0] / reach), math.floor(q[1] / reach))].append(i)
+    seen: set[int] = set()
+    groups = []
+    for i in range(len(places)):
+        if i in seen:
+            continue
+        group, edge = [], [i]
+        seen.add(i)
+        while edge:
+            k = edge.pop()
+            group.append(places[k])
+            x, y = places[k][1]
+            for gx in range(math.floor(x / reach) - 1, math.floor(x / reach) + 2):
+                for gy in range(math.floor(y / reach) - 1, math.floor(y / reach) + 2):
+                    for j in cells.get((gx, gy), ()):
+                        if j not in seen and math.dist(places[j][1], (x, y)) <= reach:
+                            seen.add(j)
+                            edge.append(j)
+        groups.append(group)
+    return groups
+
+
+def sliver(layout: Layout, rules: Path | None = None) -> GateResult:
+    """Poured copper as DipTrace saved it (the fill): every hatch line and island outline is drawn
+    with the pour's line width, spokes with theirs; none may be narrower than the fab etches. An
+    island's copper is the region inside its outline (<P>) grown by half that line on every side,
+    so where the region is narrower than the fab's finest trace the copper there is the pour's line
+    alone, laid over a room the fab could not etch: a needle or a neck between two clearance zones.
+    The region is measured exactly along its outline, from every point SLIVER_STEP_MM apart across
+    to the opposite side. A thin stretch at least as long as the copper limit is a finding; a
+    shorter one is a sharp corner narrowing to its point (counted). An island smaller than the pour's
+    own MinimumArea, or than SLIVER_ISLAND_MM2, is a fleck."""
+    board = layout.board
+    gate = GateResult("PCB-SLIVER", "poured copper has no needle, neck or fleck: no part narrower "
+                      "or smaller than a sound pour")
+    spec = _rules_data(rules).get("fab", JLCPCB_LIMITS) if rules is not None else JLCPCB_LIMITS
+    multi = len(board.layers) > 2
+    fab_min = (_fab_value(spec, "trace_mm", multi) if isinstance(spec, dict) else None) \
+        or _fab_value(JLCPCB_LIMITS, "trace_mm", multi) or 0.0
+    filled = [p for p in board.pours if p.poured and p.fill is not None]
+    no_rings = corners = islands_seen = 0
+    for item in filled:
+        fill = item.fill
+        assert fill is not None
+        where, net, line = board.layer_name(item.layer), item.net or "no net", fill.line_width
+        if line < fab_min - CLEARANCE_ROUNDING_MM:
+            gate.add(Finding(where, (net,), "the pour's line is narrower than the fab etches: every "
+                             "hatch line and island outline of the fill is this wide",
+                             measured=line, limit=fab_min))
+        thin = [shape for shape, _ in fill.spokes if 2.0 * shape.radius < fab_min - CLEARANCE_ROUNDING_MM]
+        if thin:
+            gate.add(Finding(where, (net,), f"{len(thin)} spoke(s) are narrower than the fab etches",
+                             at=thin[0].centre(), measured=min(2.0 * t.radius for t in thin), limit=fab_min))
+        if not fill.outlines:
+            no_rings += 1
+            continue
+        rings: dict[int, list[tuple[Point, ...]]] = defaultdict(list)
+        for ring, island in fill.outlines:
+            rings[island].append(ring)
+        limit = line + fab_min
+        least = max(item.min_area, SLIVER_ISLAND_MM2)
+        for island, outline in sorted(rings.items()):
+            islands_seen += 1
+            for group in _stretches(_thin_places(outline, fab_min), fab_min + 2.0 * SLIVER_STEP_MM):
+                x0, y0, x1, y1 = box_of([q for _w, q in group])
+                span = math.hypot(x1 - x0, y1 - y0)
+                if span < limit:
+                    corners += 1
+                    continue
+                width, at = min(group)
+                gate.add(Finding(where, (net, f"island {island}"),
+                                 f"needle or neck of poured copper: {line + width:.3f} mm wide over "
+                                 f"{span:.2f} mm (the pour's {line:g} mm line round a room of "
+                                 f"{width:.3f} mm)", at=at, measured=line + width, limit=round(limit, 4)))
+            depth = [sum(point_in_polygon(r[0], o) for o in outline if o is not r) for r in outline]
+            area = sum(polygon_area(r) * (1 if d % 2 == 0 else -1) for r, d in zip(outline, depth, strict=True))
+            area += line / 2.0 * sum(math.dist(a, b) for r in outline
+                                     for a, b in zip(r, (*r[1:], r[0]), strict=True))
+            if area < least:
+                box = box_of([p for r in outline for p in r])
+                gate.add(Finding(where, (net, f"island {island}"),
+                                 f"pour island of {area:.3f} mm2 is smaller than a sound pour",
+                                 at=((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0),
+                                 measured=area, limit=least))
+    gate.limits.update(fab_trace_mm=fab_min, step_mm=SLIVER_STEP_MM, island_mm2=SLIVER_ISLAND_MM2,
+                       copper_mm="the pour's line width + fab_trace_mm")
+    gate.numbers.update(pours_judged=len(filled), islands=islands_seen, sharp_corners=corners,
+                        pours_without_their_fill_in_the_file=sum(
+                            1 for p in board.pours if p.poured and p.fill is None),
+                        fills_without_island_outlines=no_rings)
+    return gate.close()
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None,
@@ -1756,4 +2347,5 @@ def run_board_gates(
             stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
-            stub(layout), netlist(board, schematic, rules), native(board, native_folder)]
+            stub(layout), appendix(layout), pad_entry(layout), sliver(layout, rules),
+            netlist(board, schematic, rules), native(board, native_folder)]

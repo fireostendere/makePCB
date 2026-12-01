@@ -210,7 +210,7 @@ def _board_project(tmp_path: Path, board_source: Path | None = None) -> Path:
 def test_board_stage_passes_a_board_that_passes_every_gate(tmp_path, capsys) -> None:
     assert quality_gate.main([str(_board_project(tmp_path))]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS    PCB-") == 18 and "board gates passed" in out
+    assert out.count("PASS    PCB-") == 21 and "board gates passed" in out
     assert "Pending: gate 1 (Electrical checks)" in out
 
 
@@ -223,12 +223,12 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
         "PCB-UNROUTED": "PASS", "PCB-ANGLES": "REMARK", "PCB-WIDTH": "FAIL", "PCB-VIAS": "PASS",
         "PCB-POUR": "PASS", "PCB-STITCH": "PASS", "PCB-SILK": "REMARK", "PCB-DIFFPAIR": "FAIL", "PCB-REFPLANE": "PASS",
         "PCB-CLEARANCE": "PASS", "PCB-FAB": "PASS", "PCB-FABLIMITS": "FAIL", "PCB-LANDPATTERN": "FAIL",
-        "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-NETLIST": "PASS",
-        "PCB-NATIVE": "FAIL",
+        "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
+        "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-NETLIST": "PASS", "PCB-NATIVE": "FAIL",
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],
-            counts["PCB-DIFFPAIR"]) == (10, 2, 18, 1)
+            counts["PCB-DIFFPAIR"]) == (10, 2, 21, 1)   # SILK: 3 of them footprint outlines
     assert any(item.startswith("PCB-ANGLES REMARK: 10 finding(s), first: ")
                for item in report["remarks"])
     assert any(item.startswith("PCB-WIDTH FAIL: 2 finding(s), first: ")

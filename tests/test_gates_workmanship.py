@@ -1,0 +1,240 @@
+"""Workmanship: copper without a job, pad entries, pour slivers, footprint silk, declared currents."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+from makepcb.synthetic import Pcb, base_board
+
+from makepcb import GateResult, run_gates
+
+
+def gate(path: Path, gate_id: str, **options: Path) -> GateResult:
+    return next(g for g in run_gates(path, **options) if g.id == gate_id)
+
+
+def text(result: GateResult) -> str:
+    return " | ".join(f.message for f in result.findings)
+
+
+# ------------------------------------------------------------------------- PCB-APPENDIX
+
+
+def test_the_base_board_has_no_copper_without_a_job(tmp_path: Path) -> None:
+    result = gate(base_board().write(tmp_path), "PCB-APPENDIX")
+    assert result.status == "PASS"
+    assert result.numbers["traces_that_tap_a_pour"] == 1   # GND, R2.2 to J1.2 through the via
+
+
+def test_a_trace_from_a_pad_back_to_it_joins_nothing(tmp_path: Path) -> None:
+    """Both ends on R1.2: PCB-STUB passes it, it joins nothing new."""
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (9, 11, 0, 0.25), (9.3, 11, 0, 0.25), (9.3, 10.2, 0, 0.25)])
+    path = pcb.write(tmp_path)
+    assert gate(path, "PCB-STUB").status == "PASS"
+    result = gate(path, "PCB-APPENDIX")
+    assert result.status == "FAIL" and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.objects[0] == "SIG" and "the whole trace" in finding.message
+    assert "it touches R1 pad 2" in finding.message
+    assert abs(finding.measured - 2.1) < 1e-9
+
+
+def test_of_two_paths_between_the_same_pads_one_is_spare(tmp_path: Path) -> None:
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (9, 11.5, 0, 0.25), (13, 11.5, 0, 0.25), (13, 10, 0, 0.25)])
+    result = gate(pcb.write(tmp_path), "PCB-APPENDIX")
+    assert result.status == "FAIL" and len(result.findings) == 1   # not both: one has to stay
+    assert "R1 pad 2, R2 pad 1" in result.findings[0].message
+
+
+def test_a_trace_tip_past_the_pad_it_ends_on_is_an_overhang(tmp_path: Path) -> None:
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (13.45, 10, 0, 0.25)])   # R2.1 ends at 13.5: the tip reaches 13.575
+    path = pcb.write(tmp_path)
+    assert gate(path, "PCB-STUB").status == "PASS"
+    result = gate(path, "PCB-APPENDIX")
+    assert [f.objects for f in result.findings] == [("SIG", "trace SIG #2", "R2 pad 1")]
+    assert "past the edge of R2 pad 1" in result.findings[0].message
+    assert abs(result.findings[0].measured - 0.075) < 1e-6
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (13.37, 10, 0, 0.25)])   # the tip stops at 13.495, inside the pad
+    assert gate(pcb.write(tmp_path), "PCB-APPENDIX").status == "PASS"
+
+
+def test_a_via_on_a_trace_that_joins_nothing_is_an_orphan(tmp_path: Path) -> None:
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (9, 11.5, 0, 0.25)])
+    pcb.via("SIG", (9.0, 11.5))
+    result = gate(pcb.write(tmp_path), "PCB-APPENDIX")
+    assert result.numbers["orphan_vias"] == 1
+    orphan = next(f for f in result.findings if f.objects[1].startswith("via"))
+    assert orphan.objects == ("SIG", "via SIG (9.00, 11.50)") and "via joins nothing" in orphan.message
+    assert any("the whole trace" in f.message for f in result.findings)   # and its trace
+
+
+def test_a_via_that_joins_two_layers_or_a_pour_is_no_orphan(tmp_path: Path) -> None:
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (9, 11.5, 0, 0.25)])
+    pcb.via("SIG", (9.0, 11.5))
+    pcb.comp("R3", "Chip", (11, 15), {1: "SIG", 2: "GND"}, side="Bottom", silk=None)  # 1 at x=12
+    pcb.trace("SIG", [(9, 11.5), (9, 13, 1, 0.25), (12, 13, 1, 0.25), (12, 15, 1, 0.25)])
+    pcb.via("GND", (14.0, 17.0))                                         # in the GND pours
+    result = gate(pcb.write(tmp_path), "PCB-APPENDIX")
+    assert result.numbers["orphan_vias"] == 0, text(result)
+
+
+# ------------------------------------------------------------------------- PCB-PADENTRY
+
+
+def test_traces_that_enter_square_to_an_edge_pass(tmp_path: Path) -> None:
+    result = gate(base_board().write(tmp_path), "PCB-PADENTRY")
+    assert result.status == "PASS" and result.numbers["entries"] == 6
+
+
+def test_a_trace_across_the_corner_of_a_soldered_pad_fails(tmp_path: Path) -> None:
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (10.5, 10, 0, 0.25), (11.5, 11, 0, 0.25), (12, 11, 0, 0.25),
+                      (13, 10, 0, 0.25)])   # into R2.1 at its corner (12.5, 10.5), at 45 degrees
+    result = gate(pcb.write(tmp_path), "PCB-PADENTRY")
+    assert result.status == "FAIL" and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.objects[:2] == ("R2 pad 1", "trace SIG #2")
+    assert "across the pad's corner" in finding.message and "45 degrees off square" in finding.message
+
+
+def test_a_trace_wider_than_the_pad_edge_fails(tmp_path: Path) -> None:
+    result = gate(base_board(supply_width=1.2).write(tmp_path), "PCB-PADENTRY")
+    assert result.status == "FAIL"
+    assert "1.20 mm wide, wider than the 1.00 mm pad edge it enters" in text(result)
+
+
+def test_an_oblique_entry_into_a_through_hole_pad_is_a_remark(tmp_path: Path) -> None:
+    pcb = base_board()
+    pcb.nets["+5V"] = []   # out of J1.1 across its corner, then square into R1.1
+    pcb.trace("+5V", [(1.73, 5), (3.73, 7, 0, 0.5), (3.73, 10, 0, 0.5), (7, 10, 0, 0.5)])
+    result = gate(pcb.write(tmp_path), "PCB-PADENTRY")
+    assert result.status == "REMARK" and result.numbers["through_hole_entries"] == 1
+    assert "(through-hole pad: a remark)" in text(result)
+
+
+def test_a_round_pad_is_entered_along_its_radius(tmp_path: Path) -> None:
+    for start, status in ((10.0, "PASS"), (10.4, "REMARK")):
+        pcb = Pcb()
+        pcb.comp("J2", "Dot", (10, 10), {1: "A"}, silk=None)
+        pcb.comp("R1", "Chip", (14, 12), {1: "A", 2: "B"}, silk=None)
+        pcb.trace("A", [(start, 10), (start, 12, 0, 0.25), (13, 12, 0, 0.25)])
+        result = gate(pcb.write(tmp_path), "PCB-PADENTRY")
+        assert result.status == status, text(result)
+    assert "30 degrees off the round pad's radius" in text(result)
+
+
+def test_a_trace_between_vias_inside_a_pad_is_not_judged(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {9: "GND"})
+    pcb.trace("GND", [(9.5, 9.5), (10.5, 10.5, 0, 0.25)])   # between the thermal vias
+    result = gate(pcb.write(tmp_path), "PCB-PADENTRY")
+    assert result.status == "PASS" and result.numbers["entries"] == 0
+
+
+# ------------------------------------------------------------------------- PCB-SLIVER
+
+SQUARE = [(1.0, 1.0), (10.0, 1.0), (10.0, 10.0), (1.0, 10.0)]
+FILL = ([(1.0, 1.0, 10.0, 10.0, 0)], [])
+
+
+def sliver(tmp_path: Path, outlines: list, line_width: float = 0.2) -> GateResult:
+    pcb = Pcb()
+    pcb.pour(0, fill=FILL, outlines=outlines, line_width=line_width)
+    return gate(pcb.write(tmp_path), "PCB-SLIVER")
+
+
+def test_a_sound_pour_passes_and_a_sharp_corner_is_only_counted(tmp_path: Path) -> None:
+    assert sliver(tmp_path, [(SQUARE, 0)]).status == "PASS"
+    wedge = [(1.0, 1.0), (10.0, 1.0), (1.0, 1.5)]       # a 3 degree point at (10, 1)
+    corner = [(1.0, 1.0), (10.0, 1.0), (10.0, 10.0)]    # 45 degrees at (1, 1) and (10, 10)
+    result = sliver(tmp_path, [(corner, 0)])
+    assert result.status == "PASS" and result.numbers["sharp_corners"] >= 1
+    assert sliver(tmp_path, [(wedge, 0)]).status == "FAIL"          # that one is a needle
+
+
+def test_a_needle_of_poured_copper_fails(tmp_path: Path) -> None:
+    """A spike 0.03 mm wide inside the outline: 0.23 mm of copper, the pour's 0.2 mm line alone."""
+    spike = [(1.0, 1.0), (10.0, 1.0), (10.0, 10.0), (5.015, 10.0), (5.015, 12.0), (4.985, 12.0),
+             (4.985, 10.0), (1.0, 10.0)]
+    result = sliver(tmp_path, [(spike, 0)])
+    assert result.status == "FAIL" and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.objects == ("GND", "island 0") and "needle or neck" in finding.message
+    assert abs(finding.measured - 0.23) < 0.001 and abs(finding.limit - 0.3) < 1e-9  # 0.2 + 0.1
+
+
+def test_a_neck_between_a_hole_and_the_edge_fails(tmp_path: Path) -> None:
+    hole = [(1.05, 3.0), (1.05, 8.0), (6.0, 8.0), (6.0, 3.0)]      # drawn the other way round
+    result = sliver(tmp_path, [(SQUARE, 0), (hole, 0)])
+    assert result.status == "FAIL" and "round a room of 0.050 mm" in text(result)
+    roomy = [(1.5, 3.0), (1.5, 8.0), (6.0, 8.0), (6.0, 3.0)]
+    assert sliver(tmp_path, [(SQUARE, 0), (roomy, 0)]).status == "PASS"
+
+
+def test_a_fleck_of_pour_and_a_line_the_fab_cannot_etch_fail(tmp_path: Path) -> None:
+    fleck = [(12.0, 12.0), (12.5, 12.0), (12.5, 12.5), (12.0, 12.5)]
+    result = sliver(tmp_path, [(SQUARE, 0), (fleck, 1)])
+    assert "pour island of 0.450 mm2 is smaller than a sound pour" in text(result)
+    result = sliver(tmp_path, [(SQUARE, 0)], line_width=0.08)
+    assert "the pour's line is narrower than the fab etches" in text(result)
+
+
+def test_without_its_fill_a_pour_is_counted_not_judged(tmp_path: Path) -> None:
+    result = gate(base_board().write(tmp_path), "PCB-SLIVER")
+    assert result.status == "PASS" and result.numbers["pours_without_their_fill_in_the_file"] == 2
+
+
+# ------------------------------------------------------------------------- PCB-SILK
+
+
+def polar(tmp_path: Path, **extra: object) -> GateResult:
+    pcb = Pcb()
+    pcb.comp("C1", "Polar", (10, 10), {1: "A", 2: "B"}, silk=extra.get("silk", (0.0, -2.5)))
+    if extra.get("via"):
+        pcb.via("X", (9.0, 11.2))
+    return gate(pcb.write(tmp_path), "PCB-SILK")
+
+
+def test_a_footprint_polarity_mark_clear_of_pads_and_text_passes(tmp_path: Path) -> None:
+    result = polar(tmp_path)
+    assert result.status == "PASS" and result.numbers["silk_strokes"] == 2
+
+
+def test_a_footprint_mark_on_a_via_or_on_a_text_is_a_silk_finding(tmp_path: Path) -> None:
+    result = polar(tmp_path, via=True)
+    assert result.status == "REMARK"
+    assert {f.objects for f in result.findings} >= {("C1 Top Silk line #1", "via X (9.00, 11.20)")}
+    result = polar(tmp_path, silk=(-1.0, 1.2))   # the RefDes right on the "+"
+    assert "a silk line or mark lies on a silk text" in text(result)
+
+
+def test_a_footprint_mark_turns_with_its_part(tmp_path: Path) -> None:
+    from makepcb.board_reader import read_board
+
+    pcb = Pcb()
+    pcb.comp("C1", "Polar", (10, 10), {1: "A", 2: "B"}, angle=math.pi / 2, silk=None)
+    marks = [s for _l, s, label in read_board(pcb.write(tmp_path)).strokes if label.startswith("C1")]
+    assert any(abs(p[0] - 8.8) < 1e-6 and abs(p[1] - 8.7) < 1e-6 for m in marks for p in m.points)
+
+
+# ------------------------------------------------------------------------- PCB-WIDTH
+
+
+def test_a_rules_file_that_gives_a_supply_net_no_current_fails(tmp_path: Path) -> None:
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"land_patterns": {}}))
+    path = base_board().write(tmp_path)
+    result = gate(path, "PCB-WIDTH", rules=rules)
+    assert result.status == "FAIL" and result.numbers["supply_nets_without_current"] == ["+5V"]
+    assert 'declare its current ("nets")' in text(result)
+    rules.write_text(json.dumps({"nets": {"+5V": 1.0}}))
+    assert gate(path, "PCB-WIDTH", rules=rules).status == "PASS"
+    assert gate(path, "PCB-WIDTH").status == "PASS"   # no rules file: the 0.5 mm default, as before

@@ -68,7 +68,7 @@ def test_a_failing_gate_fails_offline_too_and_prints_its_findings(tmp_path: Path
     assert lines[2].startswith("FAIL    PCB-WIDTH")
     assert "PCB-WIDTH: Top: +5V, trace +5V #0: 2 segment(s), 10.3 mm, are narrower than " \
         "0.50 mm (house default for a supply net) at (1.73, 7.50) [0.250, limit 0.5]" in lines
-    assert lines[-2] == "FAIL: 18 gates, 1 failed, 0 with remarks, 2 not run"
+    assert lines[-2] == "FAIL: 21 gates, 1 failed, 0 with remarks, 2 not run"
 
 
 def test_json_output_and_the_rules_option(tmp_path: Path, capsys) -> None:

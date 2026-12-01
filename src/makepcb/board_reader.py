@@ -43,7 +43,10 @@ def _points(element: ET.Element) -> list[Point]:
 
 def _fill(element: ET.Element | None, line_width: float) -> Fill | None:
     """<Fill>: <L> holds "x1 y1 x2 y2 island" per hatch line, <S> "x1 y1 x2 y2 width island"
-    per spoke (DipTrace 5.3; seen on boards it poured and saved itself)."""
+    per spoke, <P r="island"> "x y x y ..." the line round each island and round each hole in it
+    (DipTrace 5.3; seen on boards it poured and saved itself). Every one of them is drawn with the
+    pour's line width: the copper edge lies half a line outside the <P> line (a 2.0 mm pad, a
+    0.35 mm clearance: its hole's <P> runs 1.454 mm from the pad's centre)."""
     if element is None:
         return None
     lines = [float(v) for v in (element.findtext("L") or "").split()]
@@ -57,10 +60,18 @@ def _fill(element: ET.Element | None, line_width: float) -> Fill | None:
         x0, y, x1, _, island = lines[i:i + 5]
         row = round((ys[0] - y) / pitch) if pitch > 0.0 else 0
         rows.setdefault(row, []).append((min(x0, x1), max(x0, x1), int(island)))
+    outlines = []
+    for ring in element.findall("P"):
+        values = [float(v) for v in (ring.text or "").split()]
+        points = list(zip(values[0::2], values[1::2], strict=False))
+        if len(points) > 1 and points[0] == points[-1]:
+            points.pop()
+        if len(points) > 2:
+            outlines.append((tuple(points), int(float(ring.get("r") or -1))))
     return Fill(ys[0], pitch, max(line_width, pitch) / 2.0, rows,
                 [(Shape(((spokes[i], spokes[i + 1]), (spokes[i + 2], spokes[i + 3])),
                         spokes[i + 4] / 2.0), int(spokes[i + 5]))
-                 for i in range(0, len(spokes), 6)])
+                 for i in range(0, len(spokes), 6)], line_width, outlines)
 
 
 @dataclass
@@ -136,6 +147,8 @@ class Fill:
     half_line: float
     rows: dict[int, list[tuple[float, float, int]]]  # row -> (x from, x to, island)
     spokes: list[tuple[Shape, int]]
+    line_width: float = 0.0  # the pour's line: every hatch line and island outline is this wide
+    outlines: list[tuple[tuple[Point, ...], int]] = field(default_factory=list)  # (<P> ring, island)
 
     def island_at(self, p: Point) -> int | None:
         """The island whose copper covers the point."""
@@ -170,6 +183,7 @@ class Pour:
     spoke: str
     outline: tuple[Point, ...]
     fill: Fill | None = None  # None: the file does not hold the poured copper
+    min_area: float = 0.0  # MinimumArea: DipTrace leaves out islands smaller than this, mm2
 
 
 @dataclass
@@ -286,6 +300,23 @@ def _paste(
         sx, sy = math.copysign(shrink, x1 - x0), math.copysign(shrink, y1 - y0)
         return [[(x0 + sx, y0 + sy), (x1 - sx, y0 + sy), (x1 - sx, y1 - sy), (x0 + sx, y1 - sy)]]
     return [local]  # shortcut: rounded and polygon pads keep their own outline as the opening
+
+
+def _stroke(element: ET.Element, place: Callable[[Point], Point]) -> Shape | None:
+    """A drawn shape: a line or polyline as itself, a polygon as its area, an obround (a pin-1
+    dot) as a capsule in its box, anything else (an arc, a rectangle) as its box, filled."""
+    drawn = _points(element)
+    if not drawn:
+        return None
+    kind, half = element.get("Type") or "?", _f(element, "LineWidth") / 2.0
+    if kind in ("Line", "Polyline", "Polygon"):
+        return Shape(tuple(place(p) for p in drawn), half, filled=kind == "Polygon")
+    x0, y0, x1, y1 = box_of(drawn)
+    if kind.endswith("Obround"):
+        r, cx, cy = min(x1 - x0, y1 - y0) / 2.0, (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        ends = ((x0 + r, cy), (x1 - r, cy)) if x1 - x0 >= y1 - y0 else ((cx, y0 + r), (cx, y1 - r))
+        return Shape(tuple(dict.fromkeys(place(p) for p in ends)), r + half)
+    return Shape(tuple(place(p) for p in rectangle((x0, y0, x1, y1)).points), half, filled=True)
 
 
 def _flip_layer(layer: str) -> str:
@@ -410,11 +441,17 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                           _f(hole_el, "HoleDiam") or _f(hole_el, "Diam"), refdes))
         for shape_el in pattern.findall("Shapes/Shape") if pattern is not None else []:
             layer = shape_el.get("Layer") or ""
-            if shape_el.get("Type") == "Text" and ("Silk" in layer or "Assy" in layer):
+            if "Silk" not in layer and "Assy" not in layer:
+                continue
+            if shape_el.get("Type") == "Text":
                 found = _text(shape_el, _flip_layer(layer) if under else layer, refdes, place,
                               default_pt, angle)
                 if found is not None:
                     texts.append(found)
+            elif (stroke := _stroke(shape_el, place)) is not None:  # a polarity mark, a body outline
+                side = _flip_layer(layer) if under else layer
+                strokes.append((side, stroke, f"{refdes} {side} "
+                                f"{(shape_el.get('Type') or '?').lower()} #{shape_el.get('Id')}"))
         points = (_f(comp, "MarkingFontSizeFloat") if comp.get("CustomMarkingFont") == "Y"
                   else 0.0) or default_pt
         shown = {"RefDes": refdes, "Value": comp.findtext("Value") or "",
@@ -479,7 +516,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     fills = {f.get("Id"): f for f in board.findall("CopperPourFills/Fill")}
     pours = [Pour(nets.get(p.get("NetId") or "") or None, int(p.get("Lay") or 0),
                   p.get("Poured") == "Y", p.get("Spoke") or "", tuple(_points(p)),
-                  _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)))
+                  _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)), _f(p, "MinimumArea"))
              for p in board.findall("CopperPours/CopperPour")]
     # A via mark on a trace end is drilled when copper of its net on another layer meets it there:
     # an SMD pad or another trace's end. A pour of its net is not enough: DipTrace drills no via on
@@ -508,13 +545,9 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
             if found is not None:
                 texts.append(found)
             continue
-        drawn = _points(shape_el)
-        if not drawn:
-            continue
-        if kind not in ("Line", "Polyline", "Polygon"):
-            drawn = list(rectangle(box_of(drawn)).points)
-        strokes.append((layer, Shape(tuple(drawn), _f(shape_el, "LineWidth") / 2.0,
-                                     filled=kind not in ("Line", "Polyline")), label))
+        stroke = _stroke(shape_el, lambda p: p)
+        if stroke is not None:
+            strokes.append((layer, stroke, label))
 
     outline_el = board.find("BoardOutline")
     outline = tuple(_points(outline_el)) if outline_el is not None else ()

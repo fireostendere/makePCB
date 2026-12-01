@@ -95,6 +95,20 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   another net and no split between two pours under it; inner signal traces keep their clearance moat from under the
   lanes. A tap from a trace into a plane is a static via, not a via mark on the trace's end, which DipTrace does
   not drill. Every gate that reads poured copper is run on a board DipTrace has just refilled and saved.
+- **Every board's rules declare the current of each supply net** (`nets` in the rules file): the width
+  of a power path follows its current, never a default. A supply net the rules leave out fails
+  PCB-WIDTH.
+- **Headers and connectors that stand side by side share their pin rows**: a 1x4 and a 2x3 header next
+  to each other start on the same row, so their pins line up for the cable and the eye.
+- **A trace enters a pad through one edge, square to it** (within 10 degrees), no wider than that edge
+  and not across a corner; a round pad along its radius. PCB-PADENTRY.
+- **No copper without a job: no stub, overhang or orphan via.** No trace that joins nothing the net
+  does not join without it (a dead end, a piece from a pad back to it, a second path), no trace tip
+  past the pad it ends on, no via that one trace reaches and that joins no plane or other layer.
+  PCB-APPENDIX.
+- **No pour sliver or needle**: no part of a pour that is only its own line over a room the fab could
+  not etch (a strip between two clearances, a tongue beside a via), no pour island smaller than
+  1 mm2. PCB-SLIVER.
 - **No copper is left behind**: when a via or a trace goes, the traces that ended on it go too or are
   re-landed; every trace end lands on copper of its net (a tap into its pour counts).
 - **Ports follow the pin order round the package.** Before an IC's ports (a hub's downstream pairs, a

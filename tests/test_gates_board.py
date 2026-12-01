@@ -36,7 +36,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
         "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
-        "PCB-THERMAL", "PCB-STUB", "PCB-NETLIST", "PCB-NATIVE"]
+        "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-NETLIST",
+        "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 
@@ -112,13 +113,6 @@ def test_a_line_named_after_a_supply_is_no_supply() -> None:
     from makepcb.text import SUPPLY_NAME
     assert all(SUPPLY_NAME.match(n) for n in ("+5V", "5V 2", "VBUS", "3V3", "VCC_IO"))
     assert not any(SUPPLY_NAME.match(n) for n in ("5V_EN", "VBUS_SENSE", "3V3_PG", "VIN_OK"))
-
-
-def test_a_rules_file_without_currents_leaves_the_default_widths(tmp_path: Path) -> None:
-    rules = tmp_path / "rules.json"
-    rules.write_text(json.dumps({"land_patterns": {}}))
-    path = base_board().write(tmp_path)
-    assert gate(path, "PCB-WIDTH", rules=rules).status == gate(path, "PCB-WIDTH").status == "PASS"
 
 
 def test_clearances_are_read_as_diptrace_5_3_writes_them(tmp_path: Path) -> None:
@@ -332,7 +326,7 @@ def test_a_rounded_land_is_read_with_its_corners_cut() -> None:
 
 def test_a_trace_off_the_45_degree_directions_fails_the_angle_gate(tmp_path: Path) -> None:
     path = base_board(supply_bend=(4, 10)).write(tmp_path)
-    assert failed(path) == {"PCB-ANGLES"}
+    assert failed(path) == {"PCB-ANGLES", "PCB-PADENTRY"}   # it also leaves J1.1 obliquely
     result = gate(path, "PCB-ANGLES")
     assert [f.objects for f in result.findings] == [("trace +5V #0",)]
     assert result.findings[0].measured == pytest.approx(20.58, abs=0.01)
@@ -340,7 +334,8 @@ def test_a_trace_off_the_45_degree_directions_fails_the_angle_gate(tmp_path: Pat
 
 
 def test_a_45_degree_segment_passes(tmp_path: Path) -> None:
-    assert failed(base_board(supply_bend=(6.73, 10)).write(tmp_path)) == set()
+    # the angle gate passes it; it runs into R1.1 at 45 degrees, which PCB-PADENTRY does not
+    assert failed(base_board(supply_bend=(6.73, 10)).write(tmp_path)) == {"PCB-PADENTRY"}
 
 
 # ------------------------------------------------------------------------- PCB-WIDTH
@@ -606,7 +601,8 @@ def test_copper_too_close_fails_the_clearance_gate(tmp_path, net, points, said, 
     pcb.trace(net, points)
     path = pcb.write(tmp_path)
     # the probe trace ends in the air on purpose; closer than the fab's own limits too, mostly
-    assert {"PCB-CLEARANCE", "PCB-STUB"} <= failed(path) <= {"PCB-CLEARANCE", "PCB-STUB", "PCB-FABLIMITS"}
+    assert {"PCB-CLEARANCE", "PCB-STUB"} <= failed(path) <= {
+        "PCB-CLEARANCE", "PCB-STUB", "PCB-FABLIMITS", "PCB-APPENDIX", "PCB-PADENTRY"}
     result = gate(path, "PCB-CLEARANCE")
     assert said in messages(result)
     assert min(f.measured for f in result.findings if f.measured is not None) == \

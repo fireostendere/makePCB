@@ -224,6 +224,8 @@ BOARD_LIBRARY = """
     </TopSegments>
     <BotSegments><Item X1="-0.9" Y1="0.1" X2="-0.1" Y2="0.9"/><Item X1="0.1" Y1="-0.9" X2="0.9" Y2="-0.1"/>
     </BotSegments></MaskPaste></PadStyle>
+  <PadStyle Name="Round" Type="Through" HoleType="Round" Hole="0.8">
+   <MainStack Shape="Ellipse" Width="1.6" Height="1.6"/></PadStyle>
   <PadStyle Name="Probe" Type="Surface"><MainStack Shape="Rectangle" Width="1" Height="1"/>
    <MaskPaste TopPaste="No Solder" BotPaste="No Solder"/></PadStyle>
  </PadStyles>
@@ -231,6 +233,16 @@ BOARD_LIBRARY = """
   <Pattern PatternStyle="TestPoint"><Name>TP</Name><Pads>
    <Pad Id="1" Style="Probe" X="0" Y="0" Angle="0" Side="Top"><Number>TP</Number></Pad>
   </Pads></Pattern>
+  <Pattern PatternStyle="Dot"><Name>PIN1</Name><Pads>
+   <Pad Id="1" Style="Round" X="0" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
+  </Pads></Pattern>
+  <Pattern PatternStyle="Polar"><Name>CAP-POLAR</Name><Pads>
+   <Pad Id="1" Style="Smd" X="-1" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
+   <Pad Id="2" Style="Smd" X="1" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad></Pads>
+   <Shapes><Shape Id="1" Type="Line" Layer="Top Silk" LineWidth="0.15"><Points>
+    <Point X="-1.3" Y="1.2"/><Point X="-0.7" Y="1.2"/></Points></Shape>
+    <Shape Id="2" Type="Line" Layer="Top Silk" LineWidth="0.15"><Points>
+    <Point X="-1" Y="0.9"/><Point X="-1" Y="1.5"/></Points></Shape></Shapes></Pattern>
   <Pattern PatternStyle="Chip"><Name>CHIP</Name><Pads>
    <Pad Id="1" Style="Smd" X="-1" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
    <Pad Id="2" Style="Smd" X="1" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad>
@@ -324,22 +336,27 @@ class Pcb:
 
     def pour(self, layer: int, *, net: str = "GND", poured: bool = True,
              spoke: str = "4 spoke", fill: tuple[list[tuple[float, float, float, float, int]],
-                                                 list[tuple[float, ...]]] | None = None) -> None:
+                                                 list[tuple[float, ...]]] | None = None,
+             outlines: list[tuple[list[tuple[float, float]], int]] | None = None,
+             line_width: float = 0.1) -> None:
         """fill: the copper as DipTrace saves it after pouring: boxes (x0, y0, x1, y1, island)
-        hatched every 0.1 mm, and spokes (x1, y1, x2, y2, width, island)."""
+        hatched every 0.1 mm, and spokes (x1, y1, x2, y2, width, island). outlines: the line
+        round each island and each hole in it (<P r="island">), drawn line_width wide."""
         w, h = self.size
         corners = [(0.5, 0.5), (w - 0.5, 0.5), (w - 0.5, h - 0.5), (0.5, h - 0.5)]
         body = "".join(f'<Point X="{x}" Y="{y}"/>' for x, y in corners)
         self.pours.append(
             f'<CopperPour Id="{len(self.pours)}" NetId="{self._net(net)}" Lay="{layer}" '
-            f'Poured="{"Y" if poured else "N"}" Spoke="{spoke}" LineWidth="0.1">'
+            f'Poured="{"Y" if poured else "N"}" Spoke="{spoke}" LineWidth="{line_width}">'
             f"<Points>{body}</Points></CopperPour>")
         if fill is not None:
             boxes, spokes = fill
             rows = [(x0, round(y0 + 0.1 * row, 4), x1, island) for x0, y0, x1, y1, island in boxes
                     for row in range(round((y1 - y0) / 0.1) + 1)]
             lines = " ".join(f"{x0} {y} {x1} {y} {island}" for x0, y, x1, island in rows)
-            self.fills.append(f'<Fill Id="{len(self.pours) - 1}"><L>{lines}</L><S>'
+            rings = "".join(f'<P r="{island}">{" ".join(f"{x} {y}" for x, y in ring)}</P>'
+                            for ring, island in outlines or [])
+            self.fills.append(f'<Fill Id="{len(self.pours) - 1}"><L>{lines}</L>{rings}<S>'
                               f'{" ".join(" ".join(map(str, s)) for s in spokes)}</S></Fill>')
 
     def xml(self) -> bytes:
