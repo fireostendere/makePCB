@@ -20,6 +20,15 @@ looks for at page fit.
   external parts, values and connections. A deviation is a decision, recorded with its reason
   and source, never a silent change.
 - Values come from the datasheet's own equations or tables, cited.
+- A pin the data sheet says to leave open stays open: no pull-up or pull-down added "to be safe".
+  (A CH334 hub's RESET# pulled up at power-up turns its charging mode on; the data sheet says to
+  leave it floating.)
+- Every rail's worst case holds every part on it: with the regulator's and the divider's tolerances
+  (and the load steps of a radio on the same rail) the rail stays inside each part's supply range
+  and above the highest threshold of its under-voltage reset.
+- The design names the part that is bought. A part swapped for price or stock goes into the
+  schematic (name, maker, order number) and gets its own data sheet's land pattern before the board
+  is built; the BOM is written from the schematic, never kept apart from it.
 
 ## Symbols
 
@@ -88,6 +97,13 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   not drill. Every gate that reads poured copper is run on a board DipTrace has just refilled and saved.
 - **No copper is left behind**: when a via or a trace goes, the traces that ended on it go too or are
   re-landed; every trace end lands on copper of its net (a tap into its pour counts).
+- **Ports follow the pin order round the package.** Before an IC's ports (a hub's downstream pairs, a
+  switch's channels) are tied to connectors on a board edge, the order of their pins round the package
+  (most number counter-clockwise) is checked against the order of the connectors along the edge; where
+  they differ, pairs must cross. The schematic's port assignment follows the floor plan, not the reverse.
+- **An edge connector stands at its drawing's PCB-edge dimension** (HRO TYPE-C-31-M-12: the locating-hole
+  line 5.79 mm from the edge), not where it merely fits. A connector that stands past the edge is ordered
+  without a V-cut neighbour.
 - A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance
   (the module maker's keep-out figure, e.g. Espressif's: 15 mm beside the antenna) is a copper keep-out on every
   copper layer: no trace, via, pad or pour there, bare laminate under and beside the antenna. The outline is not
