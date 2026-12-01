@@ -34,7 +34,7 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
                         schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-CLEARANCE", "PCB-FAB", "PCB-LANDPATTERN", "PCB-VIAINPAD",
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
@@ -71,6 +71,40 @@ def test_the_two_nets_of_a_declared_pair_keep_its_gap(tmp_path: Path) -> None:
         for side in ("Top", "Bottom")}  # the vias, on both layers they go through
     pairs = gate(tmp_path / "board.dipxml", "PCB-DIFFPAIR")
     assert "LANE_P / LANE_N" in pairs.numbers["lengths_mm"]
+
+
+def _lanes_over(tmp_path: Path, boxes: list[tuple[float, float, float, float, int]]) -> GateResult:
+    """A declared pair on Top, 0.5 mm apart, over a Bottom pour filled with these boxes."""
+    pcb = Pcb()
+    pcb.diff_pairs = [("LANE_P", "LANE_N")]
+    pcb.trace("LANE_P", [(3, 10), (17, 10, 0, 0.2)])
+    pcb.trace("LANE_N", [(3, 10.5), (17, 10.5, 0, 0.2)])
+    pcb.pour(1, net="GND", fill=(boxes, []))
+    return gate(pcb.write(tmp_path), "PCB-REFPLANE")
+
+
+def test_a_pair_runs_over_unbroken_plane_copper(tmp_path: Path) -> None:
+    assert _lanes_over(tmp_path, [(1, 1, 19, 19, 0)]).status == "PASS"
+
+
+def test_a_pair_over_a_split_in_the_plane_fails(tmp_path: Path) -> None:
+    found = _lanes_over(tmp_path, [(1, 1, 9, 19, 0), (10, 1, 19, 19, 1)])
+    assert found.status == "FAIL"
+    assert sorted(f.objects[0] for f in found.findings) == ["LANE_N", "LANE_P"]
+    assert all("over a gap in the copper of Bottom" in f.message for f in found.findings)
+
+
+def test_a_hole_narrower_than_the_lane_is_counted_not_failed(tmp_path: Path) -> None:
+    found = _lanes_over(tmp_path, [(1, 1, 9.8, 19, 0), (10.05, 1, 19, 19, 1)])  # 0.15 mm
+    assert found.status == "PASS" and found.numbers["centre_over_holes_mm"] > 0
+
+
+def test_without_poured_copper_the_plane_is_not_judged(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.diff_pairs = [("LANE_P", "LANE_N")]
+    pcb.trace("LANE_P", [(3, 10), (17, 10, 0, 0.2)])
+    pcb.trace("LANE_N", [(3, 10.5), (17, 10.5, 0, 0.2)])
+    assert gate(pcb.write(tmp_path), "PCB-REFPLANE").status == "NOT_RUN"
 
 
 def test_a_line_named_after_a_supply_is_no_supply() -> None:
@@ -126,6 +160,18 @@ def test_a_via_mark_is_drilled_only_where_copper_changes_layer(tmp_path: Path) -
     marks = {p.at: p.drilled for p in board.pads if p.via}
     assert marks[(2.0, 1.0)] is False and marks[(3.0, 1.0)] is True and marks[(6.0, 5.0)] is False
     assert board.stats["via_marks_not_drilled"] == 2
+
+
+def test_a_via_mark_on_an_end_in_a_pour_of_its_net_is_not_drilled(tmp_path: Path) -> None:
+    """DipTrace drills no via where a trace ends in a pour of its own net on another layer: on the
+    KVM board other nets' copper was poured right over seven such marks. A static via is drilled."""
+    pcb = Pcb()
+    pcb.trace("GND", [(5, 5), (6, 5, 0, 0.25, "via")])
+    pcb.pour(1, net="GND")
+    pcb.via("GND", (8.0, 5.0))
+    board = read_board(pcb.write(tmp_path))
+    marks = {p.at: p.drilled for p in board.pads if p.via}
+    assert marks[(6.0, 5.0)] is False and marks[(8.0, 5.0)] is True
 
 
 # ------------------------------------------------------------------------- PCB-UNROUTED

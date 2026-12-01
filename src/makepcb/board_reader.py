@@ -482,8 +482,10 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                   _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)))
              for p in board.findall("CopperPours/CopperPour")]
     # A via mark on a trace end is drilled when copper of its net on another layer meets it there:
-    # an SMD pad, another trace's end, or a pour (a tap to the plane). A mark on an end that meets
-    # nothing on another layer is kept in the file and drawn by DipTrace as no via.
+    # an SMD pad or another trace's end. A pour of its net is not enough: DipTrace drills no via on
+    # an end that only lies in such a pour (seven on the KVM board, other nets' copper poured right
+    # over them). A mark on an end that meets nothing on another layer is kept in the file and
+    # drawn by DipTrace as no via; a tap to a plane needs a static via.
     smd = [p for p in pads if not p.via and p.layers is not None and p.net]
     ends_at: dict[tuple[str, float, float], set[int]] = {}
     for seg in segments:
@@ -494,9 +496,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         on_pad = any(p.net == mark.net and layer not in (p.layers or ()) and
                      distance(here, p.shape) <= 0.0 for p in smd)
         meets = ends_at.get((mark.net or "", round(mark.at[0], 4), round(mark.at[1], 4)), set())
-        in_pour = any(pour.net == mark.net and pour.layer != layer and len(pour.outline) > 2 and
-                      point_in_polygon(mark.at, pour.outline) for pour in pours)
-        mark.drilled = on_pad or bool(meets - {layer}) or in_pour
+        mark.drilled = on_pad or bool(meets - {layer})
     stats["via_marks_not_drilled"] = sum(not p.drilled for p in pads if p.via)
     for shape_el in board.findall("Shapes/Shape"):
         layer, kind = shape_el.get("Layer") or "", shape_el.get("Type") or "?"

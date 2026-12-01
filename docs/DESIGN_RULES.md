@@ -81,6 +81,10 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   through a short neck to a via outside the pad.
 - **Under a thermal pad every layer is the pad's net**, stitched by its vias: no other signal, pour or
   part passes under it, and on a power layer the pad's net gets its own island there.
+- **A differential pair on an outer layer runs over unbroken plane copper** of the next layer in: no trace of
+  another net and no split between two pours under it; inner signal traces keep their clearance moat from under the
+  lanes. A tap from a trace into a plane is a static via, not a via mark on the trace's end, which DipTrace does
+  not drill. Every gate that reads poured copper is run on a board DipTrace has just refilled and saved.
 - **No copper is left behind**: when a via or a trace goes, the traces that ended on it go too or are
   re-landed; every trace end lands on copper of its net (a tap into its pour counts).
 - A module with a PCB antenna stays inside the board outline; the board stays solid. The antenna's clearance

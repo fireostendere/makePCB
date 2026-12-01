@@ -607,8 +607,22 @@ def pour(layout: Layout) -> GateResult:
                 gate.add(Finding(board.layer_name(layer), (item.net or "",),
                                  f"through-hole pads join the pour '{item.spoke or 'unset'}', "
                                  "not by thermal spokes", measured=float(holes)))
+    # DipTrace keeps poured copper clear of every other net. Copper of another net inside the
+    # saved fill was laid after the last refill: whatever the gates read from that fill (which
+    # pads a pour joins, the plane under a lane) is about a board that no longer exists.
+    stale: dict[str, int] = defaultdict(int)
+    for item in board.pours:
+        if not (item.poured and item.fill is not None) or item.layer not in layout.layers:
+            continue
+        for c in layout.layers[item.layer][0]:
+            if c.net != item.net and item.fill.island_at(c.shape.centre()) is not None:
+                stale[board.layer_name(item.layer)] += 1
+    for where, count in sorted(stale.items()):
+        gate.add(Finding(where, (), f"{count} trace(s), via(s) or pad(s) of other nets lie in the "
+                         f"poured copper: it was poured before them. {REFILL}",
+                         measured=float(count), limit=0.0))
     gate.numbers.update(outer_layers=len(outer), pours=len(board.pours), poured_gnd_pours=poured,
-                        through_hole_gnd_pads=holes)
+                        through_hole_gnd_pads=holes, copper_in_stale_fill=sum(stale.values()))
     return gate.close()
 
 
@@ -774,6 +788,92 @@ def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[i
             gate.add(Finding("board", (name, mate), f"layers differ: {shown(name)} against "
                              f"{shown(mate)}"))
     gate.numbers.update(pairs=len(pairs), lengths_mm=pairs)
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-REFPLANE
+
+REFPLANE_STEP_MM = 0.05
+REFPLANE_VIA_MM = 0.5  # beside a via or hole of the pair the plane has its clearance hole
+
+
+def refplane(layout: Layout) -> GateResult:
+    """A declared differential pair on an outer layer runs over poured copper of the next layer
+    in: where the plane is missing under its centre line (a trace of another net, a split
+    between two pours) the return current has to go round. Copper missing only under an edge
+    (the clearance hole of a via beside the lane) is counted, not a finding. Read from the
+    poured copper, so the board must be refilled and saved. A gap no longer than the lane is wide
+    is a clearance hole the lane passes over, counted, not a finding; a longer one is a crossing."""
+    board = layout.board
+    gate = GateResult("PCB-REFPLANE", "differential pairs on an outer layer run over unbroken "
+                      "plane copper of the next layer in",
+                      limits={"step_mm": REFPLANE_STEP_MM, "beside_pair_vias_mm": REFPLANE_VIA_MM})
+    nets = {n for pos, neg, _ in board.diff_pairs for n in (pos, neg)}
+    if not nets or len(board.layers) < 2:  # nothing to judge, as PCB-DIFFPAIR with no pair
+        gate.numbers.update(pair_nets=len(nets))
+        return gate.close()
+    under = {board.layers[0]: board.layers[1], board.layers[-1]: board.layers[-2]}
+    fills: dict[int, list[Any]] = defaultdict(list)
+    for item in board.pours:
+        if item.poured and item.fill is not None:
+            fills[item.layer].append(item.fill)
+    if not any(fills.get(layer) for layer in under.values()):
+        return not_run(gate.id, gate.title, "the file holds no poured copper on the layers next "
+                       "to the outer ones: refill the pours and save")
+    # where a pair changes layer the plane has the clearance holes of both its vias
+    mate = {a: b for pos, neg, _ in board.diff_pairs for a, b in ((pos, neg), (neg, pos))}
+    holes: dict[str, list[Point]] = defaultdict(list)
+    for pad in board.pads:
+        if pad.net in nets and (pad.through or (pad.via and pad.drilled)):
+            holes[pad.net].append(pad.at)
+            holes[mate[pad.net]].append(pad.at)
+    over = gaps = edges = holes_mm = 0.0
+    for seg in board.segments:
+        if seg.net not in nets or seg.layer not in under or seg.length <= 0.0:
+            continue
+        plane = under[seg.layer]
+        (ax, ay), (bx, by) = seg.a, seg.b
+        ux, uy = (bx - ax) / seg.length, (by - ay) / seg.length
+        half = seg.shape.radius
+        steps = max(1, round(seg.length / REFPLANE_STEP_MM))
+        over += seg.length
+        run: list[Point] = []
+
+        def close(run: list[Point], seg: Segment = seg, plane: int = plane) -> float:
+            nonlocal holes_mm
+            if len(run) < 2:
+                return 0.0
+            length = math.dist(run[0], run[-1])
+            if length <= 2.0 * seg.shape.radius + 1e-9:
+                holes_mm += length
+                return 0.0
+            gate.add(Finding(board.layer_name(seg.layer), (seg.net, seg.label),
+                             f"runs {length:.2f} mm over a gap in the copper of "
+                             f"{board.layer_name(plane)}", at=run[0], measured=length, limit=0.0))
+            return length
+
+        for k in range(steps + 1):
+            p = (ax + (bx - ax) * k / steps, ay + (by - ay) * k / steps)
+            if any(math.dist(p, h) < REFPLANE_VIA_MM for h in holes[seg.net]):
+                gaps += close(run)
+                run = []
+                continue
+            def on_plane(q: Point, plane: int = plane) -> bool:
+                return any(f.island_at(q) is not None for f in fills[plane])
+
+            covered = on_plane(p)
+            if covered and not (on_plane((p[0] - uy * half, p[1] + ux * half))
+                                and on_plane((p[0] + uy * half, p[1] - ux * half))):
+                edges += seg.length / (steps + 1)
+            if covered:
+                gaps += close(run)
+                run = []
+            else:
+                run.append(p)
+        gaps += close(run)
+    gate.numbers.update(pair_nets=len(nets), outer_length_mm=round(over, 1),
+                        over_gaps_mm=round(gaps, 2), centre_over_holes_mm=round(holes_mm, 2),
+                        edge_over_clearance_holes_mm=round(edges, 2))
     return gate.close()
 
 
@@ -1463,6 +1563,7 @@ def run_board_gates(
     board = path if isinstance(path, Board) else read_board(path)
     layout = Layout(board)
     return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
-            stitch(layout), silk(layout), diffpair(layout), clearance(layout), fab(board),
+            stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
+            fab(board),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), netlist(board, schematic, rules), native(board, native_folder)]
