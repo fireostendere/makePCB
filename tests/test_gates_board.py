@@ -211,6 +211,15 @@ def test_two_via_holes_too_close_fail_the_fab_limits(tmp_path: Path) -> None:
     assert "two holes are closer than the fab drills them" in messages(found)
 
 
+def test_pads_of_two_parts_on_one_net_that_touch_fail_the_fab_limits(tmp_path: Path) -> None:
+    """Two parts placed on one spot: their pads touch, and being one net, no copper rule sees it."""
+    pcb = Pcb()
+    pcb.comp("C1", "Chip", (10, 10), {1: "VCC", 2: "GND"})
+    pcb.comp("C2", "Chip", (8.2, 10), {1: "SIG", 2: "VCC"})   # C2 pad 2 lands on C1 pad 1
+    found = gate(pcb.write(tmp_path), "PCB-FABLIMITS")
+    assert "pads of two parts are closer than the fab allows" in messages(found)
+
+
 def test_the_rules_file_names_another_fab_or_none(tmp_path: Path) -> None:
     y = 10.0 + 0.225 + 0.15 + 0.1
     assert _fab_board(tmp_path, (0.45, 0.3), y, {"fab": "none"}).status == "NOT_RUN"

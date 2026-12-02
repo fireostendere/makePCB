@@ -1166,15 +1166,17 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     for layer in sorted(layout.layers):
         where = board.layer_name(layer)
         for a, b in layout.pairs(layer, reach):
-            if a.net is not None and a.net == b.net:
-                continue
             kinds = {a.kind, b.kind}
-            if kinds <= {"trace", "via"}:
+            # pads of two parts keep their gap whatever their nets: two pads of one net that touch
+            # are two parts on one spot, which no copper rule sees (C59 on C4, KVM modem 2026-12-02)
+            if kinds == {"smd"} and a.ref.owner != b.ref.owner:
+                rule, value, text = "smd_smd", smd_smd, "pads of two parts are closer than the fab allows"
+            elif a.net is not None and a.net == b.net:
+                continue
+            elif kinds <= {"trace", "via"}:
                 rule, value, text = "space", space, "copper of two nets is closer than the fab spaces it"
             elif "trace" in kinds:
                 rule, value, text = "pad_trace", pad_trace, "a trace is closer to a pad than the fab allows"
-            elif kinds == {"smd"} and a.ref.owner != b.ref.owner:
-                rule, value, text = "smd_smd", smd_smd, "pads of two parts are closer than the fab allows"
             else:
                 continue                      # a part's own pads, and holes below
             if value is None:
