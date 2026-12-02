@@ -20,6 +20,7 @@ from .geom import (
     Point,
     Shape,
     box_gap,
+    box_inside,
     box_of,
     distance,
     nearest_point,
@@ -2209,15 +2210,28 @@ SLIVER_STEP_MM = 0.01       # the island outlines are measured at points this fa
 SLIVER_ISLAND_MM2 = 1.0     # house: an island smaller than an 0805 part's two pads is no plane
 
 
+def _depths(rings: list[tuple[Point, ...]]) -> list[int]:
+    """How many of an island's other rings each ring lies in: an even count outlines copper, an odd
+    one a hole. DipTrace winds both either way. Rings of one island touch where the copper pinches,
+    so one corner of a ring may sit on another's line: a ring lies in a larger one when most of up
+    to nine of its corners do, and never in a smaller one (run 86's island 166 lost 2895 mm2 when
+    its outline's first corner was taken to lie in a 7 mm2 hole it touched)."""
+    areas = [polygon_area(r) for r in rings]
+    boxes = [box_of(r) for r in rings]
+    found = []
+    for k, ring in enumerate(rings):
+        probe = ring[::max(1, len(ring) // 9)][:9]
+        found.append(sum(1 for j, other in enumerate(rings)
+                         if j != k and areas[j] > areas[k] and box_inside(boxes[k], boxes[j])
+                         and 2 * sum(point_in_polygon(q, other) for q in probe) > len(probe)))
+    return found
+
+
 def _thin_places(rings: list[tuple[Point, ...]], room: float) -> list[tuple[float, Point]]:
     """(width, place) at every point of an island's outline, SLIVER_STEP_MM apart, where the region
     the outline encloses is narrower than `room` along the inward normal."""
     edges: list[tuple[Point, Point, float, float, float]] = []
-    boxes = [box_of(r) for r in rings]
-    for k, ring in enumerate(rings):
-        depth = sum(1 for j, other in enumerate(rings) if j != k
-                    and boxes[j][0] <= ring[0][0] <= boxes[j][2] and boxes[j][1] <= ring[0][1] <= boxes[j][3]
-                    and point_in_polygon(ring[0], other))
+    for ring, depth in zip(rings, _depths(rings), strict=True):
         turn = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, (*ring[1:], ring[0]), strict=True))
         left = (turn > 0.0) == (depth % 2 == 0)   # the region lies left of the walking direction
         for a, b in zip(ring, (*ring[1:], ring[0]), strict=True):
@@ -2335,8 +2349,8 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
                                  f"needle or neck of poured copper: {line + width:.3f} mm wide over "
                                  f"{span:.2f} mm (the pour's {line:g} mm line round a room of "
                                  f"{width:.3f} mm)", at=at, measured=line + width, limit=round(limit, 4)))
-            depth = [sum(point_in_polygon(r[0], o) for o in outline if o is not r) for r in outline]
-            area = sum(polygon_area(r) * (1 if d % 2 == 0 else -1) for r, d in zip(outline, depth, strict=True))
+            area = sum(polygon_area(r) * (1 if d % 2 == 0 else -1)
+                       for r, d in zip(outline, _depths(outline), strict=True))
             area += line / 2.0 * sum(math.dist(a, b) for r in outline
                                      for a, b in zip(r, (*r[1:], r[0]), strict=True))
             if area < least:

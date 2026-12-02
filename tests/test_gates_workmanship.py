@@ -171,6 +171,24 @@ def test_a_needle_of_poured_copper_fails(tmp_path: Path) -> None:
     assert abs(finding.measured - 0.23) < 0.001 and abs(finding.limit - 0.3) < 1e-9  # 0.2 + 0.1
 
 
+def test_a_large_island_wound_either_way_with_a_touching_hole_keeps_its_area(tmp_path: Path) -> None:
+    """Run 86's island 166: DipTrace wound its outline clockwise and the outline's first corner lay
+    in a small hole it touched where the copper pinched; the island came out at -2208 mm2."""
+    from makepcb.board_gates import _depths
+
+    outline = [(3.0, 9.05), (3.2, 10.0), (10.0, 10.0), (10.0, 1.0), (1.0, 1.0), (1.0, 10.0),
+               (2.8, 10.0)]                                    # clockwise, dented into the hole
+    touching = [(2.0, 8.5), (4.0, 8.5), (4.0, 9.5), (2.0, 9.5)]   # counter-clockwise
+    other = [(6.0, 3.0), (6.0, 5.0), (8.0, 5.0), (8.0, 3.0)]      # clockwise
+    assert _depths([tuple(outline), tuple(touching), tuple(other)]) == [0, 1, 1]
+    result = sliver(tmp_path, [(outline, 0), (touching, 0), (other, 0)])
+    assert "pour island of" not in text(result)
+    spike = [(1.0, 1.0), (1.0, 10.0), (4.985, 10.0), (4.985, 12.0), (5.015, 12.0), (5.015, 10.0),
+             (10.0, 10.0), (10.0, 1.0)]                       # the needle test's island, clockwise
+    result = sliver(tmp_path, [(spike, 0)])
+    assert len(result.findings) == 1 and abs(result.findings[0].measured - 0.23) < 0.001
+
+
 def test_a_neck_between_a_hole_and_the_edge_fails(tmp_path: Path) -> None:
     hole = [(1.05, 3.0), (1.05, 8.0), (6.0, 8.0), (6.0, 3.0)]      # drawn the other way round
     result = sliver(tmp_path, [(SQUARE, 0), (hole, 0)])
