@@ -114,9 +114,10 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - **No needless bends**: no zigzag of two bends that cancel over less than 0.5 mm; a trace more than
   twice its shortest 0/45/90 path is looked at (a remark). PCB-JOGS.
 - **A pair passes a part in it straight and symmetric**: at an ESD array or series part the two lines
-  leave the pair for at most 1 mm each, alike to 0.1 mm, with one 45 degree jog per side and no
-  sharper turn (TI SPRAAR7J 3.3, 3.10, 3.11, 3.13: choose parts that allow flow-through routing).
-  PCB-PAIRFANOUT.
+  leave the pair for no longer than TI's break-out (0.25 in, 6.35 mm; a SOT-723 ESD diode takes about
+  2.2-2.5 mm per line), alike to 0.1 mm, with one 45 degree jog per side and no sharper turn (TI
+  SPRAAR7J 3.3, 3.10, 3.11, 3.13: choose parts that allow flow-through routing). No T-stub past the
+  part: it would bypass the protection. PCB-PAIRFANOUT.
 - **Every RefDes is on the silk of its side**, readable and clear of pads; a RefDes kept only on the
   assembly layer prints over the pads. PCB-REFDES.
 - **Stitching vias and traces stand wholly inside their pour or wholly outside it; nothing bites the

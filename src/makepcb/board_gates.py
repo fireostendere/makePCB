@@ -2934,8 +2934,10 @@ def refdes(board: Board) -> GateResult:
 # TI SPRAAR7J (High-Speed Interface Layout Guidelines, 2023) 3.3: a pair runs together, symmetric and
 # parallel; deviations "must be as short as possible" (a package break-out within 0.25 in); 3.10: parts
 # on a pair are placed symmetrically; 3.11: a bend keeps more than 135 degrees (a turn of 45 at most).
-PAIR_UNCOUPLED_MM = 1.0     # house, under SPRAAR7J's 6.35 mm package break-out: an in-pair part is no package
-PAIR_SKEW_MM = 0.1          # house: the two lines' uncoupled lengths at a part differ by no more
+PAIR_UNCOUPLED_MM = 6.35    # SPRAAR7J 3.3: the break-out within 0.25 in, the one length TI gives
+# (a three-pin in-pair ESD part, SOT-723: pins 0.8 mm apart on a 0.5 mm pair, its ground pad between
+# the lines needing a via, takes about 2.2-2.5 mm per line with square pad entries)
+PAIR_SKEW_MM = 0.1          # house, for SPRAAR7J 3.3 and 3.10 "symmetric": the two lines alike to this
 PAIR_TURN_DEG = 45.0        # SPRAAR7J 3.11
 PAIR_COUPLED_TOL_MM = 0.05  # a run this near the pair's own pitch is coupled
 

@@ -467,15 +467,29 @@ def test_a_pair_straight_through_a_part_at_its_pitch_passes(tmp_path: Path) -> N
     assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
 
 
-def test_a_pair_spread_to_wide_pads_fails(tmp_path: Path) -> None:
-    def line(x: float, pad: float) -> list[list[tuple]]:
-        return [[(x, 3), (x, 8, 0, 0.2), (pad, 8 + abs(x - pad), 0, 0.2), (pad, 10, 0, 0.2)],
-                [(pad, 10), (pad, 12 - abs(x - pad), 0, 0.2), (x, 12, 0, 0.2), (x, 17, 0, 0.2)]]
+def _spread(x: float, pad: float, leave: float, stub: float, square: bool = False) -> list[list[tuple]]:
+    """A line of the pair at x out to its pad at (pad, 10) and back: it leaves the pair `leave` mm
+    before the jog, jogs at 45 degrees (or square), and runs `stub` mm straight into the pad."""
+    jog = abs(x - pad)
+    near, far = 10 - stub - (0 if square else jog), 10 + stub + (0 if square else jog)
+    return [[(x, 3), (x, near, 0, 0.2), (pad, 10 - stub, 0, 0.2), (pad, 10, 0, 0.2)],
+            [(pad, 10), (pad, 10 + stub, 0, 0.2), (x, far, 0, 0.2), (x, 17, 0, 0.2)]]
 
-    result = fanout(tmp_path, "Chip", line(9.75, 9.0), line(10.25, 11.0))
-    assert result.status == "FAIL"
-    assert sorted(f.objects for f in result.findings) == [("D1", "USB_DM"), ("D1", "USB_DP")]
-    assert all("mm uncoupled" in f.message and f.measured > 1.0 for f in result.findings)
+
+def test_a_symmetric_fan_out_with_45_degree_jogs_passes(tmp_path: Path) -> None:
+    """About 2.5 mm per line, as a three-pin ESD part on a 0.5 mm pair takes: under TI's 6.35 mm."""
+    result = fanout(tmp_path, "Chip", _spread(9.75, 9.0, 0, 0.2), _spread(10.25, 11.0, 0, 0.2))
+    assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
+
+
+def test_an_asymmetric_or_square_fan_out_fails(tmp_path: Path) -> None:
+    long_dp = [[(9.75, 3), (9.75, 4, 0, 0.2), (9, 4.75, 0, 0.2), (9, 10, 0, 0.2)],
+               [(9, 10), (9, 15.25, 0, 0.2), (9.75, 16, 0, 0.2), (9.75, 17, 0, 0.2)]]
+    result = fanout(tmp_path, "Chip", long_dp, _spread(10.25, 11.0, 0, 2.75))
+    assert result.status == "FAIL" and "is not symmetric" in text(result)
+    square = fanout(tmp_path, "Chip", _spread(9.75, 9.0, 0, 2.0, True), _spread(10.25, 11.0, 0, 2.0, True))
+    assert square.status == "FAIL" and "a 90 degree turn" in text(square)
+    assert all(f.measured < 6.35 for f in square.findings)   # short enough; the turns fail it
 
 
 # ------------------------------------------------------------------------- PCB-WIDTH
