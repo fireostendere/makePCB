@@ -197,6 +197,51 @@ def test_a_neck_between_a_hole_and_the_edge_fails(tmp_path: Path) -> None:
     assert sliver(tmp_path, [(SQUARE, 0), (roomy, 0)]).status == "PASS"
 
 
+def _waist(radius: float) -> list[tuple[float, float]]:
+    """One hole round two 1.6 mm pins 2.5 mm apart on an inner plane, as DipTrace outlines it when
+    a pin's anti-pad and its neighbour's thermal gap overlap: two circles joined at a waist."""
+    cx, cy, d = 8.0, 8.0, 1.25
+    h = math.sqrt(radius ** 2 - d ** 2)
+
+    def arc(oy: float, start: float, stop: float) -> list[tuple[float, float]]:
+        n = max(2, math.ceil((stop - start) * radius / 0.05))
+        return [(cx + radius * math.cos(start + (stop - start) * k / n),
+                 oy + radius * math.sin(start + (stop - start) * k / n)) for k in range(n)]
+
+    return (arc(cy + d, math.atan2(-d, h), math.atan2(-d, -h) + 2 * math.pi)
+            + arc(cy - d, math.atan2(d, -h), math.atan2(d, h) + 2 * math.pi))
+
+
+def test_a_neck_the_pour_lines_make_across_a_hole_waist_fails(tmp_path: Path) -> None:
+    """Run 89's L2 and L3 between J12 (and J13) contacts 3 and 4: the waist of the hole is 0.198 mm,
+    under the 0.2 mm line, so the lines of its two sides overlap and join in a copper sliver."""
+    square = [(1.0, 1.0), (15.0, 1.0), (15.0, 15.0), (1.0, 15.0)]
+    hatch = [(1.0, 1.0, 15.0, 4.5, 0), (1.0, 11.5, 15.0, 15.0, 0), (1.0, 4.6, 6.5, 11.4, 0),
+             (9.5, 4.6, 15.0, 11.4, 0)]   # none inside the hole's box
+
+    def run(radius: float) -> GateResult:
+        pcb = Pcb()
+        pcb.pour(0, fill=(hatch, []), outlines=[(square, 0), (_waist(radius), 0)], line_width=0.2)
+        return gate(pcb.write(tmp_path), "PCB-SLIVER")
+
+    result = run(1.2539)                  # the waist: 2 * 0.0988 mm
+    assert len(result.findings) == 1, text(result)
+    finding = result.findings[0]
+    assert "close a gap of 0.198 mm" in finding.message and finding.measured < 0.05
+    assert abs(finding.at[0] - 8.0) < 0.01 and abs(finding.at[1] - 8.0) < 0.01
+    assert run(1.26).status == "PASS"     # a 0.32 mm waist stays open
+
+
+def test_an_outline_broken_into_open_pieces_is_not_closed_across_the_pour(tmp_path: Path) -> None:
+    """DipTrace breaks some outlines into pieces whose ends do not meet (run 89's top ground island
+    in six); closing each piece on itself drew a chord through the copper."""
+    pcb = Pcb()
+    pcb.pour(0, fill=FILL, line_width=0.2, pieces=[([(1.0, 1.0), (10.0, 1.0), (10.0, 10.0)], 0),
+                                                    ([(10.0, 10.0), (1.0, 10.0), (1.0, 1.0)], 0)])
+    result = gate(pcb.write(tmp_path), "PCB-SLIVER")
+    assert result.status == "PASS" and result.numbers["open_outline_pieces"] == 2, text(result)
+
+
 def test_a_fleck_of_pour_and_a_line_the_fab_cannot_etch_fail(tmp_path: Path) -> None:
     fleck = [(12.0, 12.0), (12.5, 12.0), (12.5, 12.5), (12.0, 12.5)]
     result = sliver(tmp_path, [(SQUARE, 0), (fleck, 1)])

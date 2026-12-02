@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .board_reader import Board, Pad, Segment, read_board
+from .board_reader import Board, Fill, Pad, Segment, read_board
 from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
 from .geom import (
@@ -2227,47 +2227,154 @@ def _depths(rings: list[tuple[Point, ...]]) -> list[int]:
     return found
 
 
-def _thin_places(rings: list[tuple[Point, ...]], room: float) -> list[tuple[float, Point]]:
-    """(width, place) at every point of an island's outline, SLIVER_STEP_MM apart, where the region
-    the outline encloses is narrower than `room` along the inward normal."""
-    edges: list[tuple[Point, Point, float, float, float]] = []
-    for ring, depth in zip(rings, _depths(rings), strict=True):
+_Edge = tuple[Point, Point, float, float, float, int, float, float]
+EDGE_CELL_MM = 0.25
+
+
+def _island_edges(rings: list[tuple[Point, ...]], pieces: list[tuple[Point, ...]], fill: Fill,
+                  island: int) -> tuple[list[_Edge], dict[tuple[int, int], list[int]]]:
+    """The edges of an island's outline, (a, b, inward normal x, y, length, ring, distance along the
+    ring at a, the ring's length), and a grid of them, EDGE_CELL_MM cells. A closed ring takes the
+    region's side from its winding and nesting; an open piece (a <P> whose ends do not meet: DipTrace
+    breaks some outlines, run 89's top ground island into six) has no closing edge, and the side
+    its hatch lines lie on is the region's."""
+    edges: list[_Edge] = []
+    for k, (ring, depth) in enumerate(zip(rings, _depths(rings), strict=True)):
         turn = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, (*ring[1:], ring[0]), strict=True))
         left = (turn > 0.0) == (depth % 2 == 0)   # the region lies left of the walking direction
+        perimeter = sum(math.dist(a, b) for a, b in zip(ring, (*ring[1:], ring[0]), strict=True))
+        along = 0.0
         for a, b in zip(ring, (*ring[1:], ring[0]), strict=True):
             length = math.dist(a, b)
             if length > 0.0:
                 dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
-                edges.append((a, b, -dy if left else dy, dx if left else -dx, length))
-    cell = 0.25
+                edges.append((a, b, -dy if left else dy, dx if left else -dx, length, k, along, perimeter))
+            along += length
+    for m, piece in enumerate(pieces):
+        steps = list(zip(piece, piece[1:], strict=False))
+        votes = 0
+        for a, b in steps[::max(1, len(steps) // 24)]:
+            length = math.dist(a, b) or 1.0
+            mid, nx, ny = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0), -(b[1] - a[1]) / length, (b[0] - a[0]) / length
+            votes += (fill.island_at((mid[0] + nx * fill.line_width, mid[1] + ny * fill.line_width)) == island) \
+                - (fill.island_at((mid[0] - nx * fill.line_width, mid[1] - ny * fill.line_width)) == island)
+        along = 0.0
+        for a, b in steps:
+            length = math.dist(a, b)
+            if length > 0.0:
+                dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+                edges.append((a, b, -dy if votes >= 0 else dy, dx if votes >= 0 else -dx, length,
+                              len(rings) + m, along, math.inf))
+            along += length
     cells: dict[tuple[int, int], list[int]] = defaultdict(list)
     for i, (a, b, *_rest) in enumerate(edges):
-        for gx in range(math.floor(min(a[0], b[0]) / cell), math.floor(max(a[0], b[0]) / cell) + 1):
-            for gy in range(math.floor(min(a[1], b[1]) / cell), math.floor(max(a[1], b[1]) / cell) + 1):
+        for gx in range(math.floor(min(a[0], b[0]) / EDGE_CELL_MM), math.floor(max(a[0], b[0]) / EDGE_CELL_MM) + 1):
+            for gy in range(math.floor(min(a[1], b[1]) / EDGE_CELL_MM), math.floor(max(a[1], b[1]) / EDGE_CELL_MM) + 1):
                 cells[(gx, gy)].append(i)
+    return edges, cells
+
+
+def _near_edges(cells: dict[tuple[int, int], list[int]], x0: float, y0: float, x1: float,
+                y1: float) -> set[int]:
+    return {j for gx in range(math.floor(x0 / EDGE_CELL_MM), math.floor(x1 / EDGE_CELL_MM) + 1)
+            for gy in range(math.floor(y0 / EDGE_CELL_MM), math.floor(y1 / EDGE_CELL_MM) + 1)
+            for j in cells.get((gx, gy), ())}
+
+
+def _thin_places(edges: list[_Edge], cells: dict[tuple[int, int], list[int]],
+                 room: float) -> list[tuple[float, Point]]:
+    """(width, place) at every point of an island's outline, SLIVER_STEP_MM apart, where the region
+    the outline encloses is narrower than `room` along the inward normal."""
     found = []
-    for i, (a, b, nx, ny, length) in enumerate(edges):
+    for i, (a, b, nx, ny, length, *_rest) in enumerate(edges):
         steps = max(1, math.ceil(length / SLIVER_STEP_MM))
         for k in range(steps):
             ox, oy = a[0] + (b[0] - a[0]) * k / steps, a[1] + (b[1] - a[1]) * k / steps
             ex, ey = ox + nx * room, oy + ny * room
             best = room
-            for gx in range(math.floor(min(ox, ex) / cell), math.floor(max(ox, ex) / cell) + 1):
-                for gy in range(math.floor(min(oy, ey) / cell), math.floor(max(oy, ey) / cell) + 1):
-                    for j in cells.get((gx, gy), ()):
-                        if j == i:
-                            continue
-                        (px, py), (qx, qy) = edges[j][0], edges[j][1]
-                        sx, sy = qx - px, qy - py
-                        den = nx * sy - ny * sx
-                        if abs(den) < 1e-12:
-                            continue
-                        wx, wy = px - ox, py - oy
-                        t = (wx * sy - wy * sx) / den
-                        if 1e-6 < t < best and -1e-9 <= (wx * ny - wy * nx) / den <= 1.0 + 1e-9:
-                            best = t
+            for j in _near_edges(cells, min(ox, ex), min(oy, ey), max(ox, ex), max(oy, ey)):
+                if j == i:
+                    continue
+                (px, py), (qx, qy) = edges[j][0], edges[j][1]
+                sx, sy = qx - px, qy - py
+                den = nx * sy - ny * sx
+                if abs(den) < 1e-12:
+                    continue
+                wx, wy = px - ox, py - oy
+                t = (wx * sy - wy * sx) / den
+                if 1e-6 < t < best and -1e-9 <= (wx * ny - wy * nx) / den <= 1.0 + 1e-9:
+                    best = t
             if best < room:
                 found.append((best, (ox, oy)))
+    return found
+
+
+BRIDGE_STEP_MM = 0.001  # the cut across a neck the pour's lines make is walked in steps this long
+
+
+def _bridges(fill: Fill, edges: list[_Edge], cells: dict[tuple[int, int], list[int]],
+             half: float, spokes: list[Shape], limit: float) -> list[tuple[float, float, Point]]:
+    """(copper width, gap, place) of every neck the pour's own lines make: where two parts of an
+    island's outline face each other across no copper closer than the line is wide (a hole's
+    waist between two clearances that nearly meet), the lines overlap and join across the gap in
+    copper narrower than `limit`. Measured exactly: the cut through the middle of the gap, square
+    to it, is copper while it lies within half a line of the outline or on a spoke, and ends where
+    neither holds; a cut that reaches the island's own region is no line-made neck."""
+    pairs: list[tuple[float, Point]] = []
+    gap_of: dict[Point, tuple[float, Point, Point]] = {}
+    reach = 2.0 * half
+    for i, (a, b, nx, ny, length, ring, along, perimeter) in enumerate(edges):
+        steps = max(1, math.ceil(length / SLIVER_STEP_MM))
+        for k in range(steps):
+            q = (a[0] + (b[0] - a[0]) * k / steps, a[1] + (b[1] - a[1]) * k / steps)
+            for j in _near_edges(cells, q[0] - reach, q[1] - reach, q[0] + reach, q[1] + reach):
+                c, d, mx, my, ln, ring_j, along_j, _per = edges[j]
+                if j == i:
+                    continue
+                t = max(0.0, min(1.0, ((q[0] - c[0]) * (d[0] - c[0]) + (q[1] - c[1]) * (d[1] - c[1])) / ln ** 2))
+                p = (c[0] + (d[0] - c[0]) * t, c[1] + (d[1] - c[1]) * t)
+                gap = math.dist(p, q)
+                # across no copper: each lies on the outer side of the other's edge
+                if not 1e-6 < gap < reach or (p[0] - q[0]) * nx + (p[1] - q[1]) * ny >= -1e-9 \
+                        or (q[0] - p[0]) * mx + (q[1] - p[1]) * my >= -1e-9:
+                    continue
+                if ring_j == ring:   # the same smooth line a little further on is no other side
+                    apart = abs(along + length * k / steps - along_j - ln * t)
+                    if min(apart, perimeter - apart) < 3.0 * gap:
+                        continue
+                mid = ((p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0)
+                pairs.append((gap, mid))
+                gap_of[mid] = (gap, p, q)
+    def copper(x: Point) -> bool | None:
+        """True on the lines or a spoke, None in a pour's region (its hatch lines), else False."""
+        near = _near_edges(cells, x[0] - half, x[1] - half, x[0] + half, x[1] + half)
+        if any(point_segment_distance(x, edges[j][0], edges[j][1]) <= half + 1e-9 for j in near):
+            return True
+        if any(distance(Shape((x,)), s) <= 0.0 for s in spokes):
+            return True
+        return None if fill.island_at(x) is not None else False
+
+    found = []
+    for group in _stretches(pairs, 0.1):
+        best: tuple[float, float, Point] | None = None
+        for gap, mid in sorted(group)[:8]:
+            _g, p, q = gap_of[mid]
+            ex, ey = -(p[1] - q[1]) / gap, (p[0] - q[0]) / gap
+            width = 0.0
+            for sign in (1.0, -1.0):
+                t = 0.0
+                while width + t <= limit:
+                    t += BRIDGE_STEP_MM
+                    here = copper((mid[0] + sign * t * ex, mid[1] + sign * t * ey))
+                    if here is None:
+                        t = math.inf    # the cut reaches the region: no line-made neck
+                    if not here:
+                        break
+                width += t - BRIDGE_STEP_MM / 2.0
+            if width < limit and (best is None or width < best[0]):
+                best = (width, gap, mid)
+        if best is not None:
+            found.append(best)
     return found
 
 
@@ -2315,7 +2422,7 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
     fab_min = (_fab_value(spec, "trace_mm", multi) if isinstance(spec, dict) else None) \
         or _fab_value(JLCPCB_LIMITS, "trace_mm", multi) or 0.0
     filled = [p for p in board.pours if p.poured and p.fill is not None]
-    no_rings = corners = islands_seen = 0
+    no_rings = corners = islands_seen = open_pieces = 0
     for item in filled:
         fill = item.fill
         assert fill is not None
@@ -2336,9 +2443,21 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
             rings[island].append(ring)
         limit = line + fab_min
         least = max(item.min_area, SLIVER_ISLAND_MM2)
-        for island, outline in sorted(rings.items()):
+        for island, everything in sorted(rings.items()):
             islands_seen += 1
-            for group in _stretches(_thin_places(outline, fab_min), fab_min + 2.0 * SLIVER_STEP_MM):
+            # a <P> whose ends meet within the line is a ring; one whose ends lie further apart is a
+            # piece of an outline, drawn as a line and never closed
+            outline = [r for r in everything if math.dist(r[0], r[-1]) <= line]
+            pieces = [r for r in everything if math.dist(r[0], r[-1]) > line]
+            open_pieces += len(pieces)
+            edges, cells = _island_edges(outline, pieces, fill, island)
+            for width, gap, at in _bridges(fill, edges, cells, line / 2.0,
+                                           [s for s, i in fill.spokes if i == island], limit):
+                gate.add(Finding(where, (net, f"island {island}"),
+                                 f"neck of poured copper the pour's lines make: they close a gap of "
+                                 f"{gap:.3f} mm and join across it in copper {width:.3f} mm wide",
+                                 at=at, measured=width, limit=round(limit, 4)))
+            for group in _stretches(_thin_places(edges, cells, fab_min), fab_min + 2.0 * SLIVER_STEP_MM):
                 x0, y0, x1, y1 = box_of([q for _w, q in group])
                 span = math.hypot(x1 - x0, y1 - y0)
                 if span < limit:
@@ -2349,12 +2468,16 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
                                  f"needle or neck of poured copper: {line + width:.3f} mm wide over "
                                  f"{span:.2f} mm (the pour's {line:g} mm line round a room of "
                                  f"{width:.3f} mm)", at=at, measured=line + width, limit=round(limit, 4)))
-            area = sum(polygon_area(r) * (1 if d % 2 == 0 else -1)
-                       for r, d in zip(outline, _depths(outline), strict=True))
-            area += line / 2.0 * sum(math.dist(a, b) for r in outline
-                                     for a, b in zip(r, (*r[1:], r[0]), strict=True))
+            if pieces:   # no closed outline to measure: the hatch lines' own area
+                area = sum(x1 - x0 + line for spans in fill.rows.values()
+                           for x0, x1, i in spans if i == island) * fill.pitch
+            else:
+                area = sum(polygon_area(r) * (1 if d % 2 == 0 else -1)
+                           for r, d in zip(outline, _depths(outline), strict=True))
+                area += line / 2.0 * sum(math.dist(a, b) for r in outline
+                                         for a, b in zip(r, (*r[1:], r[0]), strict=True))
             if area < least:
-                box = box_of([p for r in outline for p in r])
+                box = box_of([p for r in everything for p in r])
                 gate.add(Finding(where, (net, f"island {island}"),
                                  f"pour island of {area:.3f} mm2 is smaller than a sound pour",
                                  at=((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0),
@@ -2364,7 +2487,7 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
     gate.numbers.update(pours_judged=len(filled), islands=islands_seen, sharp_corners=corners,
                         pours_without_their_fill_in_the_file=sum(
                             1 for p in board.pours if p.poured and p.fill is None),
-                        fills_without_island_outlines=no_rings)
+                        fills_without_island_outlines=no_rings, open_outline_pieces=open_pieces)
     return gate.close()
 
 

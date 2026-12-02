@@ -339,10 +339,11 @@ class Pcb:
                                                  list[tuple[float, ...]]] | None = None,
              outlines: list[tuple[list[tuple[float, float]], int]] | None = None,
              line_width: float = 0.1, box: tuple[float, float, float, float] | None = None,
-             attrs: str = "") -> None:
+             attrs: str = "", pieces: list[tuple[list[tuple[float, float]], int]] | None = None) -> None:
         """fill: the copper as DipTrace saves it after pouring: boxes (x0, y0, x1, y1, island)
         hatched every 0.1 mm, and spokes (x1, y1, x2, y2, width, island). outlines: the line
-        round each island and each hole in it (<P r="island">), drawn line_width wide. box: the
+        round each island and each hole in it (<P r="island">), drawn line_width wide and written
+        closed, as DipTrace writes them; pieces: lines of an outline written open, as given. box: the
         outline, the board less 0.5 mm by default; attrs: more <CopperPour> attributes."""
         w, h = self.size
         x0, y0, x1, y1 = box or (0.5, 0.5, w - 0.5, h - 0.5)
@@ -358,7 +359,8 @@ class Pcb:
                     for row in range(round((y1 - y0) / 0.1) + 1)]
             lines = " ".join(f"{x0} {y} {x1} {y} {island}" for x0, y, x1, island in rows)
             rings = "".join(f'<P r="{island}">{" ".join(f"{x} {y}" for x, y in ring)}</P>'
-                            for ring, island in outlines or [])
+                            for ring, island in [(r + r[:1], i) for r, i in outlines or []]
+                            + list(pieces or []))
             self.fills.append(f'<Fill Id="{len(self.pours) - 1}"><L>{lines}</L>{rings}<S>'
                               f'{" ".join(" ".join(map(str, s)) for s in spokes)}</S></Fill>')
 

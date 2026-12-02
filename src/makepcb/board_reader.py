@@ -64,9 +64,7 @@ def _fill(element: ET.Element | None, line_width: float) -> Fill | None:
     for ring in element.findall("P"):
         values = [float(v) for v in (ring.text or "").split()]
         points = list(zip(values[0::2], values[1::2], strict=False))
-        if len(points) > 1 and points[0] == points[-1]:
-            points.pop()
-        if len(points) > 2:
+        if len(points) > 1:   # a closed ring repeats its first point; a piece of an outline does not
             outlines.append((tuple(points), int(float(ring.get("r") or -1))))
     return Fill(ys[0], pitch, max(line_width, pitch) / 2.0, rows,
                 [(Shape(((spokes[i], spokes[i + 1]), (spokes[i + 2], spokes[i + 3])),
@@ -149,7 +147,8 @@ class Fill:
     rows: dict[int, list[tuple[float, float, int]]]  # row -> (x from, x to, island)
     spokes: list[tuple[Shape, int]]
     line_width: float = 0.0  # the pour's line: every hatch line and island outline is this wide
-    outlines: list[tuple[tuple[Point, ...], int]] = field(default_factory=list)  # (<P> ring, island)
+    # (<P> line, island): a ring when it ends where it starts, else a piece of an outline
+    outlines: list[tuple[tuple[Point, ...], int]] = field(default_factory=list)
 
     def island_at(self, p: Point) -> int | None:
         """The island whose copper covers the point."""
