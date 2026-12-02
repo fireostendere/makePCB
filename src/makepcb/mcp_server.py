@@ -47,11 +47,12 @@ def main() -> None:
     @server.tool()
     def check_design(path: str, adapter: str = "auto", offline: bool = False,
                      native: str | None = None, rules: str | None = None,
-                     schematic: str | None = None) -> dict:
-        """Check a local CAD design/export. Optional sidecars follow makepcb CLI semantics."""
+                     schematic: str | None = None, refill: bool = False) -> dict:
+        """Check a local CAD design/export. Optional sidecars follow makepcb CLI semantics;
+        refill: judge freshly poured copper, not the fill saved in the file."""
         options = {key: Path(value) if value is not None else None
                    for key, value in (("native", native), ("rules", rules), ("schematic", schematic))}
-        return report(run_gates(Path(path), adapter=adapter, **options), path, offline)
+        return report(run_gates(Path(path), adapter=adapter, refill=refill, **options), path, offline)
 
     @server.tool()
     def check_netlist(design: dict, reference: dict | None = None, offline: bool = False) -> dict:

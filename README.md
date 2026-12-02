@@ -16,11 +16,17 @@ CAD's own MCP server when one is given (`makepcb-live`).
 uv run makepcb-handoff <project-dir> [--stage board|schematic] [--offline]   # PCB_BUILD.md: gate order, SHAs, design gates
 uv run makepcb-memory <project-dir>                                           # append that result to a RAG-readable memory note
 uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
-               [--schematic <file.dchxml>] [--json] [--offline]
+               [--schematic <file.dchxml>] [--refill] [--json] [--offline]
 uv run pytest
 ```
 
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
+
+The gates that read poured copper judge a DipTrace board's own fill when the file holds a fresh one. When a
+pour has no fill in the file, when the saved fill is stale (traces laid after the last refill), or with
+`--refill`, makePCB pours the copper itself the way DipTrace does, in about a second, so no refill in the CAD
+is needed between edits; each such gate says which copper it judged (`pour_fill`). With `--refill` a KiCad
+board's zones are refilled by KiCad's DRC. See [Poured copper](docs/QUALITY_GATES.md#poured-copper).
 How a schematic is made (sources, circuits, symbols, drawing): [docs/DESIGN_RULES.md](docs/DESIGN_RULES.md).
 
 ## Run checks from any CAD or MCP host

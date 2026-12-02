@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from .board_reader import Board, Pad, Segment, read_board
+from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
 from .geom import (
     Grid,
     Point,
     Shape,
+    box_gap,
     box_of,
     distance,
     nearest_point,
@@ -272,7 +274,8 @@ def unrouted(layout: Layout) -> GateResult:
     gate.numbers.update(nets=nets, ratlines=board.ratlines, loose_copper=len(loose_copper),
                         ratlines_between_joined_pads=board.ratlines - open_lines,
                         joined_only_through_a_pour=by_pour,
-                        pours_without_their_fill_in_the_file=layout.pours_by_outline)
+                        pours_without_their_fill_in_the_file=layout.pours_by_outline,
+                        pour_fill=_fill_used(board))
     _reader_limits(gate, board)
     return gate.close()
 
@@ -528,7 +531,7 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
                              at=_mid(segs[0]), measured=segs[0].width, limit=round(wanted, 3)))
     gate.numbers.update(power_nets=len(narrowest), rules_file=rules is not None,
                         supply_nets_without_current=undeclared,
-                        narrowest_mm=narrowest,
+                        pour_fill=_fill_used(board), narrowest_mm=narrowest,
                         required_mm={k: round(v, 3) for k, v in required.items()},
                         narrowest_on_the_path_mm=on_path)
     return gate.close()
@@ -596,7 +599,26 @@ def vias(layout: Layout) -> GateResult:
 # --------------------------------------------------------------------------- PCB-POUR
 
 
-def pour(layout: Layout) -> GateResult:
+def stale_fill(board: Board) -> dict[str, int]:
+    """Per layer, the traces, vias and pads of other nets that lie in a pour's saved fill.
+    DipTrace keeps poured copper clear of every other net: copper inside the saved fill was laid
+    after the last refill, and the fill is about a board that no longer exists."""
+    copper = set(board.layers) | {s.layer for s in board.segments}
+    stale: dict[str, int] = defaultdict(int)
+    for item in board.pours:
+        if not (item.poured and item.fill is not None) or item.layer not in copper:
+            continue
+        shapes = [p.shape for p in board.pads if p.on(item.layer) and (p.drilled or not p.via)
+                  and p.net != item.net]
+        shapes += [s.shape for s in board.segments if s.layer == item.layer and s.net != item.net]
+        for shape in shapes:
+            if item.fill.island_at(shape.centre()) is not None:
+                stale[board.layer_name(item.layer)] += 1
+    return stale
+
+
+def pour(layout: Layout, stale: dict[str, int] | None = None) -> GateResult:
+    """`stale`: stale_fill of the board as saved, when the gates judge copper computed here."""
     board = layout.board
     gate = GateResult("PCB-POUR", "poured GND planes on both outer layers, thermals on "
                       "through-hole pads")
@@ -618,22 +640,15 @@ def pour(layout: Layout) -> GateResult:
                 gate.add(Finding(board.layer_name(layer), (item.net or "",),
                                  f"through-hole pads join the pour '{item.spoke or 'unset'}', "
                                  "not by thermal spokes", measured=float(holes)))
-    # DipTrace keeps poured copper clear of every other net. Copper of another net inside the
-    # saved fill was laid after the last refill: whatever the gates read from that fill (which
-    # pads a pour joins, the plane under a lane) is about a board that no longer exists.
-    stale: dict[str, int] = defaultdict(int)
-    for item in board.pours:
-        if not (item.poured and item.fill is not None) or item.layer not in layout.layers:
-            continue
-        for c in layout.layers[item.layer][0]:
-            if c.net != item.net and item.fill.island_at(c.shape.centre()) is not None:
-                stale[board.layer_name(item.layer)] += 1
+    if stale is None:
+        stale = stale_fill(board)
     for where, count in sorted(stale.items()):
         gate.add(Finding(where, (), f"{count} trace(s), via(s) or pad(s) of other nets lie in the "
                          f"poured copper: it was poured before them. {REFILL}",
                          measured=float(count), limit=0.0))
     gate.numbers.update(outer_layers=len(outer), pours=len(board.pours), poured_gnd_pours=poured,
-                        through_hole_gnd_pads=holes, copper_in_stale_fill=sum(stale.values()))
+                        through_hole_gnd_pads=holes, copper_in_stale_fill=sum(stale.values()),
+                        pour_fill=_fill_used(board))
     return gate.close()
 
 
@@ -883,7 +898,8 @@ def refplane(layout: Layout) -> GateResult:
             else:
                 run.append(p)
         gaps += close(run)
-    gate.numbers.update(pair_nets=len(nets), outer_length_mm=round(over, 1),
+    gate.numbers.update(pair_nets=len(nets), pour_fill=_fill_used(board),
+                        outer_length_mm=round(over, 1),
                         over_gaps_mm=round(gaps, 2), centre_over_holes_mm=round(holes_mm, 2),
                         edge_over_clearance_holes_mm=round(edges, 2))
     return gate.close()
@@ -1656,10 +1672,11 @@ def thermal(board: Board, rules: Path | None) -> GateResult:
         objects = (pad.owner, f"pad {pad.number}", name)
         for layer in board.layers:
             lname = board.layer_name(layer)
-            foreign = {s.net for s in board.segments
-                       if s.layer == layer and s.net != pad.net and distance(s.shape, zone) <= 0.0}
+            foreign = {s.net for s in board.segments if s.layer == layer and s.net != pad.net
+                       and box_gap(s.shape.box, zone.box) <= 0.0 and distance(s.shape, zone) <= 0.0}
             foreign |= {p.net or "no net" for p in board.pads if p.on(layer) and p.net != pad.net
-                        and p is not pad and distance(p.shape, zone) <= 0.0}
+                        and p is not pad and box_gap(p.shape.box, zone.box) <= 0.0
+                        and distance(p.shape, zone) <= 0.0}
             for net in sorted(foreign):
                 gate.add(Finding(lname, objects + (net,), f"copper of {net} under the thermal pad",
                                  pad.at))
@@ -1692,7 +1709,7 @@ def thermal(board: Board, rules: Path | None) -> GateResult:
                 gate.add(Finding(lname, objects + (v.label,), f"the via stitches no {pad.net} "
                                  "copper on this layer", v.at))
     gate.limits.update(margin_mm=THERMAL_MARGIN_MM)
-    gate.numbers.update(thermal_pads=len(pads))
+    gate.numbers.update(thermal_pads=len(pads), pour_fill=_fill_used(board))
     return gate.close()
 
 
@@ -1759,7 +1776,7 @@ def stub(layout: Layout) -> GateResult:
             if not landed:
                 gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
                                  "trace end on nothing of its net: a stub", end))
-    gate.numbers.update(trace_ends=ends)
+    gate.numbers.update(trace_ends=ends, pour_fill=_fill_used(board))
     return gate.close()
 
 
@@ -2013,7 +2030,7 @@ def appendix(layout: Layout) -> GateResult:
                              f"{'+'.join(board.layer_name(x) for x in sorted(layers)) or 'no layer'} "
                              "only, and it touches no pour", at=via.at, measured=float(len(reaching)),
                              limit=2.0))
-    gate.numbers.update(segments=len(board.segments), spare_segments=spare,
+    gate.numbers.update(segments=len(board.segments), pour_fill=_fill_used(board), spare_segments=spare,
                         spare_inside_other_copper=hidden, traces_that_tap_a_pour=taps,
                         overhangs=overhangs, orphan_vias=orphans)
     return gate.close()
@@ -2266,7 +2283,7 @@ def _stretches(places: list[tuple[float, Point]], reach: float) -> list[list[tup
     return groups
 
 
-def sliver(layout: Layout, rules: Path | None = None) -> GateResult:
+def sliver(board: Board, rules: Path | None = None) -> GateResult:
     """Poured copper as DipTrace saved it (the fill): every hatch line and island outline is drawn
     with the pour's line width, spokes with theirs; none may be narrower than the fab etches. An
     island's copper is the region inside its outline (<P>) grown by half that line on every side,
@@ -2275,8 +2292,8 @@ def sliver(layout: Layout, rules: Path | None = None) -> GateResult:
     The region is measured exactly along its outline, from every point SLIVER_STEP_MM apart across
     to the opposite side. A thin stretch at least as long as the copper limit is a finding; a
     shorter one is a sharp corner narrowing to its point (counted). An island smaller than the pour's
-    own MinimumArea, or than SLIVER_ISLAND_MM2, is a fleck."""
-    board = layout.board
+    own MinimumArea, or than SLIVER_ISLAND_MM2, is a fleck. Always the board as saved: copper
+    computed by makePCB carries no island outlines."""
     gate = GateResult("PCB-SLIVER", "poured copper has no needle, neck or fleck: no part narrower "
                       "or smaller than a sound pour")
     spec = _rules_data(rules).get("fab", JLCPCB_LIMITS) if rules is not None else JLCPCB_LIMITS
@@ -2337,15 +2354,28 @@ def sliver(layout: Layout, rules: Path | None = None) -> GateResult:
     return gate.close()
 
 
+def _fill_used(board: Board) -> str:
+    return board.stats.get("pour_fill", "saved")
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
-    schematic: Path | None = None,
+    schematic: Path | None = None, refill: bool = False,
 ) -> list[GateResult]:
-    board = path if isinstance(path, Board) else read_board(path)
+    """`refill`: judge the copper of every pour computed here (pour_fill.py), not the fill saved
+    in the file. It is computed anyway when a poured pour has no fill in the file or the fill is
+    stale; PCB-POUR still reports a stale fill, as the file would go to the fab with it."""
+    saved = path if isinstance(path, Board) else read_board(path)
+    stale = stale_fill(saved)
+    missing = any(p.poured and p.fill is None for p in saved.pours)
+    why = ("computed: asked for" if refill else "computed: the file holds no poured copper" if missing
+           else "computed: the saved fill is stale" if stale else "")
+    board = refill_pours(saved) if why else saved
+    board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
-    return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout),
+    return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout, stale),
             stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
-            stub(layout), appendix(layout), pad_entry(layout), sliver(layout, rules),
-            netlist(board, schematic, rules), native(board, native_folder)]
+            stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules),
+            netlist(board, schematic, rules), native(saved, native_folder)]

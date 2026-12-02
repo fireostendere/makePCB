@@ -245,6 +245,12 @@ def test_only_a_poured_pour_joins_pads(tmp_path: Path, poured, status, through_p
     assert result.numbers["joined_only_through_a_pour"] == through_pour
 
 
+def as_saved(path: Path) -> GateResult:
+    """PCB-UNROUTED on the fill saved in the file. These synthetic fills cover other nets'
+    traces, which a run of every gate takes for a stale fill and pours anew."""
+    return unrouted(Layout(read_board(path)))
+
+
 def _poured(fill_top: tuple[list[tuple[float, ...]], list[tuple[float, ...]]],
             ratlines: str = "") -> Pcb:
     """The base board with GND carried by the pours alone, the top one with its fill in the
@@ -261,15 +267,18 @@ def _poured(fill_top: tuple[list[tuple[float, ...]], list[tuple[float, ...]]],
 def test_a_pad_the_poured_copper_does_not_reach_is_not_joined(tmp_path: Path) -> None:
     # R2.2 (GND) lies at (15, 10), its land from 14.5 to 15.5; J1.2 is a through-hole pad
     whole = ([(1.0, 1.0, 19.0, 19.0, 0)], [])
-    assert gate(_poured(whole).write(tmp_path), "PCB-UNROUTED").status == "PASS"
+    assert as_saved(_poured(whole).write(tmp_path)).status == "PASS"
     short = ([(1.0, 1.0, 13.0, 19.0, 0)], [])  # the copper stops 1.5 mm from the land
-    result = gate(_poured(short).write(tmp_path), "PCB-UNROUTED")
+    result = as_saved(_poured(short).write(tmp_path))
     assert result.status == "FAIL" and "net is in 2 pieces" in messages(result)
     assert result.findings[0].objects == ("GND", "R2 pad 2")
     spoke = ([(1.0, 1.0, 13.0, 19.0, 0)], [(13.0, 10.0, 15.0, 10.0, 0.3, 0)])
-    assert gate(_poured(spoke).write(tmp_path), "PCB-UNROUTED").status == "PASS"
+    assert as_saved(_poured(spoke).write(tmp_path)).status == "PASS"
     island = ([(1.0, 1.0, 13.0, 19.0, 0), (14.0, 9.0, 16.0, 11.0, 1)], [])  # copper of its own
-    assert gate(_poured(island).write(tmp_path), "PCB-UNROUTED").status == "FAIL"
+    assert as_saved(_poured(island).write(tmp_path)).status == "FAIL"
+    # a run of every gate pours the stale fill anew: the computed copper reaches the land
+    result = gate(_poured(short).write(tmp_path), "PCB-UNROUTED")
+    assert result.status == "PASS" and result.numbers["pour_fill"] == "computed: the saved fill is stale"
 
 
 def test_a_via_the_poured_copper_does_not_reach_is_a_piece_of_its_own(tmp_path: Path) -> None:
@@ -280,9 +289,9 @@ def test_a_via_the_poured_copper_does_not_reach_is_a_piece_of_its_own(tmp_path: 
     pcb.pours.clear()
     for layer in (0, 1):
         pcb.pour(layer, fill=([(1.0, 1.0, 19.0, 16.0, 0)], []))
-    assert gate(pcb.write(tmp_path), "PCB-UNROUTED").status == "PASS"
+    assert as_saved(pcb.write(tmp_path)).status == "PASS"
     pcb.via("GND", (10.0, 18.0))
-    result = gate(pcb.write(tmp_path), "PCB-UNROUTED")
+    result = as_saved(pcb.write(tmp_path))
     assert result.status == "FAIL" and result.numbers["loose_copper"] == 1
     assert result.findings[0].objects == ("GND", "via GND (10.00, 18.00)")
     assert "joins none of the net's pads" in messages(result)
@@ -291,17 +300,20 @@ def test_a_via_the_poured_copper_does_not_reach_is_a_piece_of_its_own(tmp_path: 
 def test_a_ratline_over_poured_copper_is_not_an_open(tmp_path: Path) -> None:
     line = '<Ratline X1="15" Y1="10" X2="4.27" Y2="5"/>'
     whole = ([(1.0, 1.0, 19.0, 19.0, 0)], [])
-    result = gate(_poured(whole, line).write(tmp_path), "PCB-UNROUTED")
+    result = as_saved(_poured(whole, line).write(tmp_path))
     assert result.status == "PASS"  # DipTrace leaves the ratline in the file after pouring
     assert (result.numbers["ratlines"], result.numbers["ratlines_between_joined_pads"]) == (1, 1)
     short = ([(1.0, 1.0, 13.0, 19.0, 0)], [])
-    result = gate(_poured(short, line).write(tmp_path), "PCB-UNROUTED")
+    result = as_saved(_poured(short, line).write(tmp_path))
     assert result.status == "FAIL" and "the file holds ratlines" in messages(result)
     assert result.numbers["ratlines_between_joined_pads"] == 0
     pcb = base_board()  # pours without their fill: every ratline counts
     pcb.ratlines = line
-    result = gate(pcb.write(tmp_path), "PCB-UNROUTED")
+    result = as_saved(pcb.write(tmp_path))
     assert result.status == "FAIL" and result.numbers["pours_without_their_fill_in_the_file"] == 2
+    result = gate(pcb.write(tmp_path), "PCB-UNROUTED")  # unless the copper is computed
+    assert result.status == "PASS" and result.numbers["ratlines_between_joined_pads"] == 1
+    assert result.numbers["pour_fill"] == "computed: the file holds no poured copper"
 
 
 def test_a_rounded_land_is_read_with_its_corners_cut() -> None:

@@ -1,7 +1,7 @@
 """Run every gate of a file's kind and print or return the results.
 
     makepcb <design or netlist> [--adapter <name>] [--native <folder>] [--rules <file.json>]
-            [--schematic <file.dchxml>] [--json] [--offline]
+            [--schematic <file.dchxml>] [--refill] [--json] [--offline]
 
 A gate either blocks or remarks. A blocking gate looks for what can stop the circuit or
 the board from working; its finding is a FAIL. A remarking gate looks at how the drawing
@@ -32,10 +32,12 @@ from .schematic_gates import run_schematic_gates
 
 def run_gates(
     path: Path, *, native: Path | None = None, rules: Path | None = None,
-    schematic: Path | None = None, adapter: str = "auto",
+    schematic: Path | None = None, adapter: str = "auto", refill: bool = False,
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
-    ``schematic`` is the board's own schematic, for PCB-NETLIST."""
+    ``schematic`` is the board's own schematic, for PCB-NETLIST. ``refill``: judge freshly
+    poured copper, not the fill saved in the file (a DipTrace board's pours computed by
+    makePCB, a KiCad board's zones refilled by KiCad's DRC)."""
     options = dict(native=native, rules=rules, schematic=schematic)
     if adapter not in ("auto", "board-import", "netlist"):
         matches = list(entry_points(group="makepcb.adapters", name=adapter))
@@ -56,8 +58,8 @@ def run_gates(
         if native or ((rules or schematic) and ext == ".kicad_sch"):
             raise ValueError("KiCad boards support routing rules and a reference schematic")
         if board_import:
-            return kicad.imported(path, rules, schematic)
-        return kicad.board_checks(path, rules, schematic) if ext == ".kicad_pcb" else kicad.native(path)
+            return kicad.imported(path, rules, schematic, refill)
+        return kicad.board_checks(path, rules, schematic, refill) if ext == ".kicad_pcb" else kicad.native(path)
     data = read_bytes(path)
     if adapter == "auto" and ext == ".json" and data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
         payload = json.loads(data)
@@ -70,7 +72,7 @@ def run_gates(
         if isinstance(payload, dict) and "shape" in payload and "head" in payload:
             if native:
                 raise ValueError("board import does not read DipTrace native evidence")
-            return kicad.imported(path, rules, schematic)
+            return kicad.imported(path, rules, schematic, refill)
     xml = data.lstrip().startswith((b"<", b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf<", b"\x00<"))
     root = parse_xml(data) if xml else None
     if adapter == "netlist" or root is None or root.tag == "export":
@@ -84,7 +86,7 @@ def run_gates(
     if kind == "DipTrace-Schematic":
         return run_schematic_gates(read_schematic(path, export=export), native, rules)
     if kind == "DipTrace-PCB":
-        return run_board_gates(read_board(path, export=export), native, rules, schematic)
+        return run_board_gates(read_board(path, export=export), native, rules, schematic, refill)
     raise ValueError(f"{path} is a {kind!r} export; the gates read schematics and boards")
 
 
@@ -111,13 +113,16 @@ def main(argv: list[str] | None = None) -> int:
                         "the 'nets' currents for PCB-WIDTH")
     parser.add_argument("--schematic", type=Path,
                         help="the board's schematic or a reference netlist for connectivity comparison")
+    parser.add_argument("--refill", action="store_true",
+                        help="judge freshly poured copper, not the fill saved in the file "
+                        "(computed anyway for a DipTrace board whose saved fill is missing or stale)")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--offline", action="store_true",
                         help="let NOT_RUN gates pass; the result is then not an acceptance")
     args = parser.parse_args(argv)
     try:
         results = run_gates(args.file, native=args.native, rules=args.rules,
-                            schematic=args.schematic, adapter=args.adapter)
+                            schematic=args.schematic, adapter=args.adapter, refill=args.refill)
     except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2

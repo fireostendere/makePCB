@@ -338,16 +338,19 @@ class Pcb:
              spoke: str = "4 spoke", fill: tuple[list[tuple[float, float, float, float, int]],
                                                  list[tuple[float, ...]]] | None = None,
              outlines: list[tuple[list[tuple[float, float]], int]] | None = None,
-             line_width: float = 0.1) -> None:
+             line_width: float = 0.1, box: tuple[float, float, float, float] | None = None,
+             attrs: str = "") -> None:
         """fill: the copper as DipTrace saves it after pouring: boxes (x0, y0, x1, y1, island)
         hatched every 0.1 mm, and spokes (x1, y1, x2, y2, width, island). outlines: the line
-        round each island and each hole in it (<P r="island">), drawn line_width wide."""
+        round each island and each hole in it (<P r="island">), drawn line_width wide. box: the
+        outline, the board less 0.5 mm by default; attrs: more <CopperPour> attributes."""
         w, h = self.size
-        corners = [(0.5, 0.5), (w - 0.5, 0.5), (w - 0.5, h - 0.5), (0.5, h - 0.5)]
+        x0, y0, x1, y1 = box or (0.5, 0.5, w - 0.5, h - 0.5)
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
         body = "".join(f'<Point X="{x}" Y="{y}"/>' for x, y in corners)
         self.pours.append(
             f'<CopperPour Id="{len(self.pours)}" NetId="{self._net(net)}" Lay="{layer}" '
-            f'Poured="{"Y" if poured else "N"}" Spoke="{spoke}" LineWidth="{line_width}">'
+            f'Poured="{"Y" if poured else "N"}" Spoke="{spoke}" LineWidth="{line_width}" {attrs}>'
             f"<Points>{body}</Points></CopperPour>")
         if fill is not None:
             boxes, spokes = fill

@@ -94,7 +94,8 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - **A differential pair on an outer layer runs over unbroken plane copper** of the next layer in: no trace of
   another net and no split between two pours under it; inner signal traces keep their clearance moat from under the
   lanes. A tap from a trace into a plane is a static via, not a via mark on the trace's end, which DipTrace does
-  not drill. Every gate that reads poured copper is run on a board DipTrace has just refilled and saved.
+  not drill. The gates that read poured copper pour it themselves when the saved fill is missing or stale;
+  the board that goes to the fab is refilled in the CAD and saved.
 - **Every board's rules declare the current of each supply net** (`nets` in the rules file): the width
   of a power path follows its current, never a default. A supply net the rules leave out fails
   PCB-WIDTH.

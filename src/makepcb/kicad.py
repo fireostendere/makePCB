@@ -12,7 +12,8 @@ from .xml_load import read_bytes
 from .model import Finding, GateResult, not_run
 
 
-def native(path: Path) -> list[GateResult]:
+def native(path: Path, refill: bool = False) -> list[GateResult]:
+    """`refill`: KiCad refills every zone before its DRC (kicad-cli 9), as it would for the fab."""
     board = path.suffix.lower() == ".kicad_pcb"
     kind, action = ("pcb", "drc") if board else ("sch", "erc")
     gate = GateResult("KICAD-" + action.upper(), "KiCad native error-level design checks")
@@ -21,6 +22,7 @@ def native(path: Path) -> list[GateResult]:
         try:
             proc = subprocess.run(["kicad-cli", kind, action, "--severity-error", "--units", "mm",
                                    "--format", "json", "--exit-code-violations", "-o", str(report),
+                                   *(["--refill-zones"] if refill and board else []),
                                    str(path.resolve())], capture_output=True, timeout=300)
         except FileNotFoundError as exc:
             raise ValueError("install kicad-cli or supply a netlist export") from exc
@@ -81,8 +83,8 @@ def _reference(path: Path) -> interchange.Netlist:
 
 
 def board_checks(path: Path, rules: Path | None = None,
-                 schematic: Path | None = None) -> list[GateResult]:
-    results = native(path)
+                 schematic: Path | None = None, refill: bool = False) -> list[GateResult]:
+    results = native(path, refill)
     with TemporaryDirectory() as folder:
         snapshot = Path(folder) / "routing.json"
         flags = ["--netlist"] if schematic else []
@@ -103,14 +105,14 @@ def board_checks(path: Path, rules: Path | None = None,
 
 
 def imported(path: Path, rules: Path | None = None,
-                 schematic: Path | None = None) -> list[GateResult]:
+                 schematic: Path | None = None, refill: bool = False) -> list[GateResult]:
     """Check the temporary conversion with both the native KiCad and shared routing gates."""
     with TemporaryDirectory() as folder:
         target = Path(folder) / "converted.kicad_pcb"
         import_note = _worker(str(path.resolve()), str(target))
         if import_note is None:
             raise ValueError("set MAKEPCB_KICAD_PYTHON to a Python executable with KiCad pcbnew bindings")
-        results = board_checks(target, rules, schematic)
+        results = board_checks(target, rules, schematic, refill)
         results[0].note = "\n".join(filter(None, (import_note, results[0].note)))
         results[0].id = "KICAD-IMPORT-DRC"
         results[0].title = "KiCad DRC on imported board geometry"

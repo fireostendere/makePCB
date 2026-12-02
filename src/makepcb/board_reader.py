@@ -88,6 +88,7 @@ class Pad:
     drilled: bool = True  # False: a via mark on a trace point where the layer does not change
     trace: int | None = None  # the trace a via sits on (None: a static via or a pad)
     internal: int = -1  # pads of one part with the same group are joined inside it (InternalConnection)
+    angle: float = 0.0  # radians from the board's X axis to the pad's own (thermal spokes follow it)
 
     @property
     def through(self) -> bool:
@@ -183,7 +184,17 @@ class Pour:
     spoke: str
     outline: tuple[Point, ...]
     fill: Fill | None = None  # None: the file does not hold the poured copper
-    min_area: float = 0.0  # MinimumArea: DipTrace leaves out islands smaller than this, mm2
+    # What DipTrace pours by, from <CopperPour> (pour_fill.py makes the copper from these)
+    priority: int = 0  # the pours of a layer pour lowest Priority first, then the smaller one
+    clearance: float = 0.3  # to copper and holes of other nets
+    line_width: float = 0.1  # the pen: no copper is narrower than this
+    spoke_width: float = 0.3
+    smd_spoke: str = ""  # what SMD pads join by: Spoke unless SMD_Separate="Y"
+    smd_spoke_width: float = 0.3
+    via_direct: bool = True  # vias join the copper directly, whatever Spoke says
+    min_area: float = 0.0  # MinimumArea, mm2
+    drop_small: bool = False  # IslandRegion: islands under min_area are taken away
+    drop_unconnected: bool = False  # IslandConnection: islands no copper of the net reaches go
 
 
 @dataclass
@@ -227,6 +238,8 @@ class Board:
     # the file's differential pairs: (positive net, negative net, the gap DipTrace's DRC holds
     # between the two, DifClearance of the pair's class; 0 when it gives none)
     diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
+    # keepouts on copper: (copper layers, None for all; the area), from <Shape Layer="* Keepout">
+    keepouts: list[tuple[frozenset[int] | None, Shape]] = field(default_factory=list)
 
     def layer_name(self, layer: int) -> str:
         return self.layer_names.get(layer) or f"layer {layer}"
@@ -319,6 +332,25 @@ def _stroke(element: ET.Element, place: Callable[[Point], Point]) -> Shape | Non
     return Shape(tuple(place(p) for p in rectangle((x0, y0, x1, y1)).points), half, filled=True)
 
 
+def _keepout(element: ET.Element, place: Callable[[Point], Point], under: bool,
+             layers: list[int]) -> tuple[frozenset[int] | None, Shape] | None:
+    """A keepout shape as an area: a line or polyline as itself, a polygon as its area,
+    anything else (a rectangle, an obround) as its box."""
+    layer, kind = element.get("Layer") or "", element.get("Type") or "?"
+    drawn = _points(element)
+    if not layers or not drawn or not layer.endswith("Keepout"):
+        return None
+    side = "Top" if layer.startswith("Top") else "Bottom" if layer.startswith("Bottom") else ""
+    if element.get("AllLayers") == "Y" or not side:  # a keepout of no named side keeps every layer
+        on = None
+    else:
+        on = frozenset({layers[-1] if (side == "Bottom") != under else layers[0]})
+    if kind not in ("Line", "Polyline", "Polygon"):
+        drawn = list(rectangle(box_of(drawn)).points)
+    return on, Shape(tuple(place(p) for p in drawn), _f(element, "LineWidth") / 2.0,
+                     filled=kind not in ("Line", "Polyline"))
+
+
 def _flip_layer(layer: str) -> str:
     if layer.startswith("Top"):
         return "Bottom" + layer[3:]
@@ -378,6 +410,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     holes: list[tuple[Point, float, str]] = []
     texts: list[BoardText] = []
     strokes: list[tuple[str, Shape, str]] = []
+    keepouts: list[tuple[frozenset[int] | None, Shape]] = []
     bottom = components = 0
     parts: list[tuple[str, str]] = []
 
@@ -433,7 +466,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
             pads.append(Pad(refdes, pad.findtext("Number") or pad.get("Id") or "",
                             pad_nets.get(pad.get("Id") or ""),
                             None if through else frozenset({side}), shape, centre, hole,
-                            paste=paste, internal=internal.get(pad.get("Id") or "", -1)))
+                            paste=paste, internal=internal.get(pad.get("Id") or "", -1),
+                            angle=angle - turn if under else angle + turn))
             if hole:
                 holes.append((centre, hole, refdes))
         for hole_el in pattern.findall("Holes/Hole") if pattern is not None else []:
@@ -441,6 +475,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                           _f(hole_el, "HoleDiam") or _f(hole_el, "Diam"), refdes))
         for shape_el in pattern.findall("Shapes/Shape") if pattern is not None else []:
             layer = shape_el.get("Layer") or ""
+            if (keepout := _keepout(shape_el, place, under, layers)) is not None:
+                keepouts.append(keepout)
             if "Silk" not in layer and "Assy" not in layer:
                 continue
             if shape_el.get("Type") == "Text":
@@ -514,10 +550,16 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                                         start, here, trace_id, arc))
             trace_id += 1
     fills = {f.get("Id"): f for f in board.findall("CopperPourFills/Fill")}
-    pours = [Pour(nets.get(p.get("NetId") or "") or None, int(p.get("Lay") or 0),
-                  p.get("Poured") == "Y", p.get("Spoke") or "", tuple(_points(p)),
-                  _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)), _f(p, "MinimumArea"))
-             for p in board.findall("CopperPours/CopperPour")]
+    pours = []
+    for p in board.findall("CopperPours/CopperPour"):
+        spoke, smd = p.get("Spoke") or "", p.get("SMD_Separate") == "Y"
+        pours.append(Pour(
+            nets.get(p.get("NetId") or "") or None, int(p.get("Lay") or 0), p.get("Poured") == "Y",
+            spoke, tuple(_points(p)), _fill(fills.get(p.get("Id")), _f(p, "LineWidth", 0.1)),
+            int(_f(p, "Priority")), _f(p, "Clearance", 0.3), _f(p, "LineWidth", 0.1),
+            _f(p, "SpokeWidth", 0.3), (p.get("SMD_Spoke") or "") if smd else spoke,
+            _f(p, "SMD_SpokeWidth" if smd else "SpokeWidth", 0.3), p.get("ViaDirect") != "N",
+            _f(p, "MinimumArea"), p.get("IslandRegion") == "Y", p.get("IslandConnection") == "Y"))
     # A via mark on a trace end is drilled when copper of its net on another layer meets it there:
     # an SMD pad or another trace's end. A pour of its net is not enough: DipTrace drills no via on
     # an end that only lies in such a pour (seven on the KVM board, other nets' copper poured right
@@ -537,6 +579,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     stats["via_marks_not_drilled"] = sum(not p.drilled for p in pads if p.via)
     for shape_el in board.findall("Shapes/Shape"):
         layer, kind = shape_el.get("Layer") or "", shape_el.get("Type") or "?"
+        if (keepout := _keepout(shape_el, lambda p: p, False, layers)) is not None:
+            keepouts.append(keepout)
         if "Silk" not in layer and "Assy" not in layer:
             continue
         label = f"{layer} {kind.lower()} #{shape_el.get('Id')}"
@@ -588,7 +632,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
-        sizes=sizes, parts=parts, diff_pairs=diff_pairs,
+        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts,
     )
 
 
