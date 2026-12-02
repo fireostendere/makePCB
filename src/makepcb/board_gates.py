@@ -104,7 +104,7 @@ class Layout:
             items: list[Copper] = []
             for node, pad in enumerate(board.pads):
                 if pad.on(layer) and (pad.drilled or not pad.via):   # a mark DipTrace does not drill is no copper
-                    kind = "via" if pad.via else "pad" if pad.through else "smd"
+                    kind = "via" if pad.via else "shape" if pad.copper else "pad" if pad.through else "smd"
                     items.append(Copper(kind, pad.label, pad.net, pad.shape, node, pad))
             for offset, seg in enumerate(board.segments):
                 if seg.layer == layer:
@@ -214,7 +214,7 @@ def _islands(layout: Layout, pieces: list[int]) -> dict[str, list[list[Pad]]]:
     """Net -> groups of component pads that copper joins, largest first."""
     groups: dict[str, dict[int, list[Pad]]] = defaultdict(lambda: defaultdict(list))
     for node, pad in enumerate(layout.board.pads):
-        if pad.net and not pad.via:
+        if pad.net and pad.part:
             groups[pad.net][pieces[node]].append(pad)
     return {net: sorted(found.values(), key=lambda g: (-len(g), g[0].label))
             for net, found in groups.items()}
@@ -262,7 +262,7 @@ def unrouted(layout: Layout) -> GateResult:
     # pour did not reach, run 14 of the fixture's Rev I board).
     with_pads: dict[str, set[int]] = defaultdict(set)
     for node, pad in enumerate(board.pads):
-        if pad.net and not pad.via:
+        if pad.net and pad.part:
             with_pads[pad.net].add(pieces[node])
     loose_copper: dict[tuple[str, int], Pad | Segment] = {}
     items: list[Pad | Segment] = [*board.pads, *board.segments]
@@ -399,7 +399,7 @@ def _carried(layout: Layout, touch: dict[int, set[int]], net: str, feed: _Feed, 
     board = layout.board
     first = len(board.pads)
     named = {f"{pad.owner}.{pad.number}": node for node, pad in enumerate(board.pads)
-             if pad.net == net and not pad.via}
+             if pad.net == net and pad.part}
     for name in (*feed.sources, *feed.loads):
         if name not in named:
             gate.add(Finding("rules", (net, name), "rule names no pad of this net"))
@@ -758,7 +758,7 @@ def silk(layout: Layout) -> GateResult:
     for layer, (items, grid) in sides.items():
         copper = board.silk_layer(layer)
         obstacles = [(pad.shape, pad.label) for pad in board.pads
-                     if copper is not None and pad.on(copper)]
+                     if copper is not None and pad.on(copper) and not pad.copper]
         obstacles += [(Shape((at,), size / 2.0), f"{owner} hole")
                       for at, size, owner in board.holes]
         for shape, label in obstacles:
@@ -939,7 +939,7 @@ def clearance(layout: Layout) -> GateResult:
     for layer in sorted(layout.layers):
         where = board.layer_name(layer)
         for a, b in layout.pairs(layer, reach):
-            if "trace" not in (a.kind, b.kind) and "via" not in (a.kind, b.kind):
+            if not {"trace", "via", "shape"} & {a.kind, b.kind}:
                 continue  # pad to pad is the footprint's own geometry
             if a.net is not None and a.net == b.net:
                 continue
@@ -1166,7 +1166,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     for layer in sorted(layout.layers):
         where = board.layer_name(layer)
         for a, b in layout.pairs(layer, reach):
-            kinds = {a.kind, b.kind}
+            kinds = {"trace" if k == "shape" else k for k in (a.kind, b.kind)}   # drawn copper: a trace's rules
             # pads of two parts keep their gap whatever their nets: two pads of one net that touch
             # are two parts on one spot, which no copper rule sees (C59 on C4, KVM modem 2026-12-02)
             if kinds == {"smd"} and a.ref.owner != b.ref.owner:
@@ -1230,7 +1230,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
         for layer, (items, grid) in layout.layers.items():
             for j in grid.near(hole.box, value):
                 item = items[j]
-                if item.kind != "trace" or (net is not None and item.net == net):
+                if item.kind not in ("trace", "shape") or (net is not None and item.net == net):
                     continue
                 gap = distance(hole, item.shape)
                 if gap < value - rounding:
@@ -1262,7 +1262,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
     for layer, (items, _grid) in layout.layers.items():
         for item in items if edges and edge_min is not None else []:
-            if item.kind not in ("trace", "via"):
+            if item.kind not in ("trace", "via", "shape"):
                 continue                      # a connector's pads may meet the edge by design
             gap = min(distance(item.shape, Shape((p, q))) for p, q in edges)
             if gap < edge_min - rounding and all(point_in_polygon(q, board.outline)
@@ -1366,7 +1366,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
         gate.add(Finding("board", (refdes,), "part of the schematic is missing on the board"))
     board_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for pad in board.pads:
-        if not pad.via and pad.net:
+        if pad.part and pad.net:
             board_nets[pad.net].add((pad.owner, pad.number))
     swapped = _swap_unpolarized(sch_nets, board_nets)
     netted = {owner for pads in board_nets.values() for owner, _ in pads}
@@ -1506,7 +1506,7 @@ def land_pattern(board: Board, rules: Path | None) -> GateResult:
     gate.limits.update(tolerance_mm=LAND_TOLERANCE_MM, min_pads=LAND_MIN_PADS)
     by_part: dict[str, list[Pad]] = defaultdict(list)
     for pad in board.pads:
-        if not pad.via:
+        if pad.part:
             by_part[pad.owner].append(pad)
     covered: set[str] = set()
     checked = 0
@@ -1650,7 +1650,7 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
     # A test point (a part of one unsoldered pad) is where a probe lands: not on a hole.
     pads_of: dict[str, list[Pad]] = defaultdict(list)
     for p in board.pads:
-        if not p.via:
+        if p.part:
             pads_of[p.owner].append(p)
     probes = [ps[0] for ps in pads_of.values() if len(ps) == 1 and not ps[0].paste and ps[0].hole <= 0]
     for v in drilled:
@@ -1874,7 +1874,7 @@ def appendix(layout: Layout) -> GateResult:
                 touch[other].add(node)
 
     def is_pad(node: int) -> bool:
-        return node < first and not board.pads[node].via
+        return node < first and board.pads[node].part
 
     def is_via(node: int) -> bool:
         return node < first and board.pads[node].via
@@ -1911,8 +1911,9 @@ def appendix(layout: Layout) -> GateResult:
             for m in touch.get(n, ()):
                 if m < last and (m >= first or is_via(m)):
                     run[root(n)] = root(m)
+    # a pour, or copper drawn on the layer (a shape of the net): either is a plane to tap
     tapping = {root(n) for n in range(last) if (n >= first or is_via(n))
-               and any(m >= last for m in touch.get(n, ()))}
+               and any(m >= last or (m < first and board.pads[m].copper) for m in touch.get(n, ()))}
     piece_of: dict[int, int] = {}   # node -> its piece of copper, before anything is taken away
     for n in list(touch):
         if n not in piece_of:
@@ -2022,7 +2023,7 @@ def appendix(layout: Layout) -> GateResult:
         if not (via.via and via.drilled and via.net in nets):
             continue
         near = copper.get(node, set())
-        if any(n >= last for n in near):
+        if any(n >= last or (n < first and board.pads[n].copper) for n in near):
             continue
         reaching = {seg(n).trace for n in near if first <= n < last}
         layers = {seg(n).layer for n in near if first <= n < last}
@@ -2539,7 +2540,7 @@ def pin_one(board: Board) -> GateResult:
     margin = board.silk_clearance or 0.0
     pads_of: dict[str, list[Pad]] = defaultdict(list)
     for pad in board.pads:
-        if not pad.via:
+        if pad.part:
             pads_of[pad.owner].append(pad)
     judged = marked = 0
     severe = mild = 0
@@ -2650,11 +2651,21 @@ def _poured_copper(fill: Fill) -> Callable[[Point], bool]:
 
 
 def _reach_into(item: Shape, area: Shape) -> float:
-    """How far a copper shape reaches into a keep-out area (0 when it stays out)."""
-    if area.filled and any(area.contains(q) for q in item.points):
-        return item.radius + min(point_segment_distance(q, a, b) for q in item.points if area.contains(q)
-                                 for a, b in area.edges())
+    """How far a copper shape reaches into a keep-out area (0 when it stays out): the deepest corner
+    of either inside the other (a drawn copper rectangle over a keep-out holds the keep-out's corners),
+    else what the line's width carries across the area's edge."""
+    deepest = 0.0
+    for inner, outer in ((item, area), (area, item)):
+        if outer.filled:
+            for q in inner.points:
+                if outer.contains(q):
+                    deepest = max(deepest, inner.radius + min(point_segment_distance(q, a, b)
+                                                              for a, b in outer.edges()))
+    if deepest > 0.0:
+        return deepest
     gap = min(segment_distance(p, q, a, b) for p, q in item.edges() for a, b in area.edges())
+    if gap <= 0.0 and item.filled and area.filled:   # two areas crossing with no corner inside
+        return item.radius + area.radius + 2.0 * KEEPOUT_DEPTH_MM
     return max(0.0, item.radius + area.radius - gap)
 
 
@@ -2736,7 +2747,7 @@ def pour_edge(layout: Layout) -> GateResult:
             items, grid = layout.layers[layer]
             for j in grid.near(area.box, 0.0):
                 c = items[j]
-                if c.kind not in ("trace", "via"):
+                if c.kind not in ("trace", "via", "shape"):
                     continue
                 depth = _reach_into(c.shape, area)
                 if depth > KEEPOUT_DEPTH_MM:
@@ -2888,7 +2899,7 @@ def refdes(board: Board) -> GateResult:
     margin = board.silk_clearance or 0.0
     pads_of: dict[str, list[Pad]] = defaultdict(list)
     for pad in board.pads:
-        if not pad.via:
+        if pad.part:
             pads_of[pad.owner].append(pad)
     shown = 0
     for ref, (_footprint, bottom) in sorted(board.footprints.items()):
@@ -2996,7 +3007,7 @@ def pair_fanout(layout: Layout) -> GateResult:
 
         owners: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
         for node, pad in enumerate(board.pads):
-            if not pad.via and pad.net in (pos, neg):
+            if pad.part and pad.net in (pos, neg):
                 owners[pad.owner][pad.net].append(node)
         for part, by_net in sorted(owners.items()):
             if set(by_net) != {pos, neg}:
@@ -3027,7 +3038,7 @@ def pair_fanout(layout: Layout) -> GateResult:
                             oblique[side] += 1
                         queue.extend((m, side) for m in touch.get(node, ()) if m not in walked and
                                      (first <= m < last or board.pads[m].via) and m not in pad_nodes)
-                        if any(m < first and not board.pads[m].via and board.pads[m].owner != part
+                        if any(m < first and board.pads[m].part and board.pads[m].owner != part
                                for m in touch.get(node, ())):
                             reached.add(side)          # on to the next part (a connector's pin)
                         for m in touch.get(node, ()):

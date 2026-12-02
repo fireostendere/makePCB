@@ -225,6 +225,15 @@ vias and reported 361 shorts on the KVM board that DipTrace's DRC never saw.
   there and 34 with the opposite sense. A bottom-side component is mirrored in X first;
   that follows this repository's adapters and no native board with bottom-side parts was
   at hand, so the count of such components is reported with the gates that depend on it.
+- Copper drawn on a copper layer (a board `<Shape Layer="Signal/Plane" LayId=...>`: a polygon or
+  filled rectangle as its area, a line, polyline, rectangle outline or arc as a line of its width,
+  an obround as a capsule) is copper of its `NetId`'s net, or, without one, of the copper it
+  touches. Every gate that judges copper sees it: PCB-UNROUTED (it joins what it touches, and a
+  shape that joins none of its net's pads is loose copper), PCB-CLEARANCE and PCB-FABLIMITS (as a
+  trace, also against pads), PCB-POUREDGE (in a keep-out; DipTrace's DRC: run 103's ground
+  rectangle under U11 in seven keep-outs), PCB-STUB and PCB-APPENDIX (a trace may end on it, and
+  tapping it is tapping a plane), PCB-THERMAL (under a thermal pad), PCB-POUR (in stale fill). It is
+  no part's pad: PCB-SILK lets silk cross it as it crosses a trace, and the part gates leave it out.
 - A trace point carries the layer and width of the segment that ends in it and the via on
   it. A marking offset is in board axes and does not turn with the component.
 

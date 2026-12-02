@@ -87,6 +87,12 @@ class Pad:
     trace: int | None = None  # the trace a via sits on (None: a static via or a pad)
     internal: int = -1  # pads of one part with the same group are joined inside it (InternalConnection)
     angle: float = 0.0  # radians from the board's X axis to the pad's own (thermal spokes follow it)
+    copper: bool = False  # a copper shape drawn on a copper layer (Layer="Signal/Plane"), no part's pad
+
+    @property
+    def part(self) -> bool:
+        """A pad of a part: not a via, not a drawn copper shape."""
+        return not self.via and not self.copper
 
     @property
     def through(self) -> bool:
@@ -96,6 +102,8 @@ class Pad:
     def label(self) -> str:
         if self.via:
             return f"via {self.net or 'no net'} ({self.at[0]:.2f}, {self.at[1]:.2f})"
+        if self.copper:
+            return f"copper shape #{self.number} {self.net or 'no net'}"
         return f"{self.owner} pad {self.number}"
 
     def on(self, layer: int) -> bool:
@@ -355,6 +363,30 @@ def _keepout(element: ET.Element, place: Callable[[Point], Point], under: bool,
                      filled=kind not in ("Line", "Polyline"))
 
 
+def _copper_shape(element: ET.Element, layers: list[int], nets: dict[str, str]) -> Pad | None:
+    """Copper drawn on a copper layer (DipTrace: a board <Shape Layer="Signal/Plane" LayId=...>): a
+    polygon or filled rectangle as its area, a line, polyline, rectangle or arc as a line of its
+    width (an arc through its points), an obround as a capsule. Its net is NetId's; DipTrace may give
+    none, and the shape then takes the net of the copper it touches."""
+    drawn = _points(element)
+    lay = element.get("LayId")
+    if not drawn or not layers:
+        return None
+    on = None if element.get("AllLayers") == "Y" else frozenset({int(lay) if lay is not None else layers[0]})
+    kind, half = element.get("Type") or "?", _f(element, "LineWidth") / 2.0
+    if kind in ("Rectangle", "Arc"):
+        corners = list(rectangle(box_of(drawn)).points) if kind == "Rectangle" else drawn
+        shape = Shape(tuple(corners + corners[:1] if kind == "Rectangle" else corners), half)
+    else:
+        shape = _stroke(element, lambda p: p)
+        if shape is None:
+            return None
+        if kind.startswith("Fill") and not kind.endswith("Obround"):
+            shape = Shape(shape.points, shape.radius, filled=True)
+    net = nets.get(element.get("NetId") or "") or None
+    return Pad("copper shape", element.get("Id") or "?", net, on, shape, shape.centre(), copper=True)
+
+
 def _flip_layer(layer: str) -> str:
     if layer.startswith("Top"):
         return "Bottom" + layer[3:]
@@ -583,10 +615,15 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         meets = ends_at.get((mark.net or "", round(mark.at[0], 4), round(mark.at[1], 4)), set())
         mark.drilled = on_pad or bool(meets - {layer})
     stats["via_marks_not_drilled"] = sum(not p.drilled for p in pads if p.via)
+    drawn_copper = 0
     for shape_el in board.findall("Shapes/Shape"):
         layer, kind = shape_el.get("Layer") or "", shape_el.get("Type") or "?"
         if (keepout := _keepout(shape_el, lambda p: p, False, layers)) is not None:
             keepouts.append(keepout)
+        if layer == "Signal/Plane" and (copper := _copper_shape(shape_el, layers, nets)) is not None:
+            pads.append(copper)
+            drawn_copper += 1
+            continue
         if "Silk" not in layer and "Assy" not in layer:
             continue
         label = f"{layer} {kind.lower()} #{shape_el.get('Id')}"
@@ -599,6 +636,13 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         if stroke is not None:
             strokes.append((layer, stroke, label))
 
+    for shape in (p for p in pads if p.copper and p.net is None):
+        near = [q.net for q in pads if q.net and not q.copper and (q.layers is None or shape.layers is None
+                or q.layers & shape.layers) and distance(q.shape, shape.shape) <= 0.0]
+        near += [g.net for g in segments if (shape.layers is None or g.layer in shape.layers)
+                 and distance(g.shape, shape.shape) <= 0.0]
+        shape.net = near[0] if near else None   # a short to a second net is PCB-CLEARANCE's
+    stats["copper_shapes"] = drawn_copper
     outline_el = board.find("BoardOutline")
     outline = tuple(_points(outline_el)) if outline_el is not None else ()
     curved = sum(p.get("Arc") == "Y" for p in board.findall("BoardOutline/Points/Point"))

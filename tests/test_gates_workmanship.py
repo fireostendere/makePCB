@@ -492,6 +492,55 @@ def test_an_asymmetric_or_square_fan_out_fails(tmp_path: Path) -> None:
     assert all(f.measured < 6.35 for f in square.findings)   # short enough; the turns fail it
 
 
+# ------------------------------------------------------------------------- copper drawn on a layer
+
+
+def drawn(tmp_path: Path, *shapes: tuple[str, str | None, tuple[float, float, float, float]],
+          keepout: tuple[float, float, float, float] | None = None) -> Path:
+    """R1 (A, B) at (5, 10) and R2 (A, C) at (5, 14), nothing routed; copper shapes drawn on Top
+    as DipTrace saves them (Layer="Signal/Plane"): (type, net or None, box)."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (5, 10), {1: "A", 2: "B"}, silk=(0.0, -2.0))
+    pcb.comp("R2", "Chip", (5, 14), {1: "A", 2: "C"}, silk=(0.0, 2.0))
+    for i, (kind, net, (x0, y0, x1, y1)) in enumerate(shapes):
+        net_id = f' NetId="{pcb._net(net)}"' if net else ""
+        corners = [(x0, y0), (x1, y1)] if kind == "FillRect" else [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        pcb.shapes.append(f'<Shape Id="{90 + i}" Type="{kind}" AllLayers="N" Layer="Signal/Plane" LayId="0"'
+                          f'{net_id}><Points>' + "".join(f'<Point X="{x}" Y="{y}"/>' for x, y in corners)
+                          + "</Points></Shape>")
+    if keepout:
+        x0, y0, x1, y1 = keepout
+        pcb.shapes.append(f'<Shape Id="80" Type="Rectangle" AllLayers="N" Layer="Route Keepout" LayId="0">'
+                          f'<Points><Point X="{x0}" Y="{y0}"/><Point X="{x1}" Y="{y1}"/></Points></Shape>')
+    return pcb.write(tmp_path)
+
+
+def test_copper_drawn_on_a_layer_is_read_with_its_net_or_the_net_it_touches(tmp_path: Path) -> None:
+    from makepcb.board_reader import read_board
+
+    board = read_board(drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 4.4, 14.4)),
+                             ("FillRect", None, (3.0, 9.8, 3.7, 10.2))))
+    shapes = {p.number: p for p in board.pads if p.copper}
+    assert shapes["90"].net == "A" and shapes["90"].layers == frozenset({0}) and shapes["90"].shape.filled
+    assert shapes["91"].net == "A"            # no NetId: the net of the copper it touches
+    assert board.stats["copper_shapes"] == 2 and not shapes["90"].part
+
+
+def test_drawn_copper_joins_pads_and_keeps_its_clearance_and_keep_outs(tmp_path: Path) -> None:
+    joined = drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 4.4, 14.4)))
+    assert gate(joined, "PCB-UNROUTED").status == "PASS"   # the shape joins R1.1 to R2.1
+    assert gate(joined, "PCB-SILK").status == "PASS"       # silk over drawn copper is no finding
+    loose = drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 4.4, 14.4)), ("Polygon", "A", (15, 15, 16, 16)))
+    assert "copper that joins none of the net's pads" in text(gate(loose, "PCB-UNROUTED"))
+    near = drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 5.4, 14.4)))   # 0.1 mm from R1.2 and R2.2
+    result = gate(near, "PCB-CLEARANCE")
+    assert result.status == "FAIL" and {f.objects[:2] for f in result.findings} == {
+        ("R1 pad 2", "copper shape #90 A"), ("R2 pad 2", "copper shape #90 A")}
+    kept = drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 4.4, 14.4)), keepout=(4.2, 12.0, 4.8, 12.4))
+    result = gate(kept, "PCB-POUREDGE")
+    assert result.status == "FAIL" and "lies 0.200 mm in a keep-out" in text(result)
+
+
 # ------------------------------------------------------------------------- PCB-WIDTH
 
 
