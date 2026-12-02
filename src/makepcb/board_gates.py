@@ -2148,9 +2148,9 @@ def pad_entry(layout: Layout) -> GateResult:
         for path, s in ((_path(segs, True), segs[0]), (_path(segs, False), segs[-1])):
             items, grid = layout.layers[s.layer]
             end = Shape(tuple(path[:1]))
-            pads = sorted((distance(end, c.shape), c.label, c.ref) for j in grid.near(end.box, s.width)
-                          if (c := items[j]).kind in ("smd", "pad") and c.net == s.net
-                          and distance(end, c.shape) <= s.width / 2.0)
+            pads = sorted(((distance(end, c.shape), c.label, c.ref) for j in grid.near(end.box, s.width)
+                           if (c := items[j]).kind in ("smd", "pad") and c.net == s.net
+                           and distance(end, c.shape) <= s.width / 2.0), key=lambda t: t[:2])
             if not pads:
                 continue
             pad = pads[0][2]       # the pad the end lies on, else the one its copper touches
