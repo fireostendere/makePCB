@@ -62,7 +62,7 @@ class PairGuard:
     connector) only the fab's gap holds, so the connector's other pins can get out."""
     edge: float = 0.15
     under: float = 0.25
-    via: float = 0.15
+    via: float = 0.25          # past the pour's clearance (0.2 mm): its gap in the plane stays out from under the pair
     relax: tuple[tuple[float, float, float, float], ...] = ()
 
 
@@ -471,6 +471,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         return (max(x for x, _ in at) - min(x for x, _ in at) + max(y for _, y in at) - min(y for _, y in at)) if at else 0.0
 
     queue = deque(sorted(nets, key=span, reverse=True))
+    from .board_gates import _thermal_pads
+    thermal = [p for _name, p in _thermal_pads(board, data)]
     it = 0
     hard: Map | None = None
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
@@ -534,6 +536,15 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
         if guard is not None:
             vfree &= ~m.vblock
+        if thermal:                    # under a thermal pad every layer is its net's (PCB-THERMAL)
+            for t in thermal:
+                if t.net != net:
+                    i0, i1, j0, j1 = m._window(t.shape.box, pol.width / 2 + m.space + 0.05)
+                    if i0 <= i1 and j0 <= j1:
+                        d = m._dist(t.shape, i0, i1, j0, j1)
+                        under = d < pol.width / 2 + m.space
+                        free[:, i0:i1 + 1, j0:j1 + 1] &= ~under
+                        vfree[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
         def _free_for(w: float, negotiate: bool) -> np.ndarray:
             """Cells free for a narrower trace of the net (the via rules stay those of the net's via)."""
             n_w = w / 2 + m.space + MARGIN
@@ -628,10 +639,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
 
 def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str], *, rules: Path | None = None,
            policy: Policy | None = None, policies: dict[str, Policy] | None = None,
-           guard: PairGuard | None = None, reach: float = 1.2) -> list[Route]:
+           guard: PairGuard | None = None, reach: float = 2.0) -> list[Route]:
     """Ground and supply pads into their planes before any signal is routed: for every SMD pad of these nets in the
-    window that its own pour does not already reach, a via as close as it fits on the line the pad is entered by,
-    inside the net's poured copper on another layer, and a straight stub to it. The via keeps the fab's gaps on every
+    window, a via as close as it fits on the line the pad is entered by, inside the net's poured copper on an
+    inner layer (another outer layer when it has none), and a straight stub to it. The via keeps the fab's gaps on every
     layer, the solder mask web to every pad and the guard round differential pairs; the stub keeps the gaps on its
     layer. Pads with no such place are left to the router."""
     from .board_gates import _pair_nets
@@ -655,10 +666,12 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
         if pad.via or pad.net not in nets or pad.layers is None or not inside(pad.at) or not pours[pad.net]:
             continue
         layer = next(iter(pad.layers))
-        own = [po for po in pours[pad.net] if po.layer == layer]
-        if any(po.fill.islands_of(pad.shape, 0.001) for po in own):
-            continue                       # its own layer's pour reaches it already
-        planes = [po for po in pours[pad.net] if po.layer != layer]
+        # every pad gets its own way into a plane: the pour of its own layer that reaches it now is cut by the
+        # signals routed after (a run left ground in 35 pieces); an inner plane first, the far outer layer else
+        stack = list(board.layers)
+        inner = set(stack[1:-1])
+        planes = [po for po in pours[pad.net] if po.layer != layer and po.layer in inner] or \
+            [po for po in pours[pad.net] if po.layer != layer]
         pol = (policies or {}).get(pad.net, policy or Policy())
         w, r = pol.width, pol.via_pad / 2
         best = None
@@ -683,8 +696,8 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
                 if not all(space.segment_ok(via, L, pad.net) for L in board.layers):
                     continue
                 if any(math.dist(h[0], v) - h[1] - pol.via_drill / 2 < 0.2 for h in space.holes
-                       if h[3] != pad.net and abs(h[0][0] - v[0]) < 1 and abs(h[0][1] - v[1]) < 1):
-                    continue
+                       if abs(h[0][0] - v[0]) < 1 and abs(h[0][1] - v[1]) < 1):
+                    continue           # hole to hole: every hole, its own net's too
                 stub = Shape((pad.at, v), w / 2)
                 if not space.segment_ok(stub, layer, pad.net):
                     continue
@@ -725,7 +738,9 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
         gone |= set(keys)
         edits.append({"op": "remove", "net": r.net, "layer": board.layer_name(r.layer),
                       "points": [list(p) for p in r.points]})
-    left = [s for s in board.segments if (s.layer, *sorted((_key(s.a), _key(s.b)))) not in gone]
+    # a zero-length segment (a layer change some CADs draw as one) holds no via: it goes with the via
+    left = [s for s in board.segments if (s.layer, *sorted((_key(s.a), _key(s.b)))) not in gone
+            and math.dist(s.a, s.b) > 1e-6]
     vias: dict[str, list] = defaultdict(list)
     for p in board.pads:
         if not (p.via and p.net and p.net not in skip and inside(p.at)) \
@@ -733,6 +748,10 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
             continue
         if not any(s.net == p.net and distance(Shape((s.a, s.b)), p.shape) <= 0.0 for s in left):
             vias[p.net].append(list(p.at))
+            for s in board.segments:
+                if s.net == p.net and math.dist(s.a, s.b) <= 1e-6 and math.dist(s.a, p.at) < 1e-3:
+                    edits.append({"op": "remove", "net": s.net, "layer": board.layer_name(s.layer),
+                                  "points": [list(s.a), list(s.b)]})
     # a few vias an edit: a CAD may cap how much one write changes (DipTrace MCP: 500 objects; 60 vias were 555)
     edits += [{"op": "remove", "net": net, "vias": spots[k:k + 8]} for net, spots in vias.items()
               for k in range(0, len(spots), 8)]
