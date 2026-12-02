@@ -98,16 +98,16 @@ def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
             found.append((e, d))
 
     if shape.filled and len(pts) > 2:
-        for k in range(len(pts)):
-            a, b = pts[k], pts[(k + 1) % len(pts)]
-            ex, ey = b[0] - a[0], b[1] - a[1]
-            length = math.hypot(ex, ey)
-            if length < width + 0.02:
-                continue
-            nx, ny = ey / length, -ex / length
-            if ((a[0] + b[0]) / 2 - c[0]) * nx + ((a[1] + b[1]) / 2 - c[1]) * ny < 0:
-                nx, ny = -nx, -ny
-            add(nx, ny, abs((a[0] - c[0]) * nx + (a[1] - c[1]) * ny) + shape.radius + width / 2 + 0.03)
+        # the pad's own rectangle (a rounded one's ends count whole, as PCB-PADENTRY counts them): its four sides
+        ca, sa = math.cos(pad.angle), math.sin(pad.angle)
+        local = [((x - c[0]) * ca + (y - c[1]) * sa, -(x - c[0]) * sa + (y - c[1]) * ca) for x, y in pts]
+        x0, x1 = min(p[0] for p in local), max(p[0] for p in local)
+        y0, y1 = min(p[1] for p in local), max(p[1] for p in local)
+        r = shape.radius
+        for (ux, uy), out, side in (((ca, sa), x1, y1 - y0), ((-ca, -sa), -x0, y1 - y0),
+                                    ((-sa, ca), y1, x1 - x0), ((sa, -ca), -y0, x1 - x0)):
+            if side + 2 * r >= width + 0.02:
+                add(ux, uy, out + r + width / 2 + 0.03)
     elif len(pts) == 2:
         ax, ay = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
         half = math.hypot(ax, ay) / 2

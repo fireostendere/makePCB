@@ -63,3 +63,24 @@ def test_a_second_net_goes_round_the_first_without_negotiating(tmp_path: Path) -
     after = _gates(apply(board, [_edit(r, pol) for r in routes]))
     for gate in ("PCB-UNROUTED", "PCB-CLEARANCE", "PCB-FABLIMITS", "PCB-VIAS", "PCB-ANGLES"):
         assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_a_rounded_lead_in_a_tight_row_is_entered_through_its_end(tmp_path: Path) -> None:
+    """QFN-like leads 0.4 mm apart with rounded ends: the only way in is the end, which counts whole."""
+    pcb = Pcb()
+    pcb.comp("U1", "Row3", (6, 10), {1: "A", 2: "SIG", 3: "B"}, silk=None)
+    pcb.comp("R1", "Chip", (14, 10), {1: "SIG", 2: "C"}, silk=None)    # SIG at (13, 10)
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.127, via_pad=0.45, via_drill=0.2)
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == [] and routes
+    after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+    for gate in ("PCB-UNROUTED", "PCB-PADENTRY", "PCB-CLEARANCE", "PCB-FABLIMITS"):
+        assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_vias_count_when_negotiated_routes_cross() -> None:
+    from makepcb.router import Route, _crosses
+    a = Route("A", 0.127, [(0.0, 0.0), (1.0, 0.0)], [0])
+    b = Route("B", 0.127, [(0.5, 1.0), (0.5, 2.0)], [3], vias=[(0.5, 0.2)])
+    assert _crosses(a, b, 0.225, 0.09)       # B's via lands on A's trace, on another layer than B's trace

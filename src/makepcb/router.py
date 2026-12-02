@@ -209,16 +209,24 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
     r2 = math.sqrt(2) - 1
     cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
 
-    def h(i: int, j: int) -> float:
-        d = np.abs(sample - (i, j))
-        return float(np.min(d.max(axis=1) + r2 * d.min(axis=1)))
+    hcache: dict[tuple[int, int], float] = {}
 
-    g: dict[tuple[int, int, int, int], float] = {}
-    came: dict[tuple[int, int, int, int], tuple[int, int, int, int] | None] = {}
-    q: list[tuple[float, float, tuple[int, int, int, int]]] = []
+    def h(i: int, j: int) -> float:
+        v = hcache.get((i, j))
+        if v is None:
+            d = np.abs(sample - (i, j))
+            v = hcache[(i, j)] = float(np.min(d.max(axis=1) + r2 * d.min(axis=1)))
+        return v
+
+    # a cell is one state per layer: it keeps the direction of the best way found to it, and the turn rules
+    # judge the next move against that way (nine times fewer states than one per incoming direction)
+    g: dict[tuple[int, int, int], float] = {}
+    came: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
+    heading: dict[tuple[int, int, int], int] = {}
+    q: list[tuple[float, float, tuple[int, int, int]]] = []
     for L, i, j in starts:
-        s = (8, L, i, j)
-        g[s], came[s] = 0.0, None
+        s = (L, i, j)
+        g[s], came[s], heading[s] = 0.0, None, 8
         heapq.heappush(q, (h(i, j), 0.0, s))
     via_step = policy.via_cost / m.res
     n = 0
@@ -226,11 +234,12 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
         _f, gs, s = heapq.heappop(q)
         if gs > g.get(s, math.inf) + 1e-9:
             continue
-        d0, L, i, j = s
+        L, i, j = s
+        d0 = heading[s]
         if goal[L, i, j] and came[s] is not None:
             out = []
             while s is not None:
-                out.append(s[1:])
+                out.append(s)
                 s = came[s]
             return out[::-1]
         n += 1
@@ -246,31 +255,31 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             step = (1.41421356 if dj and di else 1.0) * cost_of[L] + policy.turn_cost * t
             if penalty is not None:
                 step += penalty[L, ii, jj]
-            nxt = (d, L, ii, jj)
+            nxt = (L, ii, jj)
             ng = gs + step
             if ng < g.get(nxt, math.inf) - 1e-9:
-                g[nxt], came[nxt] = ng, s
+                g[nxt], came[nxt], heading[nxt] = ng, s, d
                 heapq.heappush(q, (ng + h(ii, jj), ng, nxt))
         if vfree[i, j] and not _via_behind(came, s, 8):
             for L2 in allowed:
                 if L2 == L or not free[L2, i, j]:
                     continue
-                nxt = (8, L2, i, j)
+                nxt = (L2, i, j)
                 ng = gs + via_step + (vpenalty[i, j] if vpenalty is not None else 0.0)
                 if ng < g.get(nxt, math.inf) - 1e-9:
-                    g[nxt], came[nxt] = ng, s
+                    g[nxt], came[nxt], heading[nxt] = ng, s, 8
                     heapq.heappush(q, (ng + h(i, j), ng, nxt))
     return None
 
 
-def _via_behind(came: dict, s: tuple[int, int, int, int], n: int) -> bool:
+def _via_behind(came: dict, s: tuple[int, int, int], n: int) -> bool:
     """A layer change within the last n cells: two vias that close would crowd their drills."""
-    L = s[1]
+    L = s[0]
     for _ in range(n):
         s = came.get(s)
         if s is None:
             return False
-        if s[1] != L:
+        if s[0] != L:
             return True
     return False
 
@@ -403,7 +412,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     routed: dict[str, list[Route]] = defaultdict(list)
     hist = None
     tries: Counter[str] = Counter()
-    queue = deque(nets)
+
+    def span(net: str) -> float:
+        """How far the net's pads in the window lie apart: the long ones go first, while there is room."""
+        at = [p.at for p in board.pads if p.net == net and box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]]
+        return (max(x for x, _ in at) - min(x for x, _ in at) + max(y for _, y in at) - min(y for _, y in at)) if at else 0.0
+
+    queue = deque(sorted(nets, key=span, reverse=True))
     it = 0
     while queue and it < rounds:
         net = queue.popleft()
@@ -423,16 +438,19 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         pad_of = {}
         for node, piece in enumerate(pieces[:len(current.pads)]):
             p = current.pads[node]
-            if p.net == net:
+            if p.net == net and (p.drilled or not p.via):     # a via mark the CAD does not drill is no copper
                 nodes_of[piece].append(node)
                 pad_of[node] = p
         for k, s in enumerate(current.segments):
             if s.net == net:
                 nodes_of[pieces[len(current.pads) + k]].append(len(current.pads) + k)
-        groups = sorted(nodes_of.values(), key=len, reverse=True)
+        allowed = [m.li[x] for x in (pol.layers or m.layers) if x in m.li]
+        names_all = [m.layers[L] for L in allowed]
+        # a piece with no copper in the window is not this run's to join; the largest of the others is the tree
+        groups = [g for g in nodes_of.values() if _terminal_cells(m, current, g, pad_of, pol.width, names_all)[0]]
+        groups.sort(key=len, reverse=True)
         if len(groups) < 2:
             continue
-        allowed = [m.li[x] for x in (pol.layers or m.layers) if x in m.li]
         need = pol.width / 2 + m.space + MARGIN
         fd = m.foreign(net)
         free = fd >= need
@@ -450,7 +468,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             if negotiate:        # crossing this run's routes costs, more where nets fought before
                 hfd = hard.foreign(net)
                 occ = (fd < need) & (hfd >= need) & mask
-                pen = present * (1.0 + it / 25.0)
+                pen = present * (1.0 + it / 10.0)
                 penalty = (occ * (pen + hist)).astype(np.float32)
                 f |= occ
                 vocc = np.any(fd[allowed] < vneed, axis=0) & np.all(hfd[allowed] >= vneed, axis=0)
@@ -476,6 +494,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 pts, lays, vias = _assemble(m, cells, {**start_pads, **tree_pads})
                 r = _clean(space, Route(net, pol.width, pts, lays, vias), pads_of_net)
                 done.append(r)
+                m.add_route(net, r.points, r.layers, pol.width, pol.via_pad, pol.via_drill, r.vias)  # its drills
                 for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
                     space.add(layer, Shape((a, b), pol.width / 2), net, "trace")
                 for c in cells:
@@ -500,7 +519,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         for n2 in list(routed):
             if n2 == net:
                 continue
-            if any(_crosses(r, r2, pol.width, m.space) for r in new_routes for r2 in routed[n2]):
+            if any(_crosses(r, r2, pol.via_pad / 2, m.space) for r in new_routes for r2 in routed[n2]):
                 routed[n2] = []
                 if tries[n2] < 8:
                     queue.append(n2)
@@ -541,13 +560,16 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
     return edits
 
 
-def _crosses(a: Route, b: Route, width: float, space: float) -> bool:
-    for (p, q), la in zip(zip(a.points, a.points[1:]), a.layers):
-        sa = Shape((p, q), width / 2)
-        for (u, v), lb in zip(zip(b.points, b.points[1:]), b.layers):
-            if la == lb:
-                if distance(sa, Shape((u, v), b.width / 2)) < space:
-                    return True
+def _crosses(a: Route, b: Route, via_r: float, space: float) -> bool:
+    """Copper of the two routes closer than the gap: their segments on a layer, and their vias on every layer."""
+    def copper(r: Route) -> list[tuple[Shape, int | None]]:
+        return [(Shape((p, q), r.width / 2), layer) for (p, q), layer in zip(zip(r.points, r.points[1:]), r.layers)] \
+            + [(Shape((v,), via_r), None) for v in r.vias]
+    theirs = copper(b)
+    for sa, la in copper(a):
+        for sb, lb in theirs:
+            if (la is None or lb is None or la == lb) and distance(sa, sb) < space:
+                return True
     return False
 
 
