@@ -234,6 +234,8 @@ class Board:
     stats: dict[str, Any]
     sizes: dict[int | None, dict[str, float]] = field(default_factory=dict)  # DRC/LaySizes
     parts: list[tuple[str, str]] = field(default_factory=list)  # (RefDes, Value), no vias
+    # RefDes -> (pattern name, on the bottom side)
+    footprints: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # the file's differential pairs: (positive net, negative net, the gap DipTrace's DRC holds
     # between the two, DifClearance of the pair's class; 0 when it gives none)
     diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
@@ -412,6 +414,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     keepouts: list[tuple[frozenset[int] | None, Shape]] = []
     bottom = components = 0
     parts: list[tuple[str, str]] = []
+    footprints: dict[str, tuple[str, bool]] = {}
 
     def via(net: str | None, at: Point, style: str | None) -> Pad:
         size, hole = via_styles.get(style or "", (0.0, 0.0))
@@ -432,6 +435,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         pattern = patterns.get(comp.get("PatternStyle") or "")
         under = comp.get("Side") == "Bottom"
         bottom += under
+        footprints[refdes] = ((pattern.findtext("Name") or "") if pattern is not None else "", under)
         angle = _f(comp, "Angle")
 
         def place(p: Point, at: Point = at, angle: float = angle, under: bool = under) -> Point:
@@ -631,7 +635,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
-        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts,
+        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints,
     )
 
 

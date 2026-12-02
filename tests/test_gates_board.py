@@ -36,8 +36,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
         "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
-        "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-NETLIST",
-        "PCB-NATIVE"]
+        "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
+        "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 

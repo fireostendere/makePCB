@@ -107,6 +107,9 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   does not join without it (a dead end, a piece from a pad back to it, a second path), no trace tip
   past the pad it ends on, no via that one trace reaches and that joins no plane or other layer.
   PCB-APPENDIX.
+- **Every part whose orientation matters carries a pin-1 mark on the silk**: a dot, a bar or a chamfer
+  at pin 1 (the cathode of a diode or LED, the plus of a polarised capacitor), beside the pad and clear
+  of it, that the part's outline alone does not repeat at another pin. PCB-PIN1.
 - **No pour sliver or needle**: no part of a pour that is only its own line over a room the fab could
   not etch (a strip between two clearances, a tongue beside a via), no pour island smaller than
   1 mm2. PCB-SLIVER.

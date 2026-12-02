@@ -6,6 +6,7 @@ import fnmatch
 import heapq
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from .geom import (
     point_in_polygon,
     point_segment_distance,
     polygon_area,
+    transform,
 )
 from .model import Finding, GateResult, not_run
 from .schematic_reader import read_schematic
@@ -2495,6 +2497,118 @@ def _fill_used(board: Board) -> str:
     return board.stats.get("pour_fill", "saved")
 
 
+# --------------------------------------------------------------------------- PCB-PIN1
+
+PIN1_REACH_MM = 1.0   # a pin-1 mark lies within this of pin 1's pad
+PIN1_TWIN_MM = 0.1    # silk this near a mark turned by the part's symmetry is the mark's twin
+PIN1_MARGIN_MM = 0.05  # a mark is this much nearer pin 1 than the pad pin 1 turns into
+# a capacitor's land pattern named so is polarised: IPC-7351 CAPPR, CAPPA, CAPAE, CAPT, CAPMP
+POLARISED_FOOTPRINT = re.compile(r"CAPPR|CAPPA|CAPAE|CAPT|CAPMP|ELEC|TANT|POLAR|RADIAL|(^|[^A-Z])CP[_-]",
+                                 re.IGNORECASE)
+
+
+def _orientation_matters(refdes: str, pads: list[Pad], footprint: str) -> bool | None:
+    """True: a missing pin-1 mark fails (ICs, transistors, diodes, LEDs, crystals and oscillators
+    of three pads or more, polarised capacitors); False: it is a remark (connectors, headers);
+    None: the part is not judged."""
+    prefix = (re.match(r"[A-Za-z]*", refdes) or re.match("", "")).group(0).upper()
+    if prefix in ("U", "Q", "D", "LED") or (prefix == "Y" and len(pads) >= 3):
+        return True
+    if prefix == "C" and (any(p.number == "+" for p in pads) or POLARISED_FOOTPRINT.search(footprint)):
+        return True
+    return False if prefix == "J" else None
+
+
+def pin_one(board: Board) -> GateResult:
+    """Every part whose orientation matters carries a mark on its silk at pin 1 (a polarised
+    capacitor's "+" pad, else pad 1, else its first pad; either pad of a two-pad diode, LED or
+    capacitor, whose cathode or plus the board file does not name): a silk line, polyline segment, polygon,
+    dot (obround) or a text "1" or "+", of the part's footprint or drawn on the board, that lies
+    within PIN1_REACH_MM of pin 1, is clear of every pad, and tells pin 1 apart. It tells pin 1
+    apart when, for the half turn and (for a pad layout that a quarter turn maps onto itself)
+    the quarter turns, it lies nearer pin 1 than the pad pin 1 turns into, and the silk holds
+    no twin of it turned so. A body outline as symmetric as the pads marks nothing; a chamfered
+    or notched corner of it at pin 1 does."""
+    gate = GateResult("PCB-PIN1", "every part whose orientation matters has a pin-1 or polarity "
+                      "mark on the silk",
+                      limits={"reach_mm": PIN1_REACH_MM, "twin_mm": PIN1_TWIN_MM,
+                              "margin_mm": PIN1_MARGIN_MM})
+    margin = board.silk_clearance or 0.0
+    pads_of: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if not pad.via:
+            pads_of[pad.owner].append(pad)
+    judged = marked = 0
+    severe = mild = 0
+    for refdes, pads in sorted(pads_of.items()):
+        footprint, bottom = board.footprints.get(refdes, ("", False))
+        fails = _orientation_matters(refdes, pads, footprint)
+        if fails is None or len(pads) < 2:
+            continue
+        judged += 1
+        numbers = {p.number: p for p in pads}
+        first = numbers.get("+") if fails and refdes[:1].upper() == "C" and "+" in numbers else \
+            numbers.get("1") or min(pads, key=lambda p: (len(p.number), p.number))
+        # a two-pad diode, LED or capacitor is marked at its cathode or plus, pad 1 or 2 as its
+        # library numbers them (the fixture's LED6 has its cathode on pad 2): either end will do
+        ends = pads if fails and len(pads) == 2 else [first]
+        layer = f"{'Bottom' if bottom else 'Top'} Silk"
+        copper = board.silk_layer(layer)
+        centre = (sum(p.at[0] for p in pads) / len(pads), sum(p.at[1] for p in pads) / len(pads))
+        area = box_of([q for p in pads for q in p.shape.points], PIN1_REACH_MM + max(p.shape.radius for p in pads))
+
+        def turned(q: Point, angle: float, centre: Point = centre) -> Point:
+            return transform((q[0] - centre[0], q[1] - centre[1]), at=centre, angle=angle)
+
+        def maps_onto_itself(angle: float, pads: list[Pad] = pads) -> bool:
+            return all(any(math.dist(turned(p.at, angle), o.at) <= PIN1_TWIN_MM for o in pads) for p in pads)
+
+        turns = [math.pi] + ([math.pi / 2.0, 3.0 * math.pi / 2.0] if maps_onto_itself(math.pi / 2.0) else [])
+        pieces: list[Shape] = []
+        for lay, shape, label in board.strokes:
+            if lay != layer or not (label.startswith(f"{refdes} ") or label.startswith(layer)) \
+                    or box_gap(shape.box, area) > 0.0:
+                continue
+            if shape.filled or len(shape.points) < 2:
+                pieces.append(shape)
+            else:
+                pieces += [Shape((a, b), shape.radius) for a, b in zip(shape.points, shape.points[1:], strict=False)]
+        pieces += [t.shape for t in board.texts if t.layer == layer and t.placed
+                   and t.text.strip() in ("1", "+") and box_gap(t.shape.box, area) <= 0.0]
+        near = [p for p in board.pads if copper is not None and p.on(copper) and box_gap(p.shape.box, area) <= 0.0]
+
+        def twin(piece: Shape, angle: float, pieces: list[Shape] = pieces) -> bool:
+            other = Shape(tuple(turned(q, angle) for q in piece.points), piece.radius, piece.filled)
+            return any(math.dist(other.centre(), q.centre()) <= PIN1_TWIN_MM
+                       and abs((other.box[2] - other.box[0]) - (q.box[2] - q.box[0])) <= PIN1_TWIN_MM
+                       and abs((other.box[3] - other.box[1]) - (q.box[3] - q.box[1])) <= PIN1_TWIN_MM
+                       for q in pieces)
+
+        def marks(piece: Shape, end: Pad, turns: list[float] = turns, near: list[Pad] = near,
+                  pads: list[Pad] = pads) -> bool:
+            reach = distance(piece, end.shape)
+            images = [min(pads, key=lambda o, a=a: math.dist(o.at, turned(end.at, a))) for a in turns]
+            return (reach <= PIN1_REACH_MM and all(distance(piece, p.shape) > margin for p in near)
+                    and all(image is end or distance(piece, image.shape) > reach + PIN1_MARGIN_MM
+                            for image in images)
+                    and not any(twin(piece, a) for a in turns))
+
+        if any(marks(piece, end) for end in ends for piece in pieces):
+            marked += 1
+            continue
+        severe += fails
+        mild += not fails
+        kind = "a remark for a connector" if not fails else "its orientation matters"
+        gate.add(Finding(layer, (refdes, first.label, footprint),
+                         f"no pin-1 mark on the silk ({kind}): no dot, line or chamfer within "
+                         f"{PIN1_REACH_MM:g} mm of {first.label}, clear of the pads, that tells it "
+                         "from the pads it turns into", at=first.at))
+    gate.blocks = severe > 0 or not mild   # only connectors without a mark: a remark
+    gate.numbers.update(parts_judged=judged, marked=marked, unmarked_must=severe,
+                        unmarked_connectors=mild)
+    return gate.close()
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, refill: bool = False,
@@ -2514,5 +2628,5 @@ def run_board_gates(
             stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
-            stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules),
+            stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             netlist(board, schematic, rules), native(saved, native_folder)]

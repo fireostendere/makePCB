@@ -288,6 +288,66 @@ def test_a_footprint_mark_turns_with_its_part(tmp_path: Path) -> None:
     assert any(abs(p[0] - 8.8) < 1e-6 and abs(p[1] - 8.7) < 1e-6 for m in marks for p in m.points)
 
 
+# ------------------------------------------------------------------------- PCB-PIN1
+
+
+def pin1(tmp_path: Path, *shapes: str, refdes: str = "U1", pattern: str = "Qfn",
+         nets: dict[int, str] | None = None) -> GateResult:
+    """A part at (10, 10) with silk drawn on the board; the Qfn's pad 1 lies at (8.35, 10.25)."""
+    pcb = Pcb()
+    pcb.comp(refdes, pattern, (10, 10), nets or {9: "GND"}, silk=None)
+    pcb.shapes += [f'<Shape Id="{i}" Layer="Top Silk" LineWidth="0.15" {body}</Shape>'
+                   for i, body in enumerate(shapes)]
+    return gate(pcb.write(tmp_path), "PCB-PIN1")
+
+
+def line(*points: tuple[float, float], kind: str = "Polyline") -> str:
+    return f'Type="{kind}"><Points>' + "".join(f'<Point X="{x}" Y="{y}"/>' for x, y in points) + "</Points>"
+
+
+DOT = 'Type="FillObround"><Points><Point X="7.6" Y="10.6"/><Point X="7.9" Y="10.9"/></Points>'
+BOX = [(7.8, 7.8), (12.2, 7.8), (12.2, 12.2), (7.8, 12.2), (7.8, 7.8)]
+
+
+def test_an_ic_without_a_pin_1_mark_fails_and_a_dot_beside_pin_1_passes(tmp_path: Path) -> None:
+    result = pin1(tmp_path)
+    assert result.status == "FAIL" and result.findings[0].objects[:2] == ("U1", "U1 pad 1")
+    assert pin1(tmp_path, DOT).status == "PASS"
+
+
+def test_a_symmetric_outline_marks_nothing_a_chamfer_at_pin_1_does(tmp_path: Path) -> None:
+    assert pin1(tmp_path, line(*BOX)).status == "FAIL"
+    chamfered = [(7.8, 7.8), (12.2, 7.8), (12.2, 12.2), (8.8, 12.2), (7.8, 11.2), (7.8, 7.8)]
+    assert pin1(tmp_path, line(*chamfered)).status == "PASS"
+    twins = 'Type="FillObround"><Points><Point X="12.1" Y="9.1"/><Point X="12.4" Y="9.4"/></Points>'
+    assert pin1(tmp_path, DOT, twins).status == "FAIL"   # the same dot at the opposite corner too
+
+
+def test_a_two_pad_diode_is_marked_at_either_end_but_not_at_both(tmp_path: Path) -> None:
+    bar_1, bar_2 = line((8.3, 9.4), (8.3, 10.6), kind="Line"), line((11.7, 9.4), (11.7, 10.6), kind="Line")
+    nets = {1: "K", 2: "A"}
+    assert pin1(tmp_path, refdes="D1", pattern="Chip", nets=nets).status == "FAIL"
+    assert pin1(tmp_path, bar_1, refdes="D1", pattern="Chip", nets=nets).status == "PASS"
+    assert pin1(tmp_path, bar_2, refdes="LED1", pattern="Chip", nets=nets).status == "PASS"
+    assert pin1(tmp_path, bar_1, bar_2, refdes="D1", pattern="Chip", nets=nets).status == "FAIL"
+
+
+def test_a_connector_without_a_mark_is_a_remark_and_parts_that_turn_freely_are_not_judged(
+        tmp_path: Path) -> None:
+    result = pin1(tmp_path, refdes="J5", pattern="Chip", nets={1: "A", 2: "B"})
+    assert result.status == "REMARK" and result.numbers["unmarked_connectors"] == 1
+    plain = pin1(tmp_path, refdes="C5", pattern="Chip", nets={1: "A", 2: "B"})
+    assert plain.status == "PASS" and plain.numbers["parts_judged"] == 0
+    polar = gate(_polar_cap(tmp_path), "PCB-PIN1")   # CAP-POLAR, its "+" beside pad 1
+    assert polar.status == "PASS" and polar.numbers["parts_judged"] == 1
+
+
+def _polar_cap(tmp_path: Path) -> Path:
+    pcb = Pcb()
+    pcb.comp("C1", "Polar", (10, 10), {1: "A", 2: "B"}, silk=None)
+    return pcb.write(tmp_path)
+
+
 # ------------------------------------------------------------------------- PCB-WIDTH
 
 

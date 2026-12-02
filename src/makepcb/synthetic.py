@@ -249,8 +249,9 @@ BOARD_LIBRARY = """
   </Pads></Pattern>
   <Pattern PatternStyle="Header"><Name>HDR2</Name><Pads>
    <Pad Id="1" Style="Pin" X="-1.27" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
-   <Pad Id="2" Style="Pin" X="1.27" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad>
-  </Pads></Pattern>
+   <Pad Id="2" Style="Pin" X="1.27" Y="0" Angle="0" Side="Top"><Number>2</Number></Pad></Pads>
+   <Shapes><Shape Id="1" Type="Line" Layer="Top Silk" LineWidth="0.15"><Points>
+    <Point X="-1.77" Y="-1.1"/><Point X="-0.77" Y="-1.1"/></Points></Shape></Shapes></Pattern>
   <Pattern PatternStyle="Qfn"><Name>QFN8-EP</Name><Pads>
    <Pad Id="1" Style="Lead" X="-1.65" Y="0.25" Angle="0" Side="Top"><Number>1</Number></Pad>
    <Pad Id="2" Style="Lead" X="-1.65" Y="-0.25" Angle="0" Side="Top"><Number>2</Number></Pad>
