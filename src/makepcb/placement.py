@@ -66,7 +66,7 @@ def _side(pads: list[Pad], board: Board) -> set[int]:
 
 def free_places(board: Board, ref: str, target: tuple[float, float], radius: float, *, frozen: Board | None = None,
                 step: float = 0.1, angles: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0),
-                spec: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                spec: dict[str, Any] | None = None, spacing: float = 0.0) -> list[dict[str, Any]]:
     """Places for the part with its centre within `radius` of `target`, nearest first: each a move edit with the
     distance and the routed copper in the way."""
     spec = spec or JLCPCB_LIMITS
@@ -103,6 +103,7 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 dx, dy = c[0] - here[0], c[1] - here[1]
                 moved = [_moved_pad(p, here, deg, dx, dy) for p in mine]
                 yard = courtyard(moved)
+                yard = (yard[0] - spacing, yard[1] - spacing, yard[2] + spacing, yard[3] + spacing)
                 near = lambda b, r=1.0: not (b[0] > yard[2] + r or b[2] < yard[0] - r  # noqa: E731
                                              or b[1] > yard[3] + r or b[3] < yard[1] - r)
                 if any(near(y, 0.0) and not (y[0] >= yard[2] or y[2] <= yard[0] or y[1] >= yard[3] or y[3] <= yard[1])
@@ -130,3 +131,78 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                               "in_the_way": sorted(n for n in in_way if n)})
     found.sort(key=lambda e: (len(e["in_the_way"]), e["distance"]))
     return found
+
+
+def _attraction(board: Board, ref: str, crowd: int = 8) -> tuple[float, float] | None:
+    """Where the part would like to be: the mean of the nearest pad of each net it shares with other parts (nets on
+    more than `crowd` pads, ground and supplies, pull from everywhere and are left out)."""
+    mine = [p for p in board.pads if p.owner == ref and not p.via]
+    here = centre(mine)
+    count: dict[str, int] = {}
+    for p in board.pads:
+        if p.net and not p.via:
+            count[p.net] = count.get(p.net, 0) + 1
+    pulls = []
+    for p in mine:
+        if not p.net or count.get(p.net, 0) > crowd:
+            continue
+        others = [q.at for q in board.pads if q.net == p.net and q.owner != ref and not q.via]
+        if others:
+            pulls.append(min(others, key=lambda q: math.dist(q, here)))
+    if not pulls:
+        return None
+    return sum(x for x, _ in pulls) / len(pulls), sum(y for _, y in pulls) / len(pulls)
+
+
+def _wirelength(pads: list[Pad], boxes: dict[str, tuple[float, float, float, float]]) -> float:
+    """Half the perimeter of each net's box with these pads in it (ground and supplies left out)."""
+    grown = dict(boxes)
+    for p in pads:
+        if p.net in grown:
+            b = grown[p.net]
+            grown[p.net] = (min(b[0], p.at[0]), min(b[1], p.at[1]), max(b[2], p.at[0]), max(b[3], p.at[1]))
+    return sum((b[2] - b[0]) + (b[3] - b[1]) for n, b in grown.items() if n in {p.net for p in pads})
+
+
+def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing: float = 0.4, radius: float = 4.0,
+          step: float = 0.25, rounds: int = 2, crowd: int = 8, log: Any = None) -> tuple[Board, list[dict[str, Any]]]:
+    """Place these parts again, one after another (the most pads first), each where its nets come out shortest among
+    the free places near what it connects to: courtyards `spacing` apart for the traces between them. The other
+    parts stay. Returns the board and the move edits."""
+    from .cleanup import apply
+    count: dict[str, int] = {}
+    for p in board.pads:
+        if p.net and not p.via:
+            count[p.net] = count.get(p.net, 0) + 1
+    order = sorted(refs, key=lambda r: -sum(1 for p in board.pads if p.owner == r and not p.via))
+    edits: list[dict[str, Any]] = []
+    for _ in range(rounds):
+        for ref in order:
+            mine = [p for p in board.pads if p.owner == ref and not p.via]
+            target = _attraction(board, ref, crowd) or centre(mine)
+            nets = {p.net for p in mine if p.net and count.get(p.net, 0) <= crowd}
+            boxes = {}
+            for n in nets:
+                at = [q.at for q in board.pads if q.net == n and q.owner != ref and not q.via]
+                if at:
+                    boxes[n] = (min(x for x, _ in at), min(y for _, y in at), max(x for x, _ in at), max(y for _, y in at))
+            found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=spacing)
+            if not found:
+                if log is not None:
+                    log(f"{ref}: no free place within {radius} mm of {target}; stays")
+                continue
+            here = centre(mine)
+
+            def cost(e: dict[str, Any]) -> float:
+                moved = [_moved_pad(p, tuple(e["about"]), e["rotate"], e["dx"], e["dy"]) for p in mine]
+                return _wirelength(moved, boxes) + 0.2 * e["distance"]
+
+            best = min(found, key=cost)
+            move = {k: v for k, v in best.items() if k not in ("distance", "in_the_way")}
+            if math.dist(here, (here[0] + move["dx"], here[1] + move["dy"])) < 1e-6 and move["rotate"] == 0:
+                continue
+            board = apply(board, [move])
+            edits.append(move)
+            if log is not None:
+                log(f"{ref}: moved {move['dx']:+.2f}, {move['dy']:+.2f}, turned {move['rotate']:.0f}")
+    return board, edits

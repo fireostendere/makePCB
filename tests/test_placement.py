@@ -30,3 +30,23 @@ def test_a_part_on_another_finds_a_free_place_nearby(tmp_path: Path) -> None:
     yards = [courtyard([p for p in best.pads if p.owner == r]) for r in ("C1", "C2")]
     a, b = yards
     assert a[0] >= b[2] or b[0] >= a[2] or a[1] >= b[3] or b[1] >= a[3]   # courtyards apart
+
+
+def test_place_puts_a_part_next_to_what_it_connects_to_and_clear_of_the_rest(tmp_path: Path) -> None:
+    from makepcb.placement import place
+    pcb = Pcb()
+    pcb.comp("U1", "Chip", (5, 5), {1: "S1", 2: "S2"}, silk=None)
+    pcb.comp("R1", "Chip", (16, 16), {1: "S2", 2: "S3"}, silk=None)    # far away, connected to U1 pad 2
+    pcb.comp("R2", "Chip", (16, 5), {1: "S3", 2: "S4"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    after, edits = place(board, ["R1"], spacing=0.4, radius=6.0, step=0.25, rounds=1)
+    assert len(edits) == 1
+    r1 = [p for p in after.pads if p.owner == "R1"]
+    u1_2 = next(p for p in after.pads if p.owner == "U1" and p.number == "2")
+    assert min(((p.at[0] - u1_2.at[0]) ** 2 + (p.at[1] - u1_2.at[1]) ** 2) ** 0.5 for p in r1) < 4.0
+    yards = {r: courtyard([p for p in after.pads if p.owner == r]) for r in ("U1", "R1", "R2")}
+    a = yards["R1"]
+    for r in ("U1", "R2"):
+        b = yards[r]
+        assert a[0] >= b[2] + 0.4 - 1e-6 or b[0] >= a[2] + 0.4 - 1e-6 or a[1] >= b[3] + 0.4 - 1e-6 \
+            or b[1] >= a[3] + 0.4 - 1e-6
