@@ -109,3 +109,18 @@ def test_routes_keep_the_guard_round_a_differential_pair(tmp_path: Path) -> None
                 assert min(distance(Shape((a, b), pol.width / 2), p) for p in pair) >= 0.15 - 1e-6
         for v in r.vias:
             assert min(distance(Shape((v,), pol.via_pad / 2), p) for p in pair) >= 0.15 - 1e-6
+
+
+def test_a_wide_net_narrows_into_a_fine_pitch_lead(tmp_path: Path) -> None:
+    """A 0.3 mm supply cannot enter a 0.22 mm lead end square: that piece goes in at 0.2, the rest stays wide."""
+    pcb = Pcb()
+    pcb.clearance = 0.09          # a 0.4 mm pitch row: the leads themselves are 0.18 mm apart
+    pcb.comp("U1", "Row3", (6, 10), {1: "A", 2: "VCC", 3: "B"}, silk=None)
+    pcb.comp("R1", "Chip", (14, 10), {1: "VCC", 2: "C"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    routes, left = route(board, ["VCC"], (0.5, 0.5, 19.5, 19.5), policy=Policy(width=0.1),
+                         policies={"VCC": Policy(width=0.3, via_pad=0.45, via_drill=0.2)})
+    assert left == [] and routes and {r.width for r in routes} == {0.2}   # 0.2 fits the lead's 0.22 mm end
+    after = _gates(apply(board, [_edit(r, Policy(width=0.3)) for r in routes]))
+    for gate in ("PCB-UNROUTED", "PCB-PADENTRY", "PCB-CLEARANCE"):
+        assert after[gate][0] == "PASS", (gate, after[gate])

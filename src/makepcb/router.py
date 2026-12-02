@@ -514,6 +514,16 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
         if guard is not None:
             vfree &= ~m.vblock
+        def _free_for(w: float, negotiate: bool) -> np.ndarray:
+            """Cells free for a narrower trace of the net (the via rules stay those of the net's via)."""
+            n_w = w / 2 + m.space + MARGIN
+            fw = (fd >= n_w) & mask
+            if guard is not None:
+                fw &= ~m.blocked
+            if negotiate:
+                fw |= (fd < n_w) & (hard.foreign(net) >= n_w) & mask
+            return fw
+
         def attempt(negotiate: bool) -> tuple[bool, list[Route]]:
             """Join the pieces: around this run's other routes, or (negotiate) across them at a price."""
             f, vf = free.copy(), vfree.copy()
@@ -537,19 +547,32 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             space = FabSpace(current, spec)
             done: list[Route] = []
             for g in groups[1:]:
-                start, start_pads = _terminal_cells(m, current, g, pad_of, pol.width, names, f)
-                if not start:          # in the window, but no way in that keeps the gaps: a failure, not a skip
-                    return False, done
-                cells = astar(m, f, vf, start, goal, pol, allowed, penalty, vpenalty,
-                              budget * 5 if negotiate else budget)
-                if cells is None:
+                cells = None
+                # a wide net narrows where it must: into the pins of a fine-pitch connector or part
+                for w in sorted({pol.width, min(pol.width, 0.2), min(pol.width, base.width)}, reverse=True):
+                    fw = f if w == pol.width else _free_for(w, negotiate)
+                    start, start_pads = _terminal_cells(m, current, g, pad_of, w, names, fw)
+                    if not start:
+                        continue
+                    gw = goal
+                    if w != pol.width:     # the tree's pads may only take the narrower trace too
+                        more, more_pads = _terminal_cells(m, current, groups[0], pad_of, w, names, fw)
+                        gw = goal.copy()
+                        for c in more:
+                            gw[c] = True
+                        tree_pads.update(more_pads)
+                    cells = astar(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
+                                  budget * 5 if negotiate else budget)
+                    if cells is not None:
+                        break
+                if cells is None:      # no way in, or none through: a failure, not a skip
                     return False, done
                 pts, lays, vias = _assemble(m, cells, {**start_pads, **tree_pads})
-                r = _clean(space, Route(net, pol.width, pts, lays, vias), pads_of_net)
+                r = _clean(space, Route(net, w, pts, lays, vias), pads_of_net)
                 done.append(r)
-                m.add_route(net, r.points, r.layers, pol.width, pol.via_pad, pol.via_drill, r.vias)  # its drills
+                m.add_route(net, r.points, r.layers, w, pol.via_pad, pol.via_drill, r.vias)  # its drills
                 for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
-                    space.add(layer, Shape((a, b), pol.width / 2), net, "trace")
+                    space.add(layer, Shape((a, b), w / 2), net, "trace")
                 for c in cells:
                     goal[c] = True
                     if penalty is not None and penalty[c] > 0:

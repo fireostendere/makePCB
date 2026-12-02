@@ -107,7 +107,7 @@ def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
         r = shape.radius
         for (ux, uy), out, side in (((ca, sa), x1, y1 - y0), ((-ca, -sa), -x0, y1 - y0),
                                     ((-sa, ca), y1, x1 - x0), ((sa, -ca), -y0, x1 - x0)):
-            if side + 2 * r >= width + 0.02:
+            if side + 2 * r >= width - 1e-6:   # no wider than the edge it enters (PCB-PADENTRY)
                 add(ux, uy, out + r + width / 2 + 0.03)
     elif len(pts) == 2:
         ax, ay = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
