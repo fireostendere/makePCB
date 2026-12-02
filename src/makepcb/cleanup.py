@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data, run_board_gates
-from .board_reader import Board, Pad, Segment, read_board
+from .board_reader import Board, Pad, Segment, Turn, read_board
 from .geom import Grid, Point, Shape, distance
 
 SCHEMA = "makepcb.edits.v1"
@@ -121,14 +121,21 @@ def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
     return found
 
 
+def drc_space(board: Board) -> float:
+    """The widest copper-to-copper gap the board's own DRC asks between nets (a new trace keeps it too)."""
+    return max((v for values in board.clearances.values() for k, v in values.items()
+                if not k.startswith("Same") and ("Trace" in k or "Via" in k) and not k.endswith("Board")),
+               default=0.0)
+
+
 class FabSpace:
     """Other nets' copper, pads and holes and the board edge, against which a new segment keeps the fab's limits."""
 
     def __init__(self, board: Board, spec: dict[str, Any]) -> None:
         multi = len(board.layers) > 2
         value = lambda key, default: _fab_value(spec, key, multi) or default  # noqa: E731
-        self.space = value("space_mm", 0.1)
-        self.pad_trace = value("pad_to_trace_mm", self.space)
+        self.space = max(value("space_mm", 0.1), drc_space(board))
+        self.pad_trace = max(value("pad_to_trace_mm", self.space), self.space)
         self.hole_trace = {"via": value("via_hole_to_trace_mm", self.space),
                            "pth": value("pth_hole_to_trace_mm", self.space),
                            "npth": value("npth_hole_to_trace_mm", self.space)}
@@ -440,22 +447,66 @@ def verified(board: Board, edits: list[dict[str, Any]], rules: Path | None, roun
     return edits if not (_blocking(apply(board, edits), rules) - base) else []
 
 
+def _hits(segments: list[Segment], net: str, layer: int, points: list) -> list[int]:
+    """Indices of the segments through these points, one per pair: a copy lying on one stays."""
+    hit: list[int] = []
+    for a, b in zip(points, points[1:]):
+        want = (layer, *sorted((_key(a), _key(b))))
+        k = next((k for k, s in enumerate(segments) if k not in hit and s.net == net
+                  and (s.layer, *sorted((_key(s.a), _key(s.b)))) == want), None)
+        if k is not None:
+            hit.append(k)
+    return sorted(hit)
+
+
 def apply(board: Board, edits: list[dict[str, Any]]) -> Board:
     """The board with the edits made: each run's new segments where its old ones were, in the trace's own order
     and direction (the gates read a trace's ends off its first and last segment)."""
     by_name = {board.layer_name(layer): layer for layer in {s.layer for s in board.segments} | set(board.layers)}
     segments = list(board.segments)
+    pads = list(board.pads)
+    turns = list(board.turns)
+    trace_id = max((s.trace for s in segments), default=-1) + 1
+    holes = list(board.holes)
     for edit in edits:
+        if edit.get("op") == "move":    # a part turned about a point and shifted: its pads and holes
+            from .placement import _moved_pad, _turn
+            ref, deg, dx, dy = edit["ref"], edit.get("rotate", 0.0), edit["dx"], edit["dy"]
+            about = tuple(edit["about"])
+            pads = [_moved_pad(p, about, deg, dx, dy) if p.owner == ref and not p.via else p for p in pads]
+            holes = [(_turn(at, about, deg, dx, dy), d, o) if o == ref else (at, d, o) for at, d, o in holes]
+            continue
+        if edit.get("op") == "add":     # a new trace: segments, and a via where two segments' layers differ
+            pts = [tuple(p) for p in edit["points"]]
+            lays = [by_name[x] if isinstance(x, str) else x for x in edit["layers"]]
+            segments += [Segment(edit["net"], layer, edit["width"], a, b, trace_id)
+                         for (a, b), layer in zip(zip(pts, pts[1:]), lays)]
+            spots = [tuple(p) for p in edit["vias"]] if "vias" in edit else \
+                [pts[k + 1] for k in range(len(lays) - 1) if lays[k] != lays[k + 1]]
+            for at in spots:
+                pads.append(Pad("via", "", edit["net"], None, Shape((at,), edit["via"]["pad"] / 2), at,
+                                hole=edit["via"]["drill"], via=True, drilled=True, trace=trace_id))
+                turns.append(Turn(edit["net"], at, trace_id, True))
+            trace_id += 1
+            continue
+        if edit.get("op") == "remove":   # a run's segments and the vias named, nothing laid in their place
+            if edit.get("points"):
+                layer = by_name[edit["layer"]]
+                pts = [tuple(p) for p in edit["points"]]
+                hit = set(_hits(segments, edit["net"], layer, pts))
+                if len(hit) != len(pts) - 1:
+                    raise ValueError(f"remove of {edit['net']} on {edit['layer']}: its segments are not on the board")
+                segments = [s for k, s in enumerate(segments) if k not in hit]
+            for v in edit.get("vias", []):
+                gone = [k for k, p in enumerate(pads) if p.via and p.net == edit["net"] and math.dist(p.at, tuple(v)) < 1e-3]
+                if not gone:
+                    raise ValueError(f"remove of {edit['net']}: no via at {v}")
+                pads = [p for k, p in enumerate(pads) if k not in gone]
+                turns = [t for t in turns if not (t.net == edit["net"] and math.dist(t.at, tuple(v)) < 1e-3)]
+            continue
         layer = by_name[edit["layer"]]
         old = [tuple(p) for p in edit["old"]]
-        hit = []
-        for a, b in zip(old, old[1:]):   # one segment per old segment: a copy lying on it stays
-            want = (layer, *sorted((_key(a), _key(b))))
-            k = next((k for k, s in enumerate(segments) if k not in hit and s.net == edit["net"]
-                      and (s.layer, *sorted((_key(s.a), _key(s.b)))) == want), None)
-            if k is not None:
-                hit.append(k)
-        hit.sort()
+        hit = _hits(segments, edit["net"], layer, old)
         if len(hit) != len(old) - 1:
             raise ValueError(f"edit of {edit['net']} on {edit['layer']}: its old segments are not on the board")
         first = segments[hit[0]]
@@ -466,7 +517,9 @@ def apply(board: Board, edits: list[dict[str, Any]]) -> Board:
         keep = [s for k, s in enumerate(segments) if k not in set(hit)]
         at = hit[0] - sum(1 for k in hit if k < hit[0])
         segments = keep[:at] + added + keep[at:]
-    return dataclasses.replace(board, segments=segments)
+    stats = dict(board.stats)
+    stats["vias"] = stats.get("vias", 0) + len(pads) - len(board.pads)
+    return dataclasses.replace(board, segments=segments, pads=pads, turns=turns, stats=stats, holes=holes)
 
 
 def _counts(results: list) -> dict[str, tuple[str, int]]:

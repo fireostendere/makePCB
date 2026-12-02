@@ -25,9 +25,12 @@ mcp = [
 altium = [
     "olefile>=0.47,<1",
 ]
+route = [
+    "numpy>=1.26,<3",
+]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "numpy>=1.26,<3"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

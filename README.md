@@ -136,3 +136,20 @@ before and after. `--frozen` names a board whose copper is not to be moved (some
 
 An edit replaces the run of segments through `old` (net, layer, points in order) with segments through `new`;
 the two share their ends unless an end moves onto the centre of the pad or via it lies on.
+
+### Route, rip up and place
+
+`python -m makepcb.router board --out edits.json --box x0,y0,x1,y1 [--nets A,B] [--rules rules.json]` joins the
+pieces of nets inside a window (needs the `route` extra: numpy). It searches a 0.05 mm grid in 0/45/90 degree moves
+with turns of at most 90 degrees, keeps the fab's limits and the board's own DRC gap to other nets (holes and pads
+grown by what their own limits ask), places vias only where the drill keeps the hole-to-hole gap and the pad the mask
+web to every pad, leaves pads square to an edge, and lays every route again with the cleanup. A net that finds no way
+around the routes of the same run negotiates (PathFinder): it may cross them at a growing price and they are routed
+again. Copper on the board before the run never moves. `router.rip(board, box, frozen=...)` gives the remove edits
+for the routing inside a window; `placement.free_places(board, ref, target, radius)` the places where a part's
+courtyard (its pads' box grown 0.25 mm) and pads keep clear of other parts, holes, the edge and fixed copper.
+
+Edits besides a replaced run: `{"op": "add", "net", "width", "via": {"pad", "drill"}, "points", "layers", "vias"}`
+(a new trace, the layer of each segment, every via including a plane tap at an end), `{"op": "remove", "net",
+"layer", "points"}` and `{"op": "remove", "net", "vias": [[x, y]]}`, `{"op": "move", "ref", "dx", "dy", "rotate",
+"about"}` (a part turned about the point, then shifted). `cleanup.apply` makes all of them on the model.
