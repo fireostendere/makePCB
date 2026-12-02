@@ -409,6 +409,18 @@ def _assemble(m: Map, cells: list[tuple[int, int, int]], pad_at: dict) -> tuple[
             lays.append(m.layers[l1])
         elif l0 != l1:
             vias.append(m.xy(i1, j1))
+    # one point per bend, not per cell: the cleanup works over the points it is given
+    keep_pts, keep_lays = [pts[0]], []
+    via_set = {v for v in vias}
+    for k in range(1, len(pts)):
+        if k < len(pts) - 1 and lays[k - 1] == lays[k] and pts[k] not in via_set:
+            d0 = (pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1])
+            d1 = (pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+            if abs(d0[0] * d1[1] - d0[1] * d1[0]) < 1e-9 and d0[0] * d1[0] + d0[1] * d1[1] > 0:
+                continue                   # straight on: this cell is no bend
+        keep_pts.append(pts[k])
+        keep_lays.append(lays[k - 1])
+    pts, lays = keep_pts, keep_lays
     first, last = pad_at.get(cells[0]), pad_at.get(cells[-1])
     if first is not None:
         pts.insert(0, first.at)
@@ -482,7 +494,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             hist = np.zeros((len(m.layers), m.ny, m.nx), np.float32)
         if hard is None:               # the board before this run: it never changes
             hard = Map(board, box, spec)
-        filled = refill(current)
+        filled = refill(current, {net})   # only this net's pours: its pieces and plane goals need no other
         layout = Layout(filled)
         pieces = _pieces(layout, True)
         nodes_of: dict[int, list[int]] = defaultdict(list)
@@ -555,7 +567,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 goal[c] = True
             _pour_goal(m, filled, net, [current.pads[n] if n < len(current.pads)
                                         else current.segments[n - len(current.pads)] for n in groups[0]], goal, f)
-            space = FabSpace(current, spec)
+            space = FabSpace(current, spec, box)
             done: list[Route] = []
             for g in groups[1:]:
                 cells = None
@@ -614,6 +626,79 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     return [r for rs in routed.values() for r in rs], left
 
 
+def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str], *, rules: Path | None = None,
+           policy: Policy | None = None, policies: dict[str, Policy] | None = None,
+           guard: PairGuard | None = None, reach: float = 1.2) -> list[Route]:
+    """Ground and supply pads into their planes before any signal is routed: for every SMD pad of these nets in the
+    window that its own pour does not already reach, a via as close as it fits on the line the pad is entered by,
+    inside the net's poured copper on another layer, and a straight stub to it. The via keeps the fab's gaps on every
+    layer, the solder mask web to every pad and the guard round differential pairs; the stub keeps the gaps on its
+    layer. Pads with no such place are left to the router."""
+    from .board_gates import _pair_nets
+    data = _rules_data(rules) if rules is not None else {}
+    spec = data.get("fab", JLCPCB_LIMITS)
+    space = FabSpace(board, spec if isinstance(spec, dict) else {})
+    filled = refill(board)
+    pours: dict[str, list] = defaultdict(list)
+    for pour in filled.pours:
+        if pour.net in nets and pour.fill is not None and pour.poured:
+            pours[pour.net].append(pour)
+    soldered = [p.shape for p in board.pads if not p.via and p.paste]
+    pairs = _pair_nets(board)
+    pair_copper = [s.shape for s in board.segments if s.net in pairs] + \
+        [p.shape for p in board.pads if p.via and p.drilled and p.net in pairs]
+    web = 0.1
+    inside = lambda q: box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]  # noqa: E731
+    routes: list[Route] = []
+    placed: list[tuple[float, float]] = []
+    for pad in board.pads:
+        if pad.via or pad.net not in nets or pad.layers is None or not inside(pad.at) or not pours[pad.net]:
+            continue
+        layer = next(iter(pad.layers))
+        own = [po for po in pours[pad.net] if po.layer == layer]
+        if any(po.fill.islands_of(pad.shape, 0.001) for po in own):
+            continue                       # its own layer's pour reaches it already
+        planes = [po for po in pours[pad.net] if po.layer != layer]
+        pol = (policies or {}).get(pad.net, policy or Policy())
+        w, r = pol.width, pol.via_pad / 2
+        best = None
+        for e, d in entries(pad, w):
+            ux, uy = e[0] - pad.at[0], e[1] - pad.at[1]
+            n = math.hypot(ux, uy)
+            ux, uy = ux / n, uy / n
+            t = n + r + web
+            while t <= n + reach and best is None:
+                v = (round(pad.at[0] + ux * t, 4), round(pad.at[1] + uy * t, 4))
+                t += 0.025
+                if not any(po.fill.island_at(v) is not None for po in planes):
+                    continue
+                via = Shape((v,), r)
+                if any(distance(via, sp) < web for sp in soldered if abs(sp.box[0] - v[0]) < 2 and abs(sp.box[1] - v[1]) < 2):
+                    continue
+                if guard is not None and any(distance(via, c) < guard.via for c in pair_copper
+                                             if abs(c.box[0] - v[0]) < 3 and abs(c.box[1] - v[1]) < 3):
+                    continue
+                if any(math.dist(v, q) < 2 * r + space.space for q in placed):
+                    continue
+                if not all(space.segment_ok(via, L, pad.net) for L in board.layers):
+                    continue
+                if any(math.dist(h[0], v) - h[1] - pol.via_drill / 2 < 0.2 for h in space.holes
+                       if h[3] != pad.net and abs(h[0][0] - v[0]) < 1 and abs(h[0][1] - v[1]) < 1):
+                    continue
+                stub = Shape((pad.at, v), w / 2)
+                if not space.segment_ok(stub, layer, pad.net):
+                    continue
+                best = v
+        if best is None:
+            continue
+        placed.append(best)
+        space.add(layer, Shape((pad.at, best), w / 2), pad.net, "trace")
+        for L in board.layers:
+            space.add(L, Shape((best,), r), pad.net, "via")
+        routes.append(Route(pad.net, w, [pad.at, best], [layer], vias=[best]))
+    return routes
+
+
 def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board | None = None,
         keep: set[str] = frozenset(), escapes: set[str] = frozenset()) -> list[dict[str, Any]]:
     """Remove edits for the routing wholly inside the box: every run but those of differential pairs, of the nets
@@ -648,7 +733,9 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
             continue
         if not any(s.net == p.net and distance(Shape((s.a, s.b)), p.shape) <= 0.0 for s in left):
             vias[p.net].append(list(p.at))
-    edits += [{"op": "remove", "net": net, "vias": spots} for net, spots in vias.items()]
+    # a few vias an edit: a CAD may cap how much one write changes (DipTrace MCP: 500 objects; 60 vias were 555)
+    edits += [{"op": "remove", "net": net, "vias": spots[k:k + 8]} for net, spots in vias.items()
+              for k in range(0, len(spots), 8)]
     return edits
 
 
@@ -658,7 +745,7 @@ def _in_pieces(board: Board, routed: dict[str, list[Route]], nets: list[str], bo
     pols = policies or {}
     current = apply(board, [_edit(r, pols.get(r.net, base)) for rs in routed.values() for r in rs])
     m = Map(current, box, spec)
-    pieces = _pieces(Layout(refill(current)), True)
+    pieces = _pieces(Layout(refill(current, set(nets))), True)
     found = []
     for net in nets:
         nodes_of: dict[int, list[int]] = defaultdict(list)

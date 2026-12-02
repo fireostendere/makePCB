@@ -131,3 +131,19 @@ def test_an_edit_has_no_zero_length_segment() -> None:
     r = Route("A", 0.1, [(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [0, 0, 3], vias=[(1.0, 0.0)])
     e = _edit(r, Policy())
     assert e["points"] == [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]] and e["layers"] == [0, 3] and e["vias"] == [[1.0, 0.0]]
+
+
+def test_fanout_drops_a_ground_pad_into_its_plane_with_a_short_stub(tmp_path: Path) -> None:
+    """GND poured on Bottom only: R1's top-side GND pad gets a via into it right beside the pad."""
+    from makepcb.router import fanout
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (10, 10), {1: "SIG", 2: "GND"}, silk=None)    # GND pad at (11, 10) on Top
+    pcb.pour(1, net="GND")
+    board = read_board(pcb.write(tmp_path))
+    routes = fanout(board, (0.5, 0.5, 19.5, 19.5), ["GND"], policy=Policy(width=0.25, via_pad=0.6, via_drill=0.3))
+    assert len(routes) == 1
+    (r,) = routes
+    assert r.points[0] == next(p.at for p in board.pads if p.owner == "R1" and p.number == "2")
+    assert 0.5 < ((r.vias[0][0] - 11) ** 2 + (r.vias[0][1] - 10) ** 2) ** 0.5 < 1.3
+    after = _gates(apply(board, [_edit(r, Policy(width=0.25, via_pad=0.6, via_drill=0.3))]))
+    assert after["PCB-CLEARANCE"][0] == "PASS" and after["PCB-VIAINPAD"][0] == "PASS"

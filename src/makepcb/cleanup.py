@@ -132,7 +132,8 @@ def drc_space(board: Board) -> float:
 class FabSpace:
     """Other nets' copper, pads and holes and the board edge, against which a new segment keeps the fab's limits."""
 
-    def __init__(self, board: Board, spec: dict[str, Any]) -> None:
+    def __init__(self, board: Board, spec: dict[str, Any],
+                 window: tuple[float, float, float, float] | None = None) -> None:
         multi = len(board.layers) > 2
         value = lambda key, default: _fab_value(spec, key, multi) or default  # noqa: E731
         self.space = max(value("space_mm", 0.1), drc_space(board))
@@ -144,17 +145,21 @@ class FabSpace:
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
         layers = list(board.layers) or sorted({s.layer for s in board.segments})
+        # copper and holes only near the window, when one is given (a route never leaves it)
+        near = (lambda b: True) if window is None else (  # noqa: E731
+            lambda b: b[2] >= window[0] - 1 and b[0] <= window[2] + 1 and b[3] >= window[1] - 1 and b[1] <= window[3] + 1)
         for p in board.pads:
-            if p.via and not p.drilled:
+            if (p.via and not p.drilled) or not near(p.shape.box):
                 continue
             kind = "via" if p.via else "pth" if p.hole > 0 else "smd"
             for layer in (layers if p.layers is None else p.layers):
                 self.add(layer, p.shape, p.net, kind)
         for s in board.segments:
-            self.add(s.layer, s.shape, s.net, "trace")
+            if near(s.shape.box):
+                self.add(s.layer, s.shape, s.net, "trace")
         self.holes: list[tuple[Point, float, str, str | None]] = [
             (p.at, p.hole / 2, "via" if p.via else "pth", p.net) for p in board.pads
-            if p.hole > 0 and (p.drilled or not p.via)]
+            if p.hole > 0 and (p.drilled or not p.via) and near(p.shape.box)]
         plated = [h[0] for h in self.holes]
         self.holes += [(at, d / 2, "npth", None) for at, d, _owner in board.holes
                        if not any(math.dist(at, q) < 1e-3 for q in plated)]

@@ -303,14 +303,17 @@ def _small(rows: dict[int, list[Span]], r: float, pitch: float, least: float) ->
     return total < least
 
 
-def refill(board: Board) -> Board:
+def refill(board: Board, nets: set[str] | None = None) -> Board:
     """The board with the copper of every poured pour computed here, the pours of a layer in the
-    order DipTrace pours them."""
+    order DipTrace pours them. `nets`: only the pours of these nets are poured again (a pour keeps
+    clear of the outlines of those poured before it, not of their copper, so the others' fill is
+    not needed); the rest keep the fill they have."""
     pours = list(board.pours)
     done: dict[int, list[Pour]] = defaultdict(list)
     for k in sorted(range(len(pours)), key=lambda k: (pours[k].priority, _area(pours[k]))):
         pour = pours[k]
-        if pour.poured and len(pour.outline) > 2 and pour.layer in board.layers:
+        if pour.poured and len(pour.outline) > 2 and pour.layer in board.layers \
+                and (nets is None or pour.net in nets):
             pours[k] = dataclasses.replace(pour, fill=pour_copper(board, pour, done[pour.layer]))
         if len(pour.outline) > 2:
             done[pour.layer].append(pour)
