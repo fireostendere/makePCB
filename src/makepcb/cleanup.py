@@ -92,7 +92,8 @@ def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
     found: list[tuple[Point, int]] = []
 
     def add(ux: float, uy: float, reach: float) -> None:
-        e = (round(c[0] + ux * reach, 4), round(c[1] + uy * reach, 4))
+        # not rounded: the centre is not either, and a rounded entry would leave the 0/45/90 directions
+        e = (c[0] + ux * reach, c[1] + uy * reach)
         d = direction(e, c)
         if d is not None:
             found.append((e, d))

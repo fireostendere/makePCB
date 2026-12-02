@@ -53,6 +53,18 @@ class Policy:
     layers: tuple[int, ...] | None = None                                    # None: every copper layer
 
 
+@dataclasses.dataclass
+class PairGuard:
+    """Room kept round differential pairs, which the router never moves: other nets' traces keep `edge` from a
+    pair's copper on its layer, stay `under` from it on the plane layer next to it (its return path, PCB-REFPLANE),
+    and their vias keep `via` from pair copper on any layer. Inside a `relax` box (where the lanes run into their
+    connector) only the fab's gap holds, so the connector's other pins can get out."""
+    edge: float = 0.15
+    under: float = 0.25
+    via: float = 0.15
+    relax: tuple[tuple[float, float, float, float], ...] = ()
+
+
 def _seg_dist(px: np.ndarray, py: np.ndarray, a: tuple[float, float], b: tuple[float, float]) -> np.ndarray:
     dx, dy = b[0] - a[0], b[1] - a[1]
     l2 = dx * dx + dy * dy
@@ -192,6 +204,33 @@ class Map:
             for L in range(len(self.layers)):
                 self._add(Shape((p,), via_pad / 2), k, L)
             self._field(self.holes, Shape((p,), via_drill / 2))
+
+    def guard(self, board: Board, guard: PairGuard, space: float) -> None:
+        """Cells closed to every net but the pairs' own (see PairGuard)."""
+        from .board_gates import _pair_nets
+        pairs = _pair_nets(board)
+        self.blocked = np.zeros((len(self.layers), self.ny, self.nx), bool)
+        self.vblock = np.zeros((self.ny, self.nx), bool)
+        stack = self.layers
+        relaxed = lambda pts: any(all(b[0] <= x <= b[2] and b[1] <= y <= b[3] for x, y in pts)  # noqa: E731
+                                  for b in guard.relax)
+        items = [(s.shape, s.layer) for s in board.segments if s.net in pairs and s.layer in self.li] + \
+            [(p.shape, None) for p in board.pads if p.via and p.drilled and p.net in pairs]
+        for shape, layer in items:
+            if relaxed(shape.points):
+                continue
+            i0, i1, j0, j1 = self._window(shape.box, 1.0)
+            if i0 > i1 or j0 > j1:
+                continue
+            d = self._dist(shape, i0, i1, j0, j1)
+            if layer is not None:      # the trace's own layer, and the plane next to it toward the inside
+                L = self.li[layer]
+                self.blocked[L, i0:i1 + 1, j0:j1 + 1] |= d < guard.edge
+                k = stack.index(layer)
+                if k in (0, len(stack) - 1) and len(stack) > 2:
+                    plane = self.li[stack[1] if k == 0 else stack[-2]]
+                    self.blocked[plane, i0:i1 + 1, j0:j1 + 1] |= d < guard.under
+            self.vblock[i0:i1 + 1, j0:j1 + 1] |= d < guard.via
 
     def foreign(self, net: str) -> np.ndarray:
         k = self.ids.get(net, -999999)
@@ -403,7 +442,7 @@ def _clean(space: FabSpace, route: Route, pads: list[Pad]) -> Route:
 def route(board: Board, nets: list[str], box: tuple[float, float, float, float], *, rules: Path | None = None,
           policy: Policy | None = None, policies: dict[str, Policy] | None = None, rounds: int = 60,
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
-          log: Any = None) -> tuple[list[Route], list[str]]:
+          log: Any = None, max_tries: int = 8, guard: PairGuard | None = None) -> tuple[list[Route], list[str]]:
     """Routes joining the pieces of these nets inside the box, and the nets left in pieces."""
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
@@ -420,7 +459,15 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
 
     queue = deque(sorted(nets, key=span, reverse=True))
     it = 0
-    while queue and it < rounds:
+    while it < rounds:
+        if not queue:
+            # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
+            # goes back in the queue
+            queue.extend(n for n in _in_pieces(board, routed, nets, box, base, policies, spec) if tries[n] < max_tries)
+            if not queue:
+                break
+            if log is not None:
+                log(f"pours cut: {list(queue)} back in")
         net = queue.popleft()
         it += 1
         pol = (policies or {}).get(net, base)
@@ -454,6 +501,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         need = pol.width / 2 + m.space + MARGIN
         fd = m.foreign(net)
         free = fd >= need
+        if guard is not None:          # widths ride on the guard: the cell is a trace's centre
+            m.guard(current, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
+                                       guard.via + pol.via_pad / 2, guard.relax), m.space)
+            free &= ~m.blocked
         mask = np.zeros_like(free)
         for L in allowed:
             mask[L] = True
@@ -461,6 +512,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         vneed = pol.via_pad / 2 + m.space + MARGIN
         vfree = np.all(fd[allowed] >= vneed, axis=0) & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) \
             & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
+        if guard is not None:
+            vfree &= ~m.vblock
         def attempt(negotiate: bool) -> tuple[bool, list[Route]]:
             """Join the pieces: around this run's other routes, or (negotiate) across them at a price."""
             f, vf = free.copy(), vfree.copy()
@@ -485,8 +538,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             done: list[Route] = []
             for g in groups[1:]:
                 start, start_pads = _terminal_cells(m, current, g, pad_of, pol.width, names, f)
-                if not start:
-                    continue
+                if not start:          # in the window, but no way in that keeps the gaps: a failure, not a skip
+                    return False, done
                 cells = astar(m, f, vf, start, goal, pol, allowed, penalty, vpenalty,
                               budget * 5 if negotiate else budget)
                 if cells is None:
@@ -512,7 +565,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         if log is not None:
             log(f"{it:4d} {net:16s} {'ok' if ok else 'FAIL'} {len(new_routes)} route(s), queue {len(queue)}")
         if not ok:
-            if tries[net] < 8:
+            if tries[net] < max_tries:
                 queue.append(net)
             continue
         # the routes this one crosses go back in the queue
@@ -521,9 +574,9 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 continue
             if any(_crosses(r, r2, pol.via_pad / 2, m.space) for r in new_routes for r2 in routed[n2]):
                 routed[n2] = []
-                if tries[n2] < 8:
+                if tries[n2] < max_tries:
                     queue.append(n2)
-    left = [n for n in nets if n in queue or (not routed.get(n) and tries[n] >= 8)]
+    left = sorted(set(queue) | set(_in_pieces(board, routed, nets, box, base, policies, spec)))
     return [r for rs in routed.values() for r in rs], left
 
 
@@ -558,6 +611,31 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
             vias[p.net].append(list(p.at))
     edits += [{"op": "remove", "net": net, "vias": spots} for net, spots in vias.items()]
     return edits
+
+
+def _in_pieces(board: Board, routed: dict[str, list[Route]], nets: list[str], box: tuple[float, float, float, float],
+               base: Policy, policies: dict[str, Policy] | None, spec: dict[str, Any]) -> list[str]:
+    """Nets that are still in pieces inside the window with every route of the run laid and the pours poured."""
+    pols = policies or {}
+    current = apply(board, [_edit(r, pols.get(r.net, base)) for rs in routed.values() for r in rs])
+    m = Map(current, box, spec)
+    pieces = _pieces(Layout(refill(current)), True)
+    found = []
+    for net in nets:
+        nodes_of: dict[int, list[int]] = defaultdict(list)
+        pad_of = {}
+        for node, p in enumerate(current.pads):
+            if p.net == net and (p.drilled or not p.via):
+                nodes_of[pieces[node]].append(node)
+                pad_of[node] = p
+        for k, s in enumerate(current.segments):
+            if s.net == net:
+                nodes_of[pieces[len(current.pads) + k]].append(len(current.pads) + k)
+        width = pols.get(net, base).width
+        inside = [g for g in nodes_of.values() if _terminal_cells(m, current, g, pad_of, width, m.layers)[0]]
+        if len(inside) > 1:
+            found.append(net)
+    return found
 
 
 def _crosses(a: Route, b: Route, via_r: float, space: float) -> bool:

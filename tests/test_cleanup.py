@@ -70,3 +70,15 @@ def test_a_run_keeps_the_fab_gap_to_another_net(tmp_path: Path) -> None:
     after = _gates(apply(board, clean(board)))
     assert after["PCB-CLEARANCE"][0] == "PASS" and after["PCB-FABLIMITS"][0] == "PASS"
     assert after["PCB-UNROUTED"] == _gates(board)["PCB-UNROUTED"]
+
+
+def test_an_entry_off_the_grid_still_runs_straight_into_the_centre(tmp_path: Path) -> None:
+    """A pad centre with more decimals than the file's rounding: the entry stays on the 0/45/90 directions."""
+    from makepcb.cleanup import entries
+    pcb = Pcb()
+    pcb.comp("U1", "Row3", (6.385293387941108, 9.85514741994198), {1: "A", 2: "SIG", 3: "B"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    pad = next(p for p in board.pads if p.owner == "U1" and p.number == "2")
+    found = entries(pad, 0.1)
+    assert len(found) == 4                      # both ends and both sides
+    assert all(direction(e, pad.at) is not None for e, _d in found)

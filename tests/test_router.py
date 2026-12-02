@@ -84,3 +84,28 @@ def test_vias_count_when_negotiated_routes_cross() -> None:
     a = Route("A", 0.127, [(0.0, 0.0), (1.0, 0.0)], [0])
     b = Route("B", 0.127, [(0.5, 1.0), (0.5, 2.0)], [3], vias=[(0.5, 0.2)])
     assert _crosses(a, b, 0.225, 0.09)       # B's via lands on A's trace, on another layer than B's trace
+
+
+def test_routes_keep_the_guard_round_a_differential_pair(tmp_path: Path) -> None:
+    """A pair runs between the two pads: the route keeps 0.15 mm from it (and its vias farther), not just the gap."""
+    from makepcb.geom import Shape, distance
+    from makepcb.router import PairGuard
+    pcb = Pcb()
+    pcb.diff_pairs = [("D_P", "D_N")]
+    pcb.comp("R1", "Chip", (3, 10), {1: "A", 2: "SIG"}, silk=None)    # SIG at (4, 10)
+    pcb.comp("R2", "Chip", (17, 10), {1: "SIG", 2: "B"}, silk=None)   # SIG at (16, 10)
+    pcb.comp("P1", "Chip", (10, 2), {1: "D_P", 2: "D_N"}, silk=None)
+    pcb.comp("P2", "Chip", (10, 18), {1: "D_P", 2: "D_N"}, silk=None)
+    pcb.trace("D_P", [(9, 2), (9, 18, 0, 0.2)])
+    pcb.trace("D_N", [(11, 2), (11, 18, 0, 0.2)])
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.2, via_pad=0.6, via_drill=0.3)
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol, guard=PairGuard())
+    assert left == [] and routes
+    pair = [s.shape for s in board.segments if s.net in ("D_P", "D_N")]
+    for r in routes:
+        for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
+            if layer == 0:
+                assert min(distance(Shape((a, b), pol.width / 2), p) for p in pair) >= 0.15 - 1e-6
+        for v in r.vias:
+            assert min(distance(Shape((v,), pol.via_pad / 2), p) for p in pair) >= 0.15 - 1e-6
