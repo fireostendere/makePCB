@@ -615,9 +615,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
 
 
 def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board | None = None,
-        keep: set[str] = frozenset()) -> list[dict[str, Any]]:
+        keep: set[str] = frozenset(), escapes: set[str] = frozenset()) -> list[dict[str, Any]]:
     """Remove edits for the routing wholly inside the box: every run but those of differential pairs, of the nets
-    kept and of the frozen board, and the vias only those runs reached."""
+    kept and of the frozen board, and the vias only those runs reached. `escapes`: parts whose runs out of their
+    pads stay (a fine-pitch connector's way out between its pairs, solved once)."""
     from .board_gates import _pair_nets
     from .cleanup import _segment_keys, runs
     inside = lambda p: box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]  # noqa: E731
@@ -625,9 +626,13 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
     frozen_vias = {(round(p.at[0], 3), round(p.at[1], 3)) for p in frozen.pads if p.via} if frozen else set()
     skip = _pair_nets(board) | set(keep)
     found, _stop = runs(board)
+    held = [p for p in board.pads if p.owner in escapes and not p.via]
     edits, gone = [], set()
     for r in found:
         if r.net in skip or not all(inside(p) for p in r.points):
+            continue
+        if held and any(p.net == r.net and distance(Shape((e,)), p.shape) <= 1e-3
+                        for p in held for e in (r.points[0], r.points[-1])):
             continue
         keys = [(r.layer, *sorted((_key(a), _key(b)))) for a, b in zip(r.points, r.points[1:])]
         if any(k in frozen_segs for k in keys):
@@ -687,9 +692,18 @@ def _crosses(a: Route, b: Route, via_r: float, space: float) -> bool:
 
 def _edit(r: Route, pol: Policy, board: Board | None = None) -> dict[str, Any]:
     """The route as an edit; layers by name when the board is given (for a CAD), by number for the model."""
-    layers = [board.layer_name(x) for x in r.layers] if board is not None else r.layers
+    # no segment a CAD rounds to nothing (its files keep 0.1 um): such a point joins the one before it, keeping the
+    # later place (a pad's centre); the vias are listed, so a repeated point at a layer change goes too
+    pts, lays = [r.points[0]], []
+    for p, layer in zip(r.points[1:], r.layers):
+        if math.dist(p, pts[-1]) < 1e-3:
+            pts[-1] = p
+            continue
+        pts.append(p)
+        lays.append(layer)
+    layers = [board.layer_name(x) for x in lays] if board is not None else lays
     return {"op": "add", "net": r.net, "width": r.width, "via": {"pad": pol.via_pad, "drill": pol.via_drill},
-            "points": [list(p) for p in r.points], "layers": layers, "vias": [list(p) for p in r.vias]}
+            "points": [list(p) for p in pts], "layers": layers, "vias": [list(p) for p in r.vias]}
 
 
 def main(argv: list[str] | None = None) -> int:

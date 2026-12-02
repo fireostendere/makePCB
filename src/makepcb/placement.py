@@ -68,7 +68,7 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 step: float = 0.1, angles: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0),
                 spec: dict[str, Any] | None = None, spacing: float = 0.0,
                 window: tuple[float, float, float, float] | None = None,
-                courtyards: bool = True) -> list[dict[str, Any]]:
+                courtyards: bool = True, hard_copper: bool = False) -> list[dict[str, Any]]:
     """Places for the part with its centre within `radius` of `target`, nearest first: each a move edit with the
     distance and the routed copper in the way."""
     spec = spec or JLCPCB_LIMITS
@@ -88,11 +88,15 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
     frozen_keys = {(s.layer, round(s.a[0], 3), round(s.a[1], 3), round(s.b[0], 3), round(s.b[1], 3))
                    for s in frozen.segments} if frozen is not None else set()
     pairs = _pair_nets(board)
-    fixed = [s for s in board.segments if s.layer in side and (s.net in pairs or (
+    fixed = [s for s in board.segments if s.layer in side and (hard_copper or s.net in pairs or (
         s.layer, round(s.a[0], 3), round(s.a[1], 3), round(s.b[0], 3), round(s.b[1], 3)) in frozen_keys)]
     vias = [p for p in board.pads if p.via and p.drilled]
-    holes = [(p.at, p.hole / 2) for p in board.pads if p.hole > 0 and p.owner != ref] + \
-        [(at, d / 2) for at, d, owner in board.holes if owner != ref]
+    # each hole with its own gap to a pad: a pin's (PTH) the fab's pin-hole gap, a via's its via-hole gap, and a
+    # via's copper the solder mask web to a soldered pad (PCB-VIAINPAD)
+    via_gap = _fab_value(spec, "via_hole_to_trace_mm", multi) or 0.2
+    holes = [(p.at, p.hole / 2, via_gap if p.via else hole_gap) for p in board.pads
+             if p.hole > 0 and p.owner != ref and (p.drilled or not p.via)] + \
+        [(at, d / 2, hole_gap) for at, d, owner in board.holes if owner != ref]
     edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
     found = []
     n = int(radius / step)
@@ -117,8 +121,11 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 if any(distance(m, p.shape) < pad_gap for r, ps in others.items() if near(yards[r])
                        for p in ps for m in (q.shape for q in moved)):
                     continue
-                if any(distance(q.shape, Shape((at,), rr)) < hole_gap for q in moved for at, rr in holes
+                if any(distance(q.shape, Shape((at,), rr)) < gap for q in moved for at, rr, gap in holes
                        if near((at[0] - rr, at[1] - rr, at[0] + rr, at[1] + rr))):
+                    continue
+                if any(v.net != q.net and distance(q.shape, v.shape) < (max(space, 0.1) if hard_copper else 0.1)
+                       for q in moved for v in vias if near(v.shape.box)):
                     continue
                 if any(distance(q.shape, Shape((a, b))) < edge for q in moved for a, b in edges):
                     continue
@@ -208,7 +215,8 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
         # the channel narrows before the search reaches farther, down to the fab's gaps alone
         for gap in sorted({spacing, min(spacing, 0.25), min(spacing, 0.15), 0.0}, reverse=True):
             for radius in radii:
-                found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=gap, window=window)
+                found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=gap, window=window,
+                                    hard_copper=True)
                 if found:
                     break
             if found:
@@ -216,7 +224,7 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
         if not found:              # its old place, if that keeps every rule; else it stays off the board
             # the fab's gaps alone: a part placed tight before may keep a courtyard that touches a neighbour's
             back = free_places(board, ref, home[ref], 0.001, frozen=frozen, step=0.001, window=window,
-                               courtyards=False)
+                               courtyards=False, hard_copper=True)
             back = [e for e in back if e["rotate"] == 0.0]
             if not back:
                 unplaced.append(ref)

@@ -51,3 +51,18 @@ def test_place_puts_a_part_next_to_what_it_connects_to_and_clear_of_the_rest(tmp
         b = yards[r]
         assert a[0] >= b[2] + 0.4 - 1e-6 or b[0] >= a[2] + 0.4 - 1e-6 or a[1] >= b[3] + 0.4 - 1e-6 \
             or b[1] >= a[3] + 0.4 - 1e-6
+
+
+def test_place_keeps_parts_off_copper_left_on_the_board(tmp_path: Path) -> None:
+    """After a rip-up the copper that stays (a connector's escapes) is fixed: no part lands on it."""
+    from makepcb.geom import distance
+    from makepcb.placement import place
+    pcb = Pcb()
+    pcb.comp("U1", "Chip", (5, 10), {1: "S1", 2: "S2"}, silk=None)
+    pcb.comp("R1", "Chip", (15, 15), {1: "S2", 2: "S3"}, silk=None)
+    pcb.trace("X", [(6.0, 7.0), (6.0, 13.0, 0, 0.25)])        # another net's trace right where R1 would go
+    board = read_board(pcb.write(tmp_path))
+    after, edits, unplaced = place(board, ["R1"], spacing=0.2, radii=(6.0,), step=0.25)
+    assert unplaced == [] and edits
+    trace = next(s for s in after.segments if s.net == "X")
+    assert all(distance(p.shape, trace.shape) >= 0.09 for p in after.pads if p.owner == "R1")

@@ -124,3 +124,10 @@ def test_a_wide_net_narrows_into_a_fine_pitch_lead(tmp_path: Path) -> None:
     after = _gates(apply(board, [_edit(r, Policy(width=0.3)) for r in routes]))
     for gate in ("PCB-UNROUTED", "PCB-PADENTRY", "PCB-CLEARANCE"):
         assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_an_edit_has_no_zero_length_segment() -> None:
+    from makepcb.router import Route
+    r = Route("A", 0.1, [(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [0, 0, 3], vias=[(1.0, 0.0)])
+    e = _edit(r, Policy())
+    assert e["points"] == [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]] and e["layers"] == [0, 3] and e["vias"] == [[1.0, 0.0]]
