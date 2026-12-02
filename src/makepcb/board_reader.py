@@ -342,7 +342,10 @@ def _keepout(element: ET.Element, place: Callable[[Point], Point], under: bool,
     if not layers or not drawn or not layer.endswith("Keepout"):
         return None
     side = "Top" if layer.startswith("Top") else "Bottom" if layer.startswith("Bottom") else ""
-    if element.get("AllLayers") == "Y" or not side:  # a keepout of no named side keeps every layer
+    lay = element.get("LayId")
+    if element.get("AllLayers") != "Y" and not side and lay is not None and int(lay) in layers:
+        on = frozenset({int(lay)})   # a board's Route Keepout names its copper layer by LayId
+    elif element.get("AllLayers") == "Y" or not side:  # a keepout of no named side keeps every layer
         on = None
     else:
         on = frozenset({layers[-1] if (side == "Bottom") != under else layers[0]})

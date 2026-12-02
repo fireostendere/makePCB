@@ -28,6 +28,7 @@ from .geom import (
     point_in_polygon,
     point_segment_distance,
     polygon_area,
+    segment_distance,
     transform,
 )
 from .model import Finding, GateResult, not_run
@@ -2609,6 +2610,199 @@ def pin_one(board: Board) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-POUREDGE
+
+POUREDGE_MARGIN_MM = 0.05   # a via inside its pour keeps its ring this far inside the copper's edge
+POUREDGE_STEP_MM = 0.02     # stations along a trace
+POUREDGE_RUN_WIDTHS = 2.0   # a trace partly out of its pour for longer than this many widths runs along the edge
+KEEPOUT_DEPTH_MM = 0.001    # copper reaching less than this into a keep-out only touches it
+
+
+def _poured_copper(fill: Fill) -> Callable[[Point], bool]:
+    """Is the point on the copper of a saved fill: under a hatch line (with its round ends) or
+    within half a line of an island outline."""
+    half = fill.line_width / 2.0
+    cells: dict[tuple[int, int], list[tuple[Point, Point]]] = defaultdict(list)
+    for ring, _island in fill.outlines:
+        for a, b in zip(ring, ring[1:], strict=False):
+            for gx in range(math.floor((min(a[0], b[0]) - half) / EDGE_CELL_MM),
+                            math.floor((max(a[0], b[0]) + half) / EDGE_CELL_MM) + 1):
+                for gy in range(math.floor((min(a[1], b[1]) - half) / EDGE_CELL_MM),
+                                math.floor((max(a[1], b[1]) + half) / EDGE_CELL_MM) + 1):
+                    cells[(gx, gy)].append((a, b))
+    reach = max(half, fill.half_line)
+
+    def on(x: Point) -> bool:
+        if fill.pitch > 0.0:
+            row = round((fill.top - x[1]) / fill.pitch)
+            for near in (row - 1, row, row + 1):
+                y = fill.top - near * fill.pitch
+                if abs(x[1] - y) <= reach and any(
+                        point_segment_distance(x, (x0, y), (x1, y)) <= reach
+                        for x0, x1, _i in fill.rows.get(near, ())):
+                    return True
+        return any(point_segment_distance(x, a, b) <= half
+                   for a, b in cells.get((math.floor(x[0] / EDGE_CELL_MM), math.floor(x[1] / EDGE_CELL_MM)), ()))
+
+    return on
+
+
+def _reach_into(item: Shape, area: Shape) -> float:
+    """How far a copper shape reaches into a keep-out area (0 when it stays out)."""
+    if area.filled and any(area.contains(q) for q in item.points):
+        return item.radius + min(point_segment_distance(q, a, b) for q in item.points if area.contains(q)
+                                 for a, b in area.edges())
+    gap = min(segment_distance(p, q, a, b) for p, q in item.edges() for a, b in area.edges())
+    return max(0.0, item.radius + area.radius - gap)
+
+
+def pour_edge(layout: Layout) -> GateResult:
+    """Copper of a pour's net stands wholly inside the pour's saved fill or wholly outside it, and
+    no copper lies in a keep-out. (a) A drilled via of the pour's net that meets the fill keeps its
+    ring POUREDGE_MARGIN_MM inside the copper's edge; one across the edge takes a bite out of it.
+    (b) A trace of the pour's net whose centre line runs on the fill keeps all of its width on it:
+    partly out over more than POUREDGE_RUN_WIDTHS widths it runs along the edge (crossing the edge
+    to leave the pour takes about one width). (c) No trace, via or poured copper lies in a Route
+    Keepout of its layer (LayId; every layer with AllLayers="Y"): DipTrace 5.3 writes no flags on
+    a board's route keep-out, which keeps out traces, vias and pours alike."""
+    board = layout.board
+    gate = GateResult("PCB-POUREDGE", "stitching vias and traces stand wholly inside their pour or "
+                      "wholly outside it; no copper in a keep-out",
+                      limits={"via_margin_mm": POUREDGE_MARGIN_MM, "trace_run_widths": POUREDGE_RUN_WIDTHS,
+                              "keepout_depth_mm": KEEPOUT_DEPTH_MM})
+    vias_judged = traces_judged = 0
+    for item in board.pours:
+        fill = item.fill
+        if not (item.poured and item.net and fill is not None and fill.outlines):
+            continue
+        on = _poured_copper(fill)
+        where = board.layer_name(item.layer)
+        for via in board.pads:
+            radius = via.shape.radius
+            if not (via.via and via.drilled and via.net == item.net and radius > 0.0):
+                continue
+            directions = [(math.cos(2 * math.pi * k / 48), math.sin(2 * math.pi * k / 48)) for k in range(48)]
+            ring = [(via.at[0] + radius * c, via.at[1] + radius * s_) for c, s_ in directions]
+            if not (on(via.at) or any(on(q) for q in ring)):
+                continue                                   # wholly outside: joined by its trace
+            vias_judged += 1
+            grown = radius + POUREDGE_MARGIN_MM
+            if all(on((via.at[0] + grown * c, via.at[1] + grown * s_)) for c, s_ in directions):
+                continue
+            reach = []                                     # the copper's extent in each direction
+            for c, s_ in directions:
+                t = 0.0
+                while t < grown and on((via.at[0] + (t + 0.005) * c, via.at[1] + (t + 0.005) * s_)):
+                    t += 0.005
+                reach.append(t)
+            past = radius - min(reach)
+            said = (f"its ring reaches {past:.3f} mm past the copper's edge" if past > 0.0 else
+                    f"its ring stays only {-past:.3f} mm inside the copper's edge")
+            gate.add(Finding(where, (item.net, via.label), f"via stands on the edge of its pour: {said}; "
+                             f"move it {POUREDGE_MARGIN_MM:g} mm inside, or wholly out and join it by a trace",
+                             at=via.at, measured=round(past, 4), limit=-POUREDGE_MARGIN_MM))
+        for seg in board.segments:
+            if seg.net != item.net or seg.layer != item.layer or seg.length <= 0.0:
+                continue
+            traces_judged += 1
+            (ax, ay), (bx, by) = seg.a, seg.b
+            ux, uy = (bx - ax) / seg.length, (by - ay) / seg.length
+            r = seg.width / 2.0 - CONTACT_TOLERANCE_MM
+            steps = max(1, math.ceil(seg.length / POUREDGE_STEP_MM))
+            run: list[tuple[Point, int]] = []
+            runs: list[list[tuple[Point, int]]] = []
+            for k in range(steps + 1):
+                c = (ax + (bx - ax) * k / steps, ay + (by - ay) * k / steps)
+                out = sum(not on((c[0] - uy * r * f, c[1] + ux * r * f)) for f in (-1.0, -0.5, 0.5, 1.0))
+                if on(c) and out:
+                    run.append((c, out))
+                else:
+                    runs.append(run)
+                    run = []
+            runs.append(run)
+            longest = max(runs, key=len)
+            length = (len(longest) - 1) * seg.length / steps if longest else 0.0
+            if length > POUREDGE_RUN_WIDTHS * seg.width:
+                at = longest[len(longest) // 2][0]
+                gate.add(Finding(where, (item.net, seg.label), f"trace runs {length:.2f} mm along the edge of "
+                                 "its pour, partly outside it: move it in, or out of the pour",
+                                 at=at, measured=length, limit=POUREDGE_RUN_WIDTHS * seg.width))
+    # (c) copper in a keep-out of its layer
+    entered = 0
+    for layers, area in board.keepouts:
+        for layer in sorted(layout.layers if layers is None else layers & set(layout.layers)):
+            items, grid = layout.layers[layer]
+            for j in grid.near(area.box, 0.0):
+                c = items[j]
+                if c.kind not in ("trace", "via"):
+                    continue
+                depth = _reach_into(c.shape, area)
+                if depth > KEEPOUT_DEPTH_MM:
+                    entered += 1
+                    gate.add(Finding(board.layer_name(layer), (c.label, c.net or "no net"),
+                                     f"{c.kind} lies {depth:.3f} mm in a keep-out of this layer",
+                                     at=nearest_point(c.shape, area), measured=depth, limit=0.0))
+            for item in board.pours:
+                if item.layer != layer or not item.poured or item.fill is None:
+                    continue
+                deepest = max((_reach_into(Shape((a, b), item.fill.line_width / 2.0), area)
+                               for ring, _i in item.fill.outlines for a, b in zip(ring, ring[1:], strict=False)
+                               if box_gap(box_of([a, b]), area.box) <= item.fill.line_width), default=0.0)
+                if deepest > KEEPOUT_DEPTH_MM:
+                    entered += 1
+                    gate.add(Finding(board.layer_name(layer), (item.net or "no net",),
+                                     f"poured copper lies {deepest:.3f} mm in a keep-out of this layer",
+                                     at=area.centre(), measured=deepest, limit=0.0))
+    gate.numbers.update(vias_meeting_their_pour=vias_judged, trace_segments_in_pour_nets=traces_judged,
+                        copper_in_keepouts=entered, keepouts=len(board.keepouts))
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-VIAJOINT
+
+VIA_JOINT_MM = 0.01   # a trace ends on a via's centre, and a via sits on a trace's centre line, within this
+
+
+def via_joint(layout: Layout) -> GateResult:
+    """A trace that ends on a via ends at its centre, and a via a trace runs over sits on the trace's
+    centre line: an off-centre joint is lopsided copper (R62 of the fixture's run 94). Every point
+    of a trace of the via's net that lies in the via's ring is judged, and a trace that runs over
+    the via's centre without a point there; one that only grazes the ring is not."""
+    board = layout.board
+    gate = GateResult("PCB-VIAJOINT", "traces end on a via's centre; vias sit on their traces' centre lines",
+                      limits={"tolerance_mm": VIA_JOINT_MM})
+    joints = 0
+    seen: set[tuple[float, float, int]] = set()   # a via and a via mark on one spot are one via
+    for via in board.pads:
+        if not (via.via and via.drilled and via.net):
+            continue
+        spot_key = (round(via.at[0], 3), round(via.at[1], 3))
+        spot = Shape((via.at,))
+        for layer, (items, grid) in layout.layers.items():
+            for j in grid.near(via.shape.box, 0.0):
+                c = items[j]
+                if c.kind != "trace" or c.net != via.net or (*spot_key, c.ref.trace) in seen:
+                    continue
+                seg = c.ref
+                inside = [q for q in (seg.a, seg.b) if math.dist(q, via.at) <= via.shape.radius]
+                if inside:
+                    off = max(math.dist(q, via.at) for q in inside)
+                    what = "ends"
+                elif distance(spot, seg.shape) <= 0.0:
+                    off = point_segment_distance(via.at, seg.a, seg.b)
+                    what = "runs over"
+                else:
+                    continue
+                joints += 1
+                if off > VIA_JOINT_MM:
+                    seen.add((*spot_key, seg.trace))
+                    gate.add(Finding(board.layer_name(layer), (via.label, seg.label, via.net),
+                                     f"trace {what} the via {off:.3f} mm off its centre: an off-centre "
+                                     "joint", at=via.at, measured=off, limit=VIA_JOINT_MM))
+    gate.numbers.update(joints=joints)
+    return gate.close()
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, refill: bool = False,
@@ -2629,4 +2823,5 @@ def run_board_gates(
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
+            pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
             netlist(board, schematic, rules), native(saved, native_folder)]

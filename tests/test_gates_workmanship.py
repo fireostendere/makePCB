@@ -348,6 +348,66 @@ def _polar_cap(tmp_path: Path) -> Path:
     return pcb.write(tmp_path)
 
 
+# ------------------------------------------------------------------------- PCB-POUREDGE
+
+
+def pour_edge(tmp_path: Path, *, via: tuple[float, float] | None = None,
+              trace: list[tuple] | None = None, keepout_layer: int | None = None) -> GateResult:
+    """A GND pour on Top whose copper covers the square (0.9, 0.9)-(10.1, 10.1)."""
+    pcb = Pcb()
+    pcb.pour(0, fill=FILL, outlines=[(SQUARE, 0)], line_width=0.2)
+    if via:
+        pcb.via("GND", via)
+    if trace:
+        pcb.trace(trace[0], trace[1:])
+    if keepout_layer is not None:
+        pcb.shapes.append(f'<Shape Id="0" Type="Rectangle" AllLayers="N" Layer="Route Keepout" '
+                          f'LayId="{keepout_layer}"><Points><Point X="12" Y="12"/><Point X="14" Y="14"/>'
+                          '</Points></Shape>')
+    return gate(pcb.write(tmp_path), "PCB-POUREDGE")
+
+
+def test_a_via_across_the_edge_of_its_pour_fails_one_inside_or_outside_passes(tmp_path: Path) -> None:
+    result = pour_edge(tmp_path, via=(10.0, 5.0))   # its 0.6 mm ring reaches x 10.3, the copper 10.1
+    assert result.status == "FAIL" and "via stands on the edge of its pour" in text(result)
+    assert abs(result.findings[0].measured - 0.2) < 0.01
+    assert pour_edge(tmp_path, via=(9.6, 5.0)).status == "PASS"      # 0.2 mm inside
+    assert pour_edge(tmp_path, via=(12.0, 5.0)).status == "PASS"     # wholly outside
+
+
+def test_a_trace_along_the_edge_fails_one_leaving_the_pour_passes(tmp_path: Path) -> None:
+    result = pour_edge(tmp_path, trace=["GND", (2.0, 10.05), (8.0, 10.05, 0, 0.25)])
+    assert result.status == "FAIL" and "runs 6.00 mm along the edge of its pour" in text(result)
+    assert pour_edge(tmp_path, trace=["GND", (5.0, 5.0), (5.0, 14.0, 0, 0.25)]).status == "PASS"
+
+
+def test_copper_in_a_keep_out_of_its_layer_fails(tmp_path: Path) -> None:
+    result = pour_edge(tmp_path, trace=["SIG", (11.0, 13.0), (15.0, 13.0, 0, 0.25)], keepout_layer=0)
+    assert result.status == "FAIL" and "trace lies" in text(result) and "in a keep-out" in text(result)
+    other = pour_edge(tmp_path, trace=["SIG", (11.0, 13.0), (15.0, 13.0, 0, 0.25)], keepout_layer=1)
+    assert other.status == "PASS"   # the keep-out is the Bottom layer's (LayId 1)
+
+
+# ------------------------------------------------------------------------- PCB-VIAJOINT
+
+
+def via_joint(tmp_path: Path, via: tuple[float, float], *traces: list[tuple]) -> GateResult:
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (5, 5), {1: "B", 2: "A"}, silk=None)
+    pcb.via("A", via)
+    for points in traces:
+        pcb.trace("A", points)
+    return gate(pcb.write(tmp_path), "PCB-VIAJOINT")
+
+
+def test_a_trace_ends_on_a_via_s_centre(tmp_path: Path) -> None:
+    assert via_joint(tmp_path, (8.0, 5.0), [(6, 5), (8, 5, 0, 0.25)]).status == "PASS"
+    result = via_joint(tmp_path, (8.1, 5.0), [(6, 5), (8, 5, 0, 0.25)])   # R62 of run 94
+    assert result.status == "FAIL" and "0.100 mm off its centre" in text(result)
+    tee = via_joint(tmp_path, (8.0, 5.0), [(6, 5), (10, 5, 0, 0.25)], [(8, 5), (8, 8, 0, 0.25)])
+    assert tee.status == "PASS" and tee.numbers["joints"] == 2
+
+
 # ------------------------------------------------------------------------- PCB-WIDTH
 
 

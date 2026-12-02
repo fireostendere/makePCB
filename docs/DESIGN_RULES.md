@@ -107,6 +107,12 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   does not join without it (a dead end, a piece from a pad back to it, a second path), no trace tip
   past the pad it ends on, no via that one trace reaches and that joins no plane or other layer.
   PCB-APPENDIX.
+- **Stitching vias and traces stand wholly inside their pour or wholly outside it; nothing bites the
+  pour's edge or a keep-out.** A via of the pour's net keeps its ring 0.05 mm inside the poured copper
+  or stands clear of it; a trace of that net does not run along the pour's edge half out of it; no
+  trace, via or pour lies in a keep-out of its layer. PCB-POUREDGE.
+- **A trace ends on a via's centre**, and a via a trace runs over sits on its centre line (within
+  0.01 mm). PCB-VIAJOINT.
 - **Every part whose orientation matters carries a pin-1 mark on the silk**: a dot, a bar or a chamfer
   at pin 1 (the cathode of a diode or LED, the plus of a polarised capacitor), beside the pad and clear
   of it, that the part's outline alone does not repeat at another pin. PCB-PIN1.
