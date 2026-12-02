@@ -39,7 +39,8 @@ from .cleanup import SCHEMA, WORKMANSHIP, FabSpace, Run, _counts, _key, apply, c
 from .geom import Shape, distance
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
-MARGIN = 0.02        # over every limit on the grid: a cell's centre stands for the cell
+MARGIN = 0.005       # over every limit on the grid: a straight move between two cell centres comes at most
+                     # 0.002 mm closer to a corner than either end (0.05 mm grid); the cleanup checks exact
 
 
 @dataclasses.dataclass
@@ -459,6 +460,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
 
     queue = deque(sorted(nets, key=span, reverse=True))
     it = 0
+    hard: Map | None = None
+    guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
     while it < rounds:
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
@@ -477,7 +480,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         m = Map(current, box, spec)
         if hist is None:
             hist = np.zeros((len(m.layers), m.ny, m.nx), np.float32)
-        hard = Map(board, box, spec) if routed else m
+        if hard is None:               # the board before this run: it never changes
+            hard = Map(board, box, spec)
         filled = refill(current)
         layout = Layout(filled)
         pieces = _pieces(layout, True)
@@ -501,9 +505,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         need = pol.width / 2 + m.space + MARGIN
         fd = m.foreign(net)
         free = fd >= need
-        if guard is not None:          # widths ride on the guard: the cell is a trace's centre
-            m.guard(current, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
-                                       guard.via + pol.via_pad / 2, guard.relax), m.space)
+        if guard is not None:          # widths ride on the guard: the cell is a trace's centre; the pairs never move
+            key = (pol.width, pol.via_pad)
+            if key not in guards:
+                hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
+                                            guard.via + pol.via_pad / 2, guard.relax), hard.space)
+                guards[key] = (hard.blocked.copy(), hard.vblock.copy())
+            m.blocked, m.vblock = guards[key]
             free &= ~m.blocked
         mask = np.zeros_like(free)
         for L in allowed:
@@ -527,12 +535,15 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         def attempt(negotiate: bool) -> tuple[bool, list[Route]]:
             """Join the pieces: around this run's other routes, or (negotiate) across them at a price."""
             f, vf = free.copy(), vfree.copy()
-            penalty = vpenalty = None
-            if negotiate:        # crossing this run's routes costs, more where nets fought before
+            # cells nets fought over cost every net more, so they spread out (PathFinder's history)
+            penalty = hist if hist.any() else None
+            vpenalty = None
+            occ = None
+            if negotiate:        # crossing this run's routes costs, more as the run goes on
                 hfd = hard.foreign(net)
                 occ = (fd < need) & (hfd >= need) & mask
                 pen = present * (1.0 + it / 10.0)
-                penalty = (occ * (pen + hist)).astype(np.float32)
+                penalty = (hist + occ * pen).astype(np.float32)
                 f |= occ
                 vocc = np.any(fd[allowed] < vneed, axis=0) & np.all(hfd[allowed] >= vneed, axis=0)
                 vpenalty = vocc * pen
@@ -575,7 +586,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     space.add(layer, Shape((a, b), w / 2), net, "trace")
                 for c in cells:
                     goal[c] = True
-                    if penalty is not None and penalty[c] > 0:
+                    if occ is not None and occ[c]:     # a cell taken from another net: fought over
                         hist[c] += history
             return True, done
 

@@ -66,7 +66,9 @@ def _side(pads: list[Pad], board: Board) -> set[int]:
 
 def free_places(board: Board, ref: str, target: tuple[float, float], radius: float, *, frozen: Board | None = None,
                 step: float = 0.1, angles: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0),
-                spec: dict[str, Any] | None = None, spacing: float = 0.0) -> list[dict[str, Any]]:
+                spec: dict[str, Any] | None = None, spacing: float = 0.0,
+                window: tuple[float, float, float, float] | None = None,
+                courtyards: bool = True) -> list[dict[str, Any]]:
     """Places for the part with its centre within `radius` of `target`, nearest first: each a move edit with the
     distance and the routed copper in the way."""
     spec = spec or JLCPCB_LIMITS
@@ -103,11 +105,14 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 dx, dy = c[0] - here[0], c[1] - here[1]
                 moved = [_moved_pad(p, here, deg, dx, dy) for p in mine]
                 yard = courtyard(moved)
+                if window is not None and not (window[0] <= yard[0] and yard[2] <= window[2]
+                                               and window[1] <= yard[1] and yard[3] <= window[3]):
+                    continue
                 yard = (yard[0] - spacing, yard[1] - spacing, yard[2] + spacing, yard[3] + spacing)
                 near = lambda b, r=1.0: not (b[0] > yard[2] + r or b[2] < yard[0] - r  # noqa: E731
                                              or b[1] > yard[3] + r or b[3] < yard[1] - r)
-                if any(near(y, 0.0) and not (y[0] >= yard[2] or y[2] <= yard[0] or y[1] >= yard[3] or y[3] <= yard[1])
-                       for y in yards.values()):
+                if courtyards and any(near(y, 0.0) and not (y[0] >= yard[2] or y[2] <= yard[0] or y[1] >= yard[3]
+                                                            or y[3] <= yard[1]) for y in yards.values()):
                     continue
                 if any(distance(m, p.shape) < pad_gap for r, ps in others.items() if near(yards[r])
                        for p in ps for m in (q.shape for q in moved)):
@@ -133,9 +138,10 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
     return found
 
 
-def _attraction(board: Board, ref: str, crowd: int = 8) -> tuple[float, float] | None:
-    """Where the part would like to be: the mean of the nearest pad of each net it shares with other parts (nets on
-    more than `crowd` pads, ground and supplies, pull from everywhere and are left out)."""
+def _attraction(board: Board, ref: str, crowd: int = 8, skip: frozenset[str] = frozenset()) -> tuple[float, float] | None:
+    """Where the part would like to be: the mean of the nearest pad of each net it shares with parts already in
+    place (`skip`: parts not placed yet). Nets on more than `crowd` pads, ground and supplies, pull from everywhere
+    and are left out."""
     mine = [p for p in board.pads if p.owner == ref and not p.via]
     here = centre(mine)
     count: dict[str, int] = {}
@@ -146,7 +152,7 @@ def _attraction(board: Board, ref: str, crowd: int = 8) -> tuple[float, float] |
     for p in mine:
         if not p.net or count.get(p.net, 0) > crowd:
             continue
-        others = [q.at for q in board.pads if q.net == p.net and q.owner != ref and not q.via]
+        others = [q.at for q in board.pads if q.net == p.net and q.owner != ref and q.owner not in skip and not q.via]
         if others:
             pulls.append(min(others, key=lambda q: math.dist(q, here)))
     if not pulls:
@@ -164,45 +170,74 @@ def _wirelength(pads: list[Pad], boxes: dict[str, tuple[float, float, float, flo
     return sum((b[2] - b[0]) + (b[3] - b[1]) for n, b in grown.items() if n in {p.net for p in pads})
 
 
-def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing: float = 0.4, radius: float = 4.0,
-          step: float = 0.25, rounds: int = 2, crowd: int = 8, log: Any = None) -> tuple[Board, list[dict[str, Any]]]:
-    """Place these parts again, one after another (the most pads first), each where its nets come out shortest among
-    the free places near what it connects to: courtyards `spacing` apart for the traces between them. The other
-    parts stay. Returns the board and the move edits."""
+LIFT = 1000.0   # parts not placed yet wait this far off the board, out of everyone's way
+
+
+def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing: float = 0.4,
+          radii: tuple[float, ...] = (4.0, 6.0, 8.0), step: float = 0.25, crowd: int = 8,
+          window: tuple[float, float, float, float] | None = None,
+          log: Any = None) -> tuple[Board, list[dict[str, Any]], list[str]]:
+    """Place these parts again: all of them lifted off the board, then put back one after another (the most pads
+    first), each where its nets to the parts already in place come out shortest among the free places near them,
+    inside the window, courtyards `spacing` apart for the traces between them (narrower where nothing else fits).
+    The other parts stay. Returns the board, the move edits (one per part, from where it was) and the parts no
+    place took (they stay lifted, off the board: the caller decides)."""
     from .cleanup import apply
     count: dict[str, int] = {}
     for p in board.pads:
         if p.net and not p.via:
             count[p.net] = count.get(p.net, 0) + 1
     order = sorted(refs, key=lambda r: -sum(1 for p in board.pads if p.owner == r and not p.via))
-    edits: list[dict[str, Any]] = []
-    for _ in range(rounds):
-        for ref in order:
-            mine = [p for p in board.pads if p.owner == ref and not p.via]
-            target = _attraction(board, ref, crowd) or centre(mine)
-            nets = {p.net for p in mine if p.net and count.get(p.net, 0) <= crowd}
-            boxes = {}
-            for n in nets:
-                at = [q.at for q in board.pads if q.net == n and q.owner != ref and not q.via]
-                if at:
-                    boxes[n] = (min(x for x, _ in at), min(y for _, y in at), max(x for x, _ in at), max(y for _, y in at))
-            found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=spacing)
-            if not found:
+    home = {r: centre([p for p in board.pads if p.owner == r and not p.via]) for r in refs}
+    board = apply(board, [{"op": "move", "ref": r, "dx": LIFT, "dy": LIFT, "rotate": 0.0, "about": list(home[r])}
+                          for r in refs])
+    waiting = set(refs)
+    total: dict[str, dict[str, Any]] = {}
+    unplaced: list[str] = []
+    for ref in order:
+        waiting.discard(ref)
+        mine = [p for p in board.pads if p.owner == ref and not p.via]
+        target = _attraction(board, ref, crowd, frozenset(waiting)) or home[ref]
+        nets = {p.net for p in mine if p.net and count.get(p.net, 0) <= crowd}
+        boxes = {}
+        for n in nets:
+            at = [q.at for q in board.pads if q.net == n and q.owner != ref and q.owner not in waiting and not q.via]
+            if at:
+                boxes[n] = (min(x for x, _ in at), min(y for _, y in at), max(x for x, _ in at), max(y for _, y in at))
+        found = []
+        # the channel narrows before the search reaches farther, down to the fab's gaps alone
+        for gap in sorted({spacing, min(spacing, 0.25), min(spacing, 0.15), 0.0}, reverse=True):
+            for radius in radii:
+                found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=gap, window=window)
+                if found:
+                    break
+            if found:
+                break
+        if not found:              # its old place, if that keeps every rule; else it stays off the board
+            # the fab's gaps alone: a part placed tight before may keep a courtyard that touches a neighbour's
+            back = free_places(board, ref, home[ref], 0.001, frozen=frozen, step=0.001, window=window,
+                               courtyards=False)
+            back = [e for e in back if e["rotate"] == 0.0]
+            if not back:
+                unplaced.append(ref)
                 if log is not None:
-                    log(f"{ref}: no free place within {radius} mm of {target}; stays")
+                    log(f"{ref}: no free place within {radii[-1]} mm of its nets in the window, nor its old one")
                 continue
-            here = centre(mine)
-
+            found = back
+            if log is not None:
+                log(f"{ref}: no new place; its old one keeps the fab's gaps (courtyard tight)")
+        if found:
             def cost(e: dict[str, Any]) -> float:
                 moved = [_moved_pad(p, tuple(e["about"]), e["rotate"], e["dx"], e["dy"]) for p in mine]
                 return _wirelength(moved, boxes) + 0.2 * e["distance"]
-
             best = min(found, key=cost)
-            move = {k: v for k, v in best.items() if k not in ("distance", "in_the_way")}
-            if math.dist(here, (here[0] + move["dx"], here[1] + move["dy"])) < 1e-6 and move["rotate"] == 0:
-                continue
-            board = apply(board, [move])
-            edits.append(move)
-            if log is not None:
-                log(f"{ref}: moved {move['dx']:+.2f}, {move['dy']:+.2f}, turned {move['rotate']:.0f}")
-    return board, edits
+            pick = {k: v for k, v in best.items() if k not in ("distance", "in_the_way")}
+        board = apply(board, [pick])
+        # one edit per part from its old place: the turn about the old centre, then the shift
+        now = centre([p for p in board.pads if p.owner == ref and not p.via])
+        total[ref] = {"op": "move", "ref": ref, "rotate": pick["rotate"], "about": list(home[ref]),
+                      "dx": round(now[0] - home[ref][0], 4), "dy": round(now[1] - home[ref][1], 4)}
+        if log is not None and found:
+            log(f"{ref}: {total[ref]['dx']:+.2f}, {total[ref]['dy']:+.2f}, turned {pick['rotate']:.0f}")
+    moves = [e for e in total.values() if abs(e["dx"]) > 1e-6 or abs(e["dy"]) > 1e-6 or e["rotate"]]
+    return board, moves, unplaced

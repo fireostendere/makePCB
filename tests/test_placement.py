@@ -39,7 +39,8 @@ def test_place_puts_a_part_next_to_what_it_connects_to_and_clear_of_the_rest(tmp
     pcb.comp("R1", "Chip", (16, 16), {1: "S2", 2: "S3"}, silk=None)    # far away, connected to U1 pad 2
     pcb.comp("R2", "Chip", (16, 5), {1: "S3", 2: "S4"}, silk=None)
     board = read_board(pcb.write(tmp_path))
-    after, edits = place(board, ["R1"], spacing=0.4, radius=6.0, step=0.25, rounds=1)
+    after, edits, unplaced = place(board, ["R1"], spacing=0.4, radii=(6.0,), step=0.25)
+    assert unplaced == []
     assert len(edits) == 1
     r1 = [p for p in after.pads if p.owner == "R1"]
     u1_2 = next(p for p in after.pads if p.owner == "U1" and p.number == "2")
