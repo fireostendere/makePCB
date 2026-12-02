@@ -37,7 +37,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
         "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
-        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-NETLIST", "PCB-NATIVE"]
+        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-NETLIST",
+        "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 
@@ -535,7 +536,8 @@ def test_one_via_on_a_large_board_fails_the_stitch_gate(tmp_path: Path) -> None:
 ])
 def test_bad_silk_fails_the_silk_gate(tmp_path: Path, options, said) -> None:
     path = base_board(**options).write(tmp_path)
-    assert failed(path) == {"PCB-SILK"}
+    # the bad text is R1's RefDes: unreadable or on a pad, PCB-REFDES fails it as well
+    assert "PCB-SILK" in failed(path) <= {"PCB-SILK", "PCB-REFDES"}
     assert said in messages(gate(path, "PCB-SILK"))
 
 
@@ -563,7 +565,7 @@ def _pair(minus: list[tuple[object, ...]], names: tuple[str, str] = ("USB_DP", "
     pcb = base_board()
     for refdes, at, pad, net in (("R3", (8, 15), 2, names[0]), ("R4", (14, 15), 1, names[0]),
                                  ("R5", (8, 17.5), 2, names[1]), ("R6", (14, 17.5), 1, names[1])):
-        pcb.comp(refdes, "Chip", at, {pad: net}, silk=None)
+        pcb.comp(refdes, "Chip", at, {pad: net}, silk=(-2.5 if pad == 2 else 2.5, 0.0))
     pcb.trace(names[0], [(9, 15), (13, 15, 0, 0.25)])
     pcb.trace(names[1], minus)
     return pcb
@@ -614,7 +616,7 @@ def test_copper_too_close_fails_the_clearance_gate(tmp_path, net, points, said, 
     path = pcb.write(tmp_path)
     # the probe trace ends in the air on purpose; closer than the fab's own limits too, mostly
     assert {"PCB-CLEARANCE", "PCB-STUB"} <= failed(path) <= {
-        "PCB-CLEARANCE", "PCB-STUB", "PCB-FABLIMITS", "PCB-APPENDIX", "PCB-PADENTRY"}
+        "PCB-CLEARANCE", "PCB-STUB", "PCB-FABLIMITS", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-JOGS"}
     result = gate(path, "PCB-CLEARANCE")
     assert said in messages(result)
     assert min(f.measured for f in result.findings if f.measured is not None) == \

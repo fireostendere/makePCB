@@ -233,6 +233,10 @@ BOARD_LIBRARY = """
   <Pattern PatternStyle="TestPoint"><Name>TP</Name><Pads>
    <Pad Id="1" Style="Probe" X="0" Y="0" Angle="0" Side="Top"><Number>TP</Number></Pad>
   </Pads></Pattern>
+  <Pattern PatternStyle="Pair"><Name>PAIR-THROUGH</Name><Pads>
+   <Pad Id="1" Style="Lead" X="-0.25" Y="0" Angle="1.5707963" Side="Top"><Number>1</Number></Pad>
+   <Pad Id="2" Style="Lead" X="0.25" Y="0" Angle="1.5707963" Side="Top"><Number>2</Number></Pad>
+  </Pads></Pattern>
   <Pattern PatternStyle="Dot"><Name>PIN1</Name><Pads>
    <Pad Id="1" Style="Round" X="0" Y="0" Angle="0" Side="Top"><Number>1</Number></Pad>
   </Pads></Pattern>

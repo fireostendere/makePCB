@@ -7,7 +7,7 @@ import heapq
 import json
 import math
 import re
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +42,7 @@ CONTACT_TOLERANCE_MM = 0.001  # copper nearer than this is joined
 CLEARANCE_ROUNDING_MM = 0.0005
 # PCB-ANGLES
 ANGLE_TOLERANCE_DEG = 0.5
-ANGLE_MIN_SEGMENT_MM = 0.01  # a shorter segment is coordinate rounding, not a direction
+ANGLE_MIN_SEGMENT_MM = 0.05  # a shorter segment is rounding (a stub at a pad's neck), not a direction
 # PCB-WIDTH
 DEFAULT_SUPPLY_WIDTH_MM = 0.5
 DEFAULT_COPPER_OZ = 1.0
@@ -2803,6 +2803,262 @@ def via_joint(layout: Layout) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-JOGS
+
+JOG_OFFSET_MM = 0.5     # two bends that cancel over a smaller offset are a needless jog
+DETOUR_FACTOR = 2.0     # a trace this many times its ends' shortest 0/45/90 path ...
+DETOUR_SLACK_MM = 2.0   # ... and this much longer is a detour (a remark: the board may force it)
+
+
+def _pair_nets(board: Board) -> set[str]:
+    nets = {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
+    named = {n for n in nets for plus, minus in DIFFPAIR_SUFFIXES
+             if (n.endswith(plus) and n[: -len(plus)] + minus in nets)
+             or (n.endswith(minus) and n[: -len(minus)] + plus in nets)}
+    return named | {n for pos, neg, _ in board.diff_pairs for n in (pos, neg)}
+
+
+def jogs(layout: Layout) -> GateResult:
+    """No needless bends. A zigzag, two consecutive bends of a trace that cancel (the runs before and
+    after them parallel and on their way) over an offset under JOG_OFFSET_MM, fails. A trace more
+    than DETOUR_FACTOR times, and DETOUR_SLACK_MM longer than, the shortest 0/45/90 path between its
+    two ends is a remark: whether the board forces the detour is not in the file. Segments shorter
+    than ANGLE_MIN_SEGMENT_MM are rounding; the nets of differential pairs, whose meanders match
+    their lengths, are left out (PCB-DIFFPAIR)."""
+    board = layout.board
+    gate = GateResult("PCB-JOGS", "no needless bends: no zigzag, no detour",
+                      limits={"zigzag_offset_mm": JOG_OFFSET_MM, "detour_factor": DETOUR_FACTOR,
+                              "detour_slack_mm": DETOUR_SLACK_MM})
+    pairs = _pair_nets(board)
+    by_trace: dict[int, list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        by_trace[s.trace].append(s)
+    zigzags = detours = skipped = 0
+    for segs in by_trace.values():
+        if segs[0].net in pairs:
+            skipped += 1
+            continue
+        runs: list[tuple[float, Segment, Point, Point]] = []   # (direction, a segment, from, to), merged
+        for s in segs:
+            if s.length < ANGLE_MIN_SEGMENT_MM or s.arc:
+                continue
+            turn = math.degrees(math.atan2(s.b[1] - s.a[1], s.b[0] - s.a[0])) % 360.0
+            if runs and runs[-1][1].layer == s.layer and min(abs(turn - runs[-1][0]), 360.0 - abs(turn - runs[-1][0])) < 1.0:
+                runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2], s.b)
+            else:
+                runs.append((turn, s, s.a, s.b))
+        for (d1, s1, a1, b1), (d2, s2, a2, b2), (d3, s3, a3, b3) in zip(runs, runs[1:], runs[2:], strict=False):
+            if not (s1.layer == s2.layer == s3.layer) or min(abs(d1 - d3), 360.0 - abs(d1 - d3)) >= 1.0:
+                continue
+            ux, uy = math.cos(math.radians(d1)), math.sin(math.radians(d1))
+            offset = abs((a3[0] - a1[0]) * uy - (a3[1] - a1[1]) * ux)
+            if ANGLE_MIN_SEGMENT_MM <= offset < JOG_OFFSET_MM - CLEARANCE_ROUNDING_MM:
+                zigzags += 1
+                gate.add(Finding(board.layer_name(s2.layer), (s2.net, s2.label),
+                                 f"zigzag: two bends that cancel over a {offset:.2f} mm offset "
+                                 f"({math.dist(a2, b2):.2f} mm jog): run the trace straight",
+                                 at=((a2[0] + b2[0]) / 2.0, (a2[1] + b2[1]) / 2.0), measured=offset,
+                                 limit=JOG_OFFSET_MM))
+        dx, dy = abs(segs[-1].b[0] - segs[0].a[0]), abs(segs[-1].b[1] - segs[0].a[1])
+        shortest = max(dx, dy) + (math.sqrt(2.0) - 1.0) * min(dx, dy)
+        routed = sum(s.length for s in segs)
+        if shortest > 0.0 and routed > DETOUR_FACTOR * shortest and routed - shortest > DETOUR_SLACK_MM:
+            detours += 1
+            gate.add(Finding(board.layer_name(segs[0].layer), (segs[0].net, segs[0].label),
+                             f"detour (a remark): {routed:.1f} mm routed where the shortest 0/45/90 path "
+                             f"between its ends is {shortest:.1f} mm", at=segs[0].a,
+                             measured=routed / shortest, limit=DETOUR_FACTOR))
+    gate.blocks = zigzags > 0 or not detours
+    gate.numbers.update(traces=len(by_trace), zigzags=zigzags, detours=detours, pair_traces_left_out=skipped)
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-REFDES
+
+
+def refdes(board: Board) -> GateResult:
+    """Every part with pads shows its RefDes on the silk of its side (not only on the assembly
+    layer, whose text prints over the pads in a review PDF), placed in the file, readable (as
+    PCB-SILK: high enough, not upside down, not mirrored on the top side) and clear of every pad
+    and hole, on the board."""
+    gate = GateResult("PCB-REFDES", "every part's RefDes is on the silk of its side, readable and "
+                      "clear of pads", limits={"min_height_mm": SILK_MIN_HEIGHT_MM})
+    margin = board.silk_clearance or 0.0
+    pads_of: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if not pad.via:
+            pads_of[pad.owner].append(pad)
+    shown = 0
+    for ref, (_footprint, bottom) in sorted(board.footprints.items()):
+        if not pads_of.get(ref):
+            continue                                       # a mounting hole, a logo
+        side = f"{'Bottom' if bottom else 'Top'} Silk"
+        texts = [t for t in board.texts if t.owner == ref and t.text == ref]
+        silk = [t for t in texts if t.layer == side]
+        if not silk:
+            elsewhere = sorted({t.layer for t in texts})
+            gate.add(Finding(side, (ref,), "RefDes is not on the silk of its side"
+                             + (f": only on {', '.join(elsewhere)}" if elsewhere else ""), at=pads_of[ref][0].at))
+            continue
+        text = silk[0]
+        if not text.placed:
+            gate.add(Finding(side, (ref,), "RefDes is placed by DipTrace (Align is not Position): its "
+                             "place is not in the file", at=pads_of[ref][0].at))
+            continue
+        shown += 1
+        turn = math.degrees(text.angle) % 360.0
+        faults = []
+        if text.height is None or text.height < SILK_MIN_HEIGHT_MM:
+            faults.append(f"{text.height or 0:.2f} mm high, under {SILK_MIN_HEIGHT_MM:g} mm")
+        if 90.0 + SILK_UPSIDE_DOWN_TOLERANCE_DEG < turn < 270.0 - SILK_UPSIDE_DOWN_TOLERANCE_DEG:
+            faults.append("upside down")
+        if side.startswith("Top") and text.mirrored:
+            faults.append("mirrored")
+        copper = board.silk_layer(side)
+        hit = sorted({p.label for p in board.pads if copper is not None and p.on(copper)
+                      and distance(text.shape, p.shape) <= margin}
+                     | {f"{owner} hole" for at, size, owner in board.holes
+                        if distance(text.shape, Shape((at,), size / 2.0)) <= margin})
+        if hit:
+            faults.append("on " + ", ".join(hit[:3]) + (" ..." if len(hit) > 3 else ""))
+        if len(board.outline) > 2 and not _on_board(text.shape, board.outline):
+            faults.append("not inside the board outline")
+        if faults:
+            gate.add(Finding(side, (ref,), "RefDes is " + "; ".join(faults), at=text.shape.centre()))
+    gate.numbers.update(parts=sum(1 for r in board.footprints if pads_of.get(r)), on_their_silk=shown)
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-PAIRFANOUT
+
+# TI SPRAAR7J (High-Speed Interface Layout Guidelines, 2023) 3.3: a pair runs together, symmetric and
+# parallel; deviations "must be as short as possible" (a package break-out within 0.25 in); 3.10: parts
+# on a pair are placed symmetrically; 3.11: a bend keeps more than 135 degrees (a turn of 45 at most).
+PAIR_UNCOUPLED_MM = 1.0     # house, under SPRAAR7J's 6.35 mm package break-out: an in-pair part is no package
+PAIR_SKEW_MM = 0.1          # house: the two lines' uncoupled lengths at a part differ by no more
+PAIR_TURN_DEG = 45.0        # SPRAAR7J 3.11
+PAIR_COUPLED_TOL_MM = 0.05  # a run this near the pair's own pitch is coupled
+
+
+def pair_fanout(layout: Layout) -> GateResult:
+    """Where a differential pair passes through a part (an ESD array, a series resistor: each of its
+    two pads joined by traces on two sides that lead on to the pair's coupled run or to another
+    part), each line's copper from the last coupled run before the
+    part to the first after it, less the pad, is its uncoupled stretch: at most PAIR_UNCOUPLED_MM, the
+    two lines' within PAIR_SKEW_MM of each other, every bend in it a turn of PAIR_TURN_DEG at most, and
+    one oblique run per side (one 45 degree jog toward the pad). Coupled: a segment parallel to one of
+    the other line, at the pair's pitch (the spacing of the most of their parallel length) within
+    PAIR_COUPLED_TOL_MM. Pairs as PCB-DIFFPAIR finds them: declared, or named _DP/_DM, D+/D-."""
+    board = layout.board
+    gate = GateResult("PCB-PAIRFANOUT", "a pair's fan-out at a part in it is short, symmetric and "
+                      "gently bent", limits={"uncoupled_mm": PAIR_UNCOUPLED_MM, "skew_mm": PAIR_SKEW_MM,
+                                             "turn_deg": PAIR_TURN_DEG, "source": "TI SPRAAR7J 3.3, 3.10, 3.11"})
+    nets = {s.net for s in board.segments} | {p.net for p in board.pads if p.net}
+    pairs = [(pos, neg) for pos, neg, _ in board.diff_pairs]
+    pairs += [(n, n[: -len(plus)] + minus) for n in sorted(nets) for plus, minus in DIFFPAIR_SUFFIXES
+              if n.endswith(plus) and n[: -len(plus)] + minus in nets]
+    first, last = len(board.pads), layout.node_count
+    touch = _net_copper(layout, {n for pair in pairs for n in pair})
+    judged = 0
+    for pos, neg in dict.fromkeys(pairs):
+        segs = {net: [(first + i, s) for i, s in enumerate(board.segments) if s.net == net] for net in (pos, neg)}
+
+        def parallel(a: Segment, b: Segment) -> tuple[float, float] | None:
+            """(centre-line distance, overlap along them) of two parallel segments on one layer."""
+            if a.layer != b.layer or a.length <= 0.0 or b.length <= 0.0:
+                return None
+            ux, uy = (a.b[0] - a.a[0]) / a.length, (a.b[1] - a.a[1]) / a.length
+            vx, vy = (b.b[0] - b.a[0]) / b.length, (b.b[1] - b.a[1]) / b.length
+            if abs(ux * vy - uy * vx) > math.sin(math.radians(1.0)):
+                return None
+            gap = abs((b.a[0] - a.a[0]) * uy - (b.a[1] - a.a[1]) * ux)
+            t = sorted(((q[0] - a.a[0]) * ux + (q[1] - a.a[1]) * uy) for q in (b.a, b.b))
+            return gap, max(0.0, min(a.length, t[1]) - max(0.0, t[0]))
+
+        spans: Counter[float] = Counter()
+        for _n, a in segs[pos]:
+            for _m, b in segs[neg]:
+                found = parallel(a, b)
+                if found and found[1] > 0.0 and found[0] < 2.0:
+                    spans[round(found[0], 2)] += found[1]
+        if not spans:
+            continue
+        pitch = spans.most_common(1)[0][0]
+
+        def coupled(seg: Segment, net: str) -> float:
+            other = neg if net == pos else pos
+            return max([found[1] for _m, b in segs[other] if (found := parallel(seg, b))
+                        and abs(found[0] - pitch) <= PAIR_COUPLED_TOL_MM] + [0.0])
+
+        owners: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+        for node, pad in enumerate(board.pads):
+            if not pad.via and pad.net in (pos, neg):
+                owners[pad.owner][pad.net].append(node)
+        for part, by_net in sorted(owners.items()):
+            if set(by_net) != {pos, neg}:
+                continue
+            stretch: dict[str, tuple[float, list[str]]] = {}
+            for net, pad_nodes in by_net.items():
+                pad = board.pads[pad_nodes[0]]
+                starts = [m for m in touch.get(pad_nodes[0], ()) if first <= m < last
+                          and distance(Shape((board.segments[m - first].a, board.segments[m - first].b)),
+                                       pad.shape) <= 0.0]
+                if len(starts) < 2:
+                    break                              # the pair ends at this part: its pads are its ends
+                length, faults, oblique, reached = 0.0, [], Counter(), set()
+                walked: set[int] = set()
+                queue = deque((start, side) for side, start in enumerate(starts))   # each side from its start
+                while queue:
+                        node, side = queue.popleft()
+                        if node in walked:
+                            continue
+                        walked.add(node)
+                        seg = board.segments[node - first]
+                        joined = coupled(seg, net)
+                        length += seg.length - joined
+                        if joined > 0.0:
+                            reached.add(side)
+                            continue                   # back in the pair
+                        if abs(math.degrees(math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0])) % 90.0 - 45.0) < 1.0:
+                            oblique[side] += 1
+                        queue.extend((m, side) for m in touch.get(node, ()) if m not in walked and
+                                     (first <= m < last or board.pads[m].via) and m not in pad_nodes)
+                        if any(m < first and not board.pads[m].via and board.pads[m].owner != part
+                               for m in touch.get(node, ())):
+                            reached.add(side)          # on to the next part (a connector's pin)
+                        for m in touch.get(node, ()):
+                            if first <= m < last and m not in walked:
+                                other = board.segments[m - first]
+                                turn = abs((math.degrees(math.atan2(other.b[1] - other.a[1], other.b[0] - other.a[0]))
+                                            - math.degrees(math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0])) + 180.0)
+                                           % 360.0 - 180.0)
+                                turn = min(turn, 180.0 - turn) if turn > 90.0 else turn
+                                if turn > PAIR_TURN_DEG + ANGLE_TOLERANCE_DEG:
+                                    faults.append(f"a {turn:.0f} degree turn")
+                if len(reached) < 2:
+                    break                              # one side leads nowhere: the pair ends here (a connector, an IC)
+                if any(n > 1 for n in oblique.values()):
+                    faults.append(f"{max(oblique.values())} oblique runs on one side")
+                stretch[net] = (length, faults)
+            if len(stretch) < 2:
+                continue
+            judged += 1
+            for net, (length, faults) in sorted(stretch.items()):
+                said = list(dict.fromkeys(faults))
+                if length > PAIR_UNCOUPLED_MM:
+                    said.insert(0, f"{length:.2f} mm uncoupled")
+                if said:
+                    gate.add(Finding("board", (part, net), f"the pair's fan-out at {part}: " + "; ".join(said),
+                                     at=board.pads[by_net[net][0]].at, measured=length, limit=PAIR_UNCOUPLED_MM))
+            skew = abs(stretch[pos][0] - stretch[neg][0])
+            if skew > PAIR_SKEW_MM:
+                gate.add(Finding("board", (part, pos, neg), f"the pair's fan-out at {part} is not symmetric: "
+                                 f"{stretch[pos][0]:.2f} and {stretch[neg][0]:.2f} mm uncoupled",
+                                 at=board.pads[by_net[pos][0]].at, measured=skew, limit=PAIR_SKEW_MM))
+    gate.numbers.update(pairs=len(dict.fromkeys(pairs)), in_pair_parts=judged)
+    return gate.close()
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, refill: bool = False,
@@ -2824,4 +3080,5 @@ def run_board_gates(
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
+            jogs(layout), refdes(board), pair_fanout(layout),
             netlist(board, schematic, rules), native(saved, native_folder)]

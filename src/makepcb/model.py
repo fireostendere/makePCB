@@ -12,7 +12,7 @@ Status = Literal["PASS", "FAIL", "REMARK", "NOT_RUN"]
 # from working or from being made, and a finding of theirs stops the stage.
 REMARK_GATES = frozenset({
     "SCH-CROSSING", "SCH-CLEARANCE", "SCH-TEXT", "SCH-LABEL-OWNER", "SCH-POWER-UP",
-    "SCH-LOCAL", "SCH-PAGE", "PCB-ANGLES", "PCB-SILK",
+    "SCH-LOCAL", "SCH-PAGE", "PCB-SILK",
 })
 
 

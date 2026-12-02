@@ -210,7 +210,7 @@ def _board_project(tmp_path: Path, board_source: Path | None = None) -> Path:
 def test_board_stage_passes_a_board_that_passes_every_gate(tmp_path, capsys) -> None:
     assert quality_gate.main([str(_board_project(tmp_path))]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS    PCB-") == 24 and "board gates passed" in out
+    assert out.count("PASS    PCB-") == 27 and "board gates passed" in out
     assert "Pending: gate 1 (Electrical checks)" in out
 
 
@@ -220,19 +220,20 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "BLOCKED" and report["stage"] == "board"
     assert {gate["id"]: gate["status"] for gate in report["design_gates"]} == {
-        "PCB-UNROUTED": "PASS", "PCB-ANGLES": "REMARK", "PCB-WIDTH": "FAIL", "PCB-VIAS": "PASS",
+        "PCB-UNROUTED": "PASS", "PCB-ANGLES": "FAIL", "PCB-WIDTH": "FAIL", "PCB-VIAS": "PASS",
         "PCB-POUR": "PASS", "PCB-STITCH": "PASS", "PCB-SILK": "REMARK", "PCB-DIFFPAIR": "FAIL", "PCB-REFPLANE": "PASS",
         "PCB-CLEARANCE": "PASS", "PCB-FAB": "PASS", "PCB-FABLIMITS": "FAIL", "PCB-LANDPATTERN": "FAIL",
         "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
         "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-PIN1": "REMARK", "PCB-POUREDGE": "PASS",
-        "PCB-VIAJOINT": "FAIL", "PCB-NETLIST": "PASS",
+        "PCB-VIAJOINT": "FAIL", "PCB-JOGS": "FAIL", "PCB-REFDES": "FAIL", "PCB-PAIRFANOUT": "PASS",
+        "PCB-NETLIST": "PASS",
         "PCB-NATIVE": "FAIL",
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],
             counts["PCB-DIFFPAIR"]) == (10, 2, 21, 1)   # SILK: 3 of them footprint outlines
-    assert any(item.startswith("PCB-ANGLES REMARK: 10 finding(s), first: ")
-               for item in report["remarks"])
+    assert any(item.startswith("PCB-ANGLES FAIL: 10 finding(s), first: ")   # blocking since 2026-12-02
+               for item in report["blocked"])
     assert any(item.startswith("PCB-WIDTH FAIL: 2 finding(s), first: ")
                for item in report["blocked"])
     # The handoff names a native folder that does not exist: that is a failure, not a skip.

@@ -17,7 +17,7 @@ def test_routing_gates_measure_real_arcs():
     item = trace("USB_D+")
     item.update(type="arc", end={"x_mm": 2, "y_mm": 0}, mid={"x_mm": 1, "y_mm": 1})
     angles, width, pairs = routing.check({"tracks": [item, trace()]}, {"USB_D-"})
-    assert (angles.status, width.status, pairs.status) == ("REMARK", "FAIL", "FAIL")
+    assert (angles.status, width.status, pairs.status) == ("FAIL", "FAIL", "FAIL")
     assert pairs.numbers["lengths_mm"]["USB_D+ / USB_D-"] == [round(math.pi, 3), 0]
 
 
@@ -57,7 +57,7 @@ def test_easyeda_native_failure_and_partial_connectivity():
                                    "connectivity": {"shorts": [], "unroutedConnections": 1}}})
     gates = asyncio.run(live.check_session(session))
     assert {g.id: g.status for g in gates} == {
-        "PCB-ANGLES": "REMARK", "ROUTE-MIN-WIDTH": "FAIL", "PCB-DIFFPAIR": "PASS",
+        "PCB-ANGLES": "FAIL", "ROUTE-MIN-WIDTH": "FAIL", "PCB-DIFFPAIR": "PASS",
         "EASYEDA-DRC": "NOT_RUN", "EASYEDA-CONNECTIVITY": "FAIL"}
     assert session.called == [("pcb_read", {"tracks": True, "pads": True}), ("pcb_drc", {})]
 

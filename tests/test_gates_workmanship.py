@@ -408,6 +408,76 @@ def test_a_trace_ends_on_a_via_s_centre(tmp_path: Path) -> None:
     assert tee.status == "PASS" and tee.numbers["joints"] == 2
 
 
+# ------------------------------------------------------------------------- PCB-ANGLES, PCB-JOGS
+
+
+def test_a_trace_off_the_grid_fails_and_a_rounding_stub_does_not(tmp_path: Path) -> None:
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (12.0, 10.3, 0, 0.25), (13, 10, 0, 0.25)])   # a few degrees off
+    assert gate(pcb.write(tmp_path), "PCB-ANGLES").status == "FAIL"
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (12.96, 10, 0, 0.25), (13, 10.02, 0, 0.25)])   # a 0.045 mm stub
+    assert gate(pcb.write(tmp_path), "PCB-ANGLES").status == "PASS"
+
+
+def test_a_zigzag_fails_and_a_detour_is_a_remark(tmp_path: Path) -> None:
+    assert gate(base_board().write(tmp_path), "PCB-JOGS").status == "PASS"
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (10, 10, 0, 0.25), (10.3, 10.3, 0, 0.25), (11.7, 10.3, 0, 0.25),
+                      (12, 10, 0, 0.25), (13, 10, 0, 0.25)])
+    result = gate(pcb.write(tmp_path), "PCB-JOGS")
+    assert result.status == "FAIL" and result.numbers["zigzags"] == 2
+    assert "two bends that cancel over a 0.30 mm offset" in text(result)
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (9, 15, 0, 0.25), (13, 15, 0, 0.25), (13, 10, 0, 0.25)])
+    result = gate(pcb.write(tmp_path), "PCB-JOGS")
+    assert result.status == "REMARK" and "detour (a remark): 14.0 mm routed" in text(result)
+
+
+# ------------------------------------------------------------------------- PCB-REFDES
+
+
+def test_every_refdes_is_on_its_silk_readable_and_clear_of_pads(tmp_path: Path) -> None:
+    assert gate(base_board().write(tmp_path), "PCB-REFDES").status == "PASS"
+    assert "0.56 mm high" in text(gate(base_board(font=2.0).write(tmp_path), "PCB-REFDES"))
+    on_pad = gate(base_board(r1_silk=(0.0, 0.0)).write(tmp_path), "PCB-REFDES")
+    assert on_pad.status == "FAIL" and "on R1 pad 1" in text(on_pad)
+    pcb = base_board()
+    pcb.comp("R3", "Chip", (10, 16), {1: "A", 2: "B"}, silk=None)
+    result = gate(pcb.write(tmp_path), "PCB-REFDES")
+    assert [f.objects for f in result.findings] == [("R3",)]
+    assert "RefDes is not on the silk of its side" in text(result)
+
+
+# ------------------------------------------------------------------------- PCB-PAIRFANOUT
+
+
+def fanout(tmp_path: Path, pattern: str, dp: list[tuple], dm: list[tuple]) -> GateResult:
+    pcb = Pcb()
+    pcb.comp("D1", pattern, (10, 10), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    for net, lines in (("USB_DP", dp), ("USB_DM", dm)):
+        for points in lines:
+            pcb.trace(net, points)
+    return gate(pcb.write(tmp_path), "PCB-PAIRFANOUT")
+
+
+def test_a_pair_straight_through_a_part_at_its_pitch_passes(tmp_path: Path) -> None:
+    result = fanout(tmp_path, "Pair", [[(9.75, 3), (9.75, 10, 0, 0.2)], [(9.75, 10), (9.75, 17, 0, 0.2)]],
+                    [[(10.25, 3), (10.25, 10, 0, 0.2)], [(10.25, 10), (10.25, 17, 0, 0.2)]])
+    assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
+
+
+def test_a_pair_spread_to_wide_pads_fails(tmp_path: Path) -> None:
+    def line(x: float, pad: float) -> list[list[tuple]]:
+        return [[(x, 3), (x, 8, 0, 0.2), (pad, 8 + abs(x - pad), 0, 0.2), (pad, 10, 0, 0.2)],
+                [(pad, 10), (pad, 12 - abs(x - pad), 0, 0.2), (x, 12, 0, 0.2), (x, 17, 0, 0.2)]]
+
+    result = fanout(tmp_path, "Chip", line(9.75, 9.0), line(10.25, 11.0))
+    assert result.status == "FAIL"
+    assert sorted(f.objects for f in result.findings) == [("D1", "USB_DM"), ("D1", "USB_DP")]
+    assert all("mm uncoupled" in f.message and f.measured > 1.0 for f in result.findings)
+
+
 # ------------------------------------------------------------------------- PCB-WIDTH
 
 

@@ -107,6 +107,18 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   does not join without it (a dead end, a piece from a pad back to it, a second path), no trace tip
   past the pad it ends on, no via that one trace reaches and that joins no plane or other layer.
   PCB-APPENDIX.
+- **Every trace runs at 0, 45 or 90 degrees, and it is a FAIL** (PCB-ANGLES). Decided 2026-12-02 by the
+  owner, reversing the 2026-11-28 decision that angles are only a remark: an off-grid trace is
+  workmanship left undone ("тебе впадлу двигать было"). Only stubs under 0.05 mm (rounding at a
+  pad's neck) are let through.
+- **No needless bends**: no zigzag of two bends that cancel over less than 0.5 mm; a trace more than
+  twice its shortest 0/45/90 path is looked at (a remark). PCB-JOGS.
+- **A pair passes a part in it straight and symmetric**: at an ESD array or series part the two lines
+  leave the pair for at most 1 mm each, alike to 0.1 mm, with one 45 degree jog per side and no
+  sharper turn (TI SPRAAR7J 3.3, 3.10, 3.11, 3.13: choose parts that allow flow-through routing).
+  PCB-PAIRFANOUT.
+- **Every RefDes is on the silk of its side**, readable and clear of pads; a RefDes kept only on the
+  assembly layer prints over the pads. PCB-REFDES.
 - **Stitching vias and traces stand wholly inside their pour or wholly outside it; nothing bites the
   pour's edge or a keep-out.** A via of the pour's net keeps its ring 0.05 mm inside the poured copper
   or stands clear of it; a trace of that net does not run along the pour's edge half out of it; no
