@@ -1,0 +1,72 @@
+"""Cleanup: runs laid again as 0/45/90 segments, square pad entries, nothing blocking made worse."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from makepcb.board_gates import run_board_gates
+from makepcb.board_reader import read_board
+from makepcb.cleanup import apply, clean, direction
+from makepcb.synthetic import Pcb
+
+
+def _gates(board) -> dict[str, tuple[str, int]]:
+    return {g.id: (g.status, len(g.findings)) for g in run_board_gates(board, refill=True)}
+
+
+def _two_parts(pcb: Pcb) -> None:
+    pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)    # SIG pad at (5, 4)
+    pcb.comp("R2", "Chip", (13, 12), {1: "SIG", 2: "B"}, silk=None)  # SIG pad at (12, 12)
+
+
+def test_a_staircase_becomes_straight_and_diagonal_runs(tmp_path: Path) -> None:
+    pcb = Pcb()
+    _two_parts(pcb)
+    steps = [(5, 4)] + [(5 + k + dx, 4 + k + dy, 0, 0.25) for k in range(7) for dx, dy in ((1, 0), (1, 1))][:-1]
+    steps.append((12, 12, 0, 0.25))
+    pcb.trace("SIG", steps)
+    board = read_board(pcb.write(tmp_path))
+    edits = clean(board)
+    assert len(edits) == 1
+    new = [tuple(p) for p in edits[0]["new"]]
+    assert all(direction(a, b) is not None for a, b in zip(new, new[1:]))
+    assert len(new) <= 4                       # a straight, a diagonal and the entry, not 14 steps
+    after = _gates(apply(board, edits))
+    for gate in ("PCB-ANGLES", "PCB-JOGS", "PCB-UNROUTED", "PCB-STUB", "PCB-CLEARANCE", "PCB-FABLIMITS"):
+        assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_a_trace_into_a_pad_corner_enters_square_and_ends_at_the_centre(tmp_path: Path) -> None:
+    pcb = Pcb()
+    _two_parts(pcb)
+    # into R1's SIG pad over its corner, ending off its centre
+    pcb.trace("SIG", [(5.3, 4.3), (9, 8, 0, 0.25), (12, 8, 0, 0.25), (12, 11.8, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    assert _gates(board)["PCB-PADENTRY"][0] == "FAIL"
+    edits = clean(board)
+    after = apply(board, edits)
+    gates = _gates(after)
+    assert gates["PCB-PADENTRY"][0] == "PASS" and gates["PCB-UNROUTED"][0] == "PASS"
+    ends = {tuple(round(v, 3) for v in p) for e in edits for p in (e["new"][0], e["new"][-1])}
+    assert (5.0, 4.0) in ends                   # the pad's centre
+
+
+def test_frozen_copper_stays_as_it_is(tmp_path: Path) -> None:
+    pcb = Pcb()
+    _two_parts(pcb)
+    pcb.trace("SIG", [(5, 4), (6, 4, 0, 0.25), (6, 5, 0, 0.25), (12, 11, 0, 0.25), (12, 12, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    assert clean(board)                         # there is something to clean ...
+    assert clean(board, frozen=board) == []     # ... but not in copper someone else laid
+
+
+def test_a_run_keeps_the_fab_gap_to_another_net(tmp_path: Path) -> None:
+    """The shortcut across would pass 0.05 mm from net C's trace: the cleaned run goes round or stays."""
+    pcb = Pcb()
+    _two_parts(pcb)
+    pcb.trace("SIG", [(5, 4), (5, 9, 0, 0.25), (12, 9, 0, 0.25), (12, 12, 0, 0.25)])
+    pcb.trace("C", [(6, 4), (11, 8.6, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    after = _gates(apply(board, clean(board)))
+    assert after["PCB-CLEARANCE"][0] == "PASS" and after["PCB-FABLIMITS"][0] == "PASS"
+    assert after["PCB-UNROUTED"] == _gates(board)["PCB-UNROUTED"]

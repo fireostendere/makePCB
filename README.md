@@ -117,3 +117,22 @@ mycad = "mycad.adapter:run"
 ```
 
 Implement `run(path: Path, *, native: Path | None, rules: Path | None, schematic: Path | None) -> list[GateResult]`. Return a nonempty list of closed `makepcb.GateResult` objects and mark unavailable checks `NOT_RUN`. Install the distribution in the harness environment and select it through `makepcb --adapter mycad design.file` or the MCP tool's `adapter` argument. The adapter can reuse its CAD driver's reader and return findings in the same report format.
+
+### Clean routed copper
+
+`python -m makepcb.cleanup board --out edits.json [--frozen other-board] [--box x0,y0,x1,y1] [--rules rules.json]`
+lays each run of trace again as 0/45/90 degree segments with few bends: square into pads and ending at their
+centres, into vias at their centres, every segment within the fab's limits (`fab` in the rules file, JLCPCB's by
+default). It reads the board through makePCB's board model and writes CAD-neutral edits; a CAD adapter applies them
+to its own file (for DipTrace, the DipTrace MCP server). Before it writes, it applies them to the model, runs the
+gates and drops every edit that makes a blocking finding the board did not have; it prints the workmanship gates
+before and after. `--frozen` names a board whose copper is not to be moved (someone else's routing).
+
+```json
+{"schema": "makepcb.edits.v1", "board": "board.dipxml",
+ "edits": [{"net": "SIG", "layer": "Top", "width": 0.25,
+            "old": [[5.3, 4.3], [9, 8], [12, 8]], "new": [[5, 4], [5.75, 4], [9.75, 8], [12, 8]]}]}
+```
+
+An edit replaces the run of segments through `old` (net, layer, points in order) with segments through `new`;
+the two share their ends unless an end moves onto the centre of the pad or via it lies on.

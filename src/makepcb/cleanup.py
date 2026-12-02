@@ -1,0 +1,500 @@
+"""Clean routed copper, for any CAD makePCB reads: a run of trace is laid again as the cheapest chain of 0, 45 and
+90 degree segments through its own old points, few bends, no turn sharper than 90 degrees. A run that ends on a pad
+enters it square to an edge and ends at its centre; one that ends in a via's ring off its centre ends at the centre,
+its last bend outside the ring (PCB-ANGLES, PCB-JOGS, PCB-PADENTRY, PCB-VIAJOINT). Every new segment keeps the fab's
+limits to other nets' copper, pads, holes and the board edge (PCB-FABLIMITS); a run with nothing better keeps its old
+geometry.
+
+A run is a chain of one net's segments on one layer whose inner points no other copper of the net meets: it ends where
+the chain branches, at a via, at a pad, or where the trace ends. Runs left alone: differential pairs (their geometry is
+matched), runs other copper of the net touches between their points, and runs with a segment of a frozen board (the
+copper someone else laid, which a tool may not move).
+
+The result is a list of edits, CAD-neutral: per run its net, layer, width, old points and new points
+(SCHEMA). A CAD adapter applies them to its own file; `apply` applies them to the board model, so the gates judge
+the cleaned board before any CAD sees it.
+
+    python -m makepcb.cleanup <board> --out edits.json [--frozen <board>] [--box x0,y0,x1,y1] [--rules <json>]
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import heapq
+import json
+import math
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data, run_board_gates
+from .board_reader import Board, Pad, Segment, read_board
+from .geom import Grid, Point, Shape, distance
+
+SCHEMA = "makepcb.edits.v1"
+BEND = 0.4           # mm of length one bend is worth avoiding
+BEND90 = 0.2         # a right-angle bend costs this much more than a 45 degree one
+OLD = 5.0            # an old segment off the 0/45/90 directions, kept only when nothing else fits
+REACH = 14           # a new connection skips at most this many old points
+MARGIN = 0.003       # over each limit: CAD files round coordinates to 0.1 um or coarser
+DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+WORKMANSHIP = ("PCB-ANGLES", "PCB-JOGS", "PCB-PADENTRY", "PCB-VIAJOINT", "PCB-APPENDIX", "PCB-STUB",
+               "PCB-UNROUTED", "PCB-CLEARANCE", "PCB-FABLIMITS")
+
+
+def _key(p: Point) -> tuple[float, float]:
+    return round(p[0], 4), round(p[1], 4)
+
+
+def direction(a: Point, b: Point) -> int | None:
+    """Index into DIRS of the direction a->b when it is 0, 45 or 90 degrees, else None."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return None
+    for k, (ux, uy) in enumerate(DIRS):
+        n = math.hypot(ux, uy)
+        if abs(dx / length - ux / n) < 1e-4 and abs(dy / length - uy / n) < 1e-4:
+            return k
+    return None
+
+
+def turn(d0: int | None, d1: int | None) -> int:
+    """The bend between two directions in 45 degree steps: 0 straight on, 2 a right angle, 4 back."""
+    if d0 is None or d1 is None:
+        return 0
+    t = abs(d0 - d1) % 8
+    return min(t, 8 - t)
+
+
+def links(a: Point, b: Point) -> list[list[Point]]:
+    """The 0/45/90 ways from a to b: straight when it is one already, else two segments either way round."""
+    if direction(a, b) is not None:
+        return [[a, b]]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    sx, sy = math.copysign(1, dx), math.copysign(1, dy)
+    d = min(abs(dx), abs(dy))
+    if abs(dx) > abs(dy):
+        bends = [(b[0] - sx * d, a[1]), (a[0] + sx * d, b[1])]
+    else:
+        bends = [(a[0], b[1] - sy * d), (b[0], a[1] + sy * d)]
+    return [[a, (round(x, 4), round(y, 4)), b] for x, y in bends]
+
+
+def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
+    """(outside point E, direction of E -> centre) for each way a trace of this width enters the pad square to an
+    edge: a polygon's edges at least the trace wide, an oval's round ends and sides, a round pad's eight radii."""
+    shape, c = pad.shape, pad.at
+    pts = list(shape.points)
+    found: list[tuple[Point, int]] = []
+
+    def add(ux: float, uy: float, reach: float) -> None:
+        e = (round(c[0] + ux * reach, 4), round(c[1] + uy * reach, 4))
+        d = direction(e, c)
+        if d is not None:
+            found.append((e, d))
+
+    if shape.filled and len(pts) > 2:
+        for k in range(len(pts)):
+            a, b = pts[k], pts[(k + 1) % len(pts)]
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(ex, ey)
+            if length < width + 0.02:
+                continue
+            nx, ny = ey / length, -ex / length
+            if ((a[0] + b[0]) / 2 - c[0]) * nx + ((a[1] + b[1]) / 2 - c[1]) * ny < 0:
+                nx, ny = -nx, -ny
+            add(nx, ny, abs((a[0] - c[0]) * nx + (a[1] - c[1]) * ny) + shape.radius + width / 2 + 0.03)
+    elif len(pts) == 2:
+        ax, ay = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+        half = math.hypot(ax, ay) / 2
+        ux, uy = ax / (2 * half), ay / (2 * half)
+        for (vx, vy), along in (((ux, uy), half), ((-ux, -uy), half), ((-uy, ux), 0.0), ((uy, -ux), 0.0)):
+            add(vx, vy, along + shape.radius + width / 2 + 0.03)
+    else:
+        for dx, dy in DIRS:
+            n = math.hypot(dx, dy)
+            add(dx / n, dy / n, shape.radius + width / 2 + 0.03)
+    return found
+
+
+class FabSpace:
+    """Other nets' copper, pads and holes and the board edge, against which a new segment keeps the fab's limits."""
+
+    def __init__(self, board: Board, spec: dict[str, Any]) -> None:
+        multi = len(board.layers) > 2
+        value = lambda key, default: _fab_value(spec, key, multi) or default  # noqa: E731
+        self.space = value("space_mm", 0.1)
+        self.pad_trace = value("pad_to_trace_mm", self.space)
+        self.hole_trace = {"via": value("via_hole_to_trace_mm", self.space),
+                           "pth": value("pth_hole_to_trace_mm", self.space),
+                           "npth": value("npth_hole_to_trace_mm", self.space)}
+        self.edge = value("copper_to_edge_mm", 0.2)
+        self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
+        self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
+        layers = list(board.layers) or sorted({s.layer for s in board.segments})
+        for p in board.pads:
+            if p.via and not p.drilled:
+                continue
+            kind = "via" if p.via else "pth" if p.hole > 0 else "smd"
+            for layer in (layers if p.layers is None else p.layers):
+                self.add(layer, p.shape, p.net, kind)
+        for s in board.segments:
+            self.add(s.layer, s.shape, s.net, "trace")
+        self.holes: list[tuple[Point, float, str, str | None]] = [
+            (p.at, p.hole / 2, "via" if p.via else "pth", p.net) for p in board.pads
+            if p.hole > 0 and (p.drilled or not p.via)]
+        plated = [h[0] for h in self.holes]
+        self.holes += [(at, d / 2, "npth", None) for at, d, _owner in board.holes
+                       if not any(math.dist(at, q) < 1e-3 for q in plated)]
+        self.hole_grid = Grid(1.0)
+        for at, r, _k, _n in self.holes:
+            self.hole_grid.add((at[0] - r, at[1] - r, at[0] + r, at[1] + r))
+        self.edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
+
+    def add(self, layer: int, shape: Shape, net: str | None, kind: str) -> None:
+        self.items[layer].append((shape, net, kind))
+        self.grid[layer].add(shape.box)
+
+    def segment_ok(self, seg: Shape, layer: int, net: str) -> bool:
+        for j in self.grid[layer].near(seg.box, 0.5):
+            shape, n, kind = self.items[layer][j]
+            if n == net:
+                continue
+            need = self.pad_trace if kind in ("smd", "pth") else self.space
+            if distance(seg, shape) < need + MARGIN:
+                return False
+        for j in self.hole_grid.near(seg.box, 0.5):
+            at, r, kind, n = self.holes[j]
+            if n is not None and n == net:
+                continue
+            if distance(seg, Shape((at,), r)) < self.hole_trace[kind] + MARGIN:
+                return False
+        x0, y0, x1, y1 = seg.box
+        return all(distance(seg, Shape((a, b))) >= self.edge + MARGIN for a, b in self.edges
+                   if not (max(a[0], b[0]) < x0 - 1 or min(a[0], b[0]) > x1 + 1
+                           or max(a[1], b[1]) < y0 - 1 or min(a[1], b[1]) > y1 + 1))
+
+
+@dataclasses.dataclass
+class Run:
+    net: str
+    layer: int
+    width: float
+    points: list[Point]
+    trace: int
+    start_free: bool   # no other copper of the net shares this end: a trace end
+    end_free: bool
+
+
+def runs(board: Board) -> tuple[list[Run], set[tuple[str, int, tuple[float, float]]]]:
+    """The board's runs, and the points (net, layer, point) where a run may not be cut: branchings and vias."""
+    ends: dict[tuple[str, int, tuple[float, float]], list[int]] = defaultdict(list)
+    # every segment end of a net on any layer, zero-length ones too (a layer change some CADs draw as one): an end
+    # is a trace's free end only when nothing else of its net ends there
+    anywhere: dict[tuple[str, tuple[float, float]], int] = defaultdict(int)
+    for k, s in enumerate(board.segments):
+        anywhere[(s.net, _key(s.a))] += 1
+        anywhere[(s.net, _key(s.b))] += 1
+        if s.arc or math.dist(s.a, s.b) < 1e-6:
+            continue
+        ends[(s.net, s.layer, _key(s.a))].append(k)
+        ends[(s.net, s.layer, _key(s.b))].append(k)
+    vias = {(p.net, _key(p.at)) for p in board.pads if p.via and p.drilled}
+    # a run stays inside one trace: where two traces meet, each is the CAD's own object
+    stop = {node for node, segs in ends.items() if len(segs) != 2 or (node[0], node[2]) in vias
+            or board.segments[segs[0]].trace != board.segments[segs[1]].trace}
+    for p in board.pads:            # a run stops at the centre of a pad it passes
+        if not p.via and p.net:
+            for layer in (sorted({s.layer for s in board.segments}) if p.layers is None else p.layers):
+                if (p.net, layer, _key(p.at)) in ends:
+                    stop.add((p.net, layer, _key(p.at)))
+    seen: set[int] = set()
+    out = []
+    for start, segs in ends.items():
+        if start not in stop:
+            continue
+        for k0 in segs:
+            if k0 in seen:
+                continue
+            s = board.segments[k0]
+            pts = [start[2]]
+            k, node = k0, start
+            while True:
+                seen.add(k)
+                seg = board.segments[k]
+                nxt = _key(seg.b) if _key(seg.a) == node[2] else _key(seg.a)
+                pts.append(nxt)
+                node = (seg.net, seg.layer, nxt)
+                if node in stop:
+                    break
+                k = next(j for j in ends[node] if j != k)
+                if k in seen or board.segments[k].width != s.width:
+                    k = -1
+                    break
+            if k == -1:
+                continue
+            out.append(Run(s.net, s.layer, s.width, pts, s.trace,
+                           anywhere[(s.net, start[2])] == 1, anywhere[(s.net, node[2])] == 1))
+    return out, stop
+
+
+def _terminal(p: Point, free: bool, run: Run, pads: list[Pad]) -> Pad | None:
+    """The pad, or the via off whose centre the run ends, that this free end should end at the centre of."""
+    if not free:
+        return None
+    for q in pads:
+        if not q.on(run.layer) or distance(Shape((p,), 0.0), q.shape) > 0.0:
+            continue
+        if q.via and math.dist(p, q.at) < 1e-3:
+            return None
+        if not q.via or q.drilled:
+            return q
+    return None
+
+
+def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
+    """The run's new points, first and last included, or None to keep it as it is."""
+    w, layer, pts = run.width, run.layer, run.points
+    ts, tz = _terminal(pts[0], run.start_free, run, pads), _terminal(pts[-1], run.end_free, run, pads)
+    starts = [([pts[0]], pts[0], None)] if ts is None else \
+        [([ts.at, e], e, direction(ts.at, e)) for e, _d in entries(ts, w)]
+    stops = [([pts[-1]], pts[-1], None)] if tz is None else [([e, tz.at], e, d) for e, d in entries(tz, w)]
+    if not starts or not stops:
+        return None
+    ends_shapes = [q.shape for q in (ts, tz) if q is not None]
+    cache: dict[tuple[Point, Point], bool] = {}
+
+    def clear(a: Point, c: Point) -> bool:
+        if (a, c) not in cache:
+            ok = space.segment_ok(Shape((a, c), w / 2), layer, run.net)
+            # the centre line keeps off the pads it ends on: it goes in only by the entry
+            cache[(a, c)] = ok and all(distance(Shape((a, c)), s) > 1e-4 for s in ends_shapes)
+        return cache[(a, c)]
+
+    inner = pts[1:-1]
+    last = len(inner) + 1
+    nodes = [("s", k) for k in range(len(starts))] + [("i", k) for k in range(len(inner))] + \
+        [("z", k) for k in range(len(stops))]
+
+    def pos(n: tuple[str, int]) -> Point:
+        kind, k = n
+        return starts[k][1] if kind == "s" else inner[k] if kind == "i" else stops[k][1]
+
+    def order(n: tuple[str, int]) -> int:
+        kind, k = n
+        return 0 if kind == "s" else k + 1 if kind == "i" else last
+
+    best: dict[Any, tuple[float, Any, list[Point]]] = {}
+    heap: list[tuple[float, int, Any]] = []
+    for k, (prefix, _e, d) in enumerate(starts):
+        state = (("s", k), d)
+        best[state] = (0.0, None, prefix)
+        heap.append((0.0, k, state))
+    heapq.heapify(heap)
+    seq, done = len(heap), None
+    while heap:
+        cost, _, state = heapq.heappop(heap)
+        if cost > best[state][0] + 1e-9:
+            continue
+        node, d_in = state
+        if node[0] == "z":
+            done = state
+            break
+        a = pos(node)
+        for nxt in nodes:
+            gap = order(nxt) - order(node)
+            if gap <= 0 or gap > REACH + 1:
+                continue
+            c = pos(nxt)
+            ways = links(a, c)
+            if gap == 1 and (node[0] != "s" or ts is None) and (nxt[0] != "z" or tz is None):
+                ways = ways + [[a, c]]          # the old segment itself, as a last resort
+            for way in ways:
+                dirs = [direction(p, q) for p, q in zip(way, way[1:])]
+                straight = all(x is not None for x in dirs)
+                bends = [turn(d_in, dirs[0])] + [turn(x, y) for x, y in zip(dirs, dirs[1:])]
+                if nxt[0] == "z":
+                    bends.append(turn(dirs[-1], stops[nxt[1]][2]))
+                if straight and any(t > 2 for t in bends):
+                    continue                      # no acute angle
+                if not all(clear(p, q) for p, q in zip(way, way[1:])):
+                    continue
+                ncost = cost + sum(math.dist(p, q) for p, q in zip(way, way[1:])) + \
+                    sum(BEND + (BEND90 if t == 2 else 0.0) for t in bends if t) + (0.0 if straight else OLD)
+                nstate = (nxt, dirs[-1] if straight else None)
+                if ncost < best.get(nstate, (math.inf,))[0] - 1e-9:
+                    best[nstate] = (ncost, state, way)
+                    seq += 1
+                    heapq.heappush(heap, (ncost, seq, nstate))
+    if done is None:
+        return None
+    chain = []
+    state = done
+    while state is not None:
+        _c, prev, way = best[state]
+        chain.append(way)
+        state = prev
+    out: list[Point] = []
+    for way in reversed(chain):
+        for p in way:
+            if not out or math.dist(out[-1], p) > 1e-6:
+                out.append(p)
+    out += stops[done[0][1]][0][1:]
+    simple = [out[0]]
+    for p in out[1:]:
+        if len(simple) >= 2 and direction(simple[-2], simple[-1]) is not None \
+                and direction(simple[-2], simple[-1]) == direction(simple[-1], p):
+            simple[-1] = p
+        else:
+            simple.append(p)
+    if len(simple) == len(pts) and all(math.dist(p, q) < 1e-4 for p, q in zip(simple, pts)):
+        return None
+    return simple
+
+
+def _segment_keys(board: Board) -> set[tuple[int, tuple[float, float], tuple[float, float]]]:
+    return {(s.layer, *sorted((_key(s.a), _key(s.b)))) for s in board.segments}
+
+
+def clean(board: Board, *, frozen: Board | None = None, box: tuple[float, float, float, float] | None = None,
+          rules: Path | None = None) -> list[dict[str, Any]]:
+    """The edits that clean the board's runs (SCHEMA's "edits")."""
+    data = _rules_data(rules) if rules is not None else {}
+    spec = data.get("fab", JLCPCB_LIMITS)
+    space = FabSpace(board, spec if isinstance(spec, dict) else {})
+    keep = _segment_keys(frozen) if frozen is not None else set()
+    pairs = _pair_nets(board)
+    pads: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if p.net:
+            pads[p.net].append(p)
+    found, _stop = runs(board)
+    # points of the net another run or a via meets between a run's points: that run keeps its shape
+    touch: dict[tuple[str, int], list[Point]] = defaultdict(list)
+    for r in found:
+        touch[(r.net, r.layer)] += [r.points[0], r.points[-1]]
+    for p in board.pads:
+        if p.via and p.drilled and p.net:
+            for layer in {s.layer for s in board.segments}:
+                touch[(p.net, layer)].append(p.at)
+    edits = []
+    for r in found:
+        if r.net in pairs or len(r.points) < 2:
+            continue
+        if box is not None and not all(box[0] <= x <= box[2] and box[1] <= y <= box[3] for x, y in r.points):
+            continue
+        if any((r.layer, *sorted((_key(a), _key(b)))) in keep for a, b in zip(r.points, r.points[1:])):
+            continue
+        shapes = [Shape((a, b), r.width / 2) for a, b in zip(r.points, r.points[1:])]
+        ends = (r.points[0], r.points[-1])
+        if any(min(math.dist(q, e) for e in ends) > 1e-3 and any(distance(Shape((q,)), s) <= 0.0 for s in shapes)
+               for q in touch[(r.net, r.layer)]):
+            continue
+        new = clean_run(space, r, pads[r.net])
+        if new is None:
+            continue
+        for a, b in zip(new, new[1:]):
+            space.add(r.layer, Shape((a, b), r.width / 2), r.net, "trace")
+        edits.append({"net": r.net, "layer": board.layer_name(r.layer), "width": r.width,
+                      "old": [list(p) for p in r.points], "new": [list(p) for p in new]})
+    return verified(board, edits, rules)
+
+
+# what an edit must not make worse; PCB-POUR's stale fill is not among them: any edit leaves the file's saved
+# fill behind, and the CAD pours again before it saves
+BLOCKING = ("PCB-UNROUTED", "PCB-STUB", "PCB-VIAS", "PCB-CLEARANCE", "PCB-FABLIMITS", "PCB-THERMAL", "PCB-DIFFPAIR",
+            "PCB-REFPLANE", "PCB-VIAINPAD")
+
+
+def _blocking(board: Board, rules: Path | None) -> set[tuple[str, str]]:
+    found = set()
+    for gate in run_board_gates(board, rules=rules, refill=True):
+        if gate.id in BLOCKING:
+            found |= {(gate.id, f.line()) for f in gate.findings}
+    return found
+
+
+def verified(board: Board, edits: list[dict[str, Any]], rules: Path | None, rounds: int = 6) -> list[dict[str, Any]]:
+    """The edits less those that make a new blocking finding on the board: an edit within 1.5 mm of a finding the
+    board did not have goes back, and the gates run again (moved copper cuts pours, so one run's edit can cut
+    another net's tap off its plane)."""
+    base = _blocking(board, rules)
+    for _ in range(rounds):
+        new = [line for gid, line in _blocking(apply(board, edits), rules) - base]
+        if not new:
+            return edits
+        spots = [tuple(map(float, m.groups())) for line in new
+                 if (m := re.search(r" at \((-?[\d.]+), (-?[\d.]+)\)", line))]
+        near = lambda e: any(math.dist(tuple(p), q) < 1.5 for p in e["old"] + e["new"] for q in spots)  # noqa: E731
+        kept = [e for e in edits if not near(e)]
+        if len(kept) == len(edits):        # findings with no place given: give up the edits of their nets
+            nets = {e["net"] for e in edits if e["net"] in " ".join(new)}
+            kept = [e for e in edits if e["net"] not in nets]
+            if len(kept) == len(edits):
+                return []
+        edits = kept
+    return edits if not (_blocking(apply(board, edits), rules) - base) else []
+
+
+def apply(board: Board, edits: list[dict[str, Any]]) -> Board:
+    """The board with the edits made: each run's new segments where its old ones were, in the trace's own order
+    and direction (the gates read a trace's ends off its first and last segment)."""
+    by_name = {board.layer_name(layer): layer for layer in {s.layer for s in board.segments} | set(board.layers)}
+    segments = list(board.segments)
+    for edit in edits:
+        layer = by_name[edit["layer"]]
+        old = [tuple(p) for p in edit["old"]]
+        hit = []
+        for a, b in zip(old, old[1:]):   # one segment per old segment: a copy lying on it stays
+            want = (layer, *sorted((_key(a), _key(b))))
+            k = next((k for k, s in enumerate(segments) if k not in hit and s.net == edit["net"]
+                      and (s.layer, *sorted((_key(s.a), _key(s.b)))) == want), None)
+            if k is not None:
+                hit.append(k)
+        hit.sort()
+        if len(hit) != len(old) - 1:
+            raise ValueError(f"edit of {edit['net']} on {edit['layer']}: its old segments are not on the board")
+        first = segments[hit[0]]
+        new = [tuple(p) for p in edit["new"]]
+        if _key(first.a) != _key(old[0]):
+            new.reverse()             # the trace runs the other way round: its first segment starts at the run's end
+        added = [Segment(edit["net"], layer, edit["width"], a, b, first.trace) for a, b in zip(new, new[1:])]
+        keep = [s for k, s in enumerate(segments) if k not in set(hit)]
+        at = hit[0] - sum(1 for k in hit if k < hit[0])
+        segments = keep[:at] + added + keep[at:]
+    return dataclasses.replace(board, segments=segments)
+
+
+def _counts(results: list) -> dict[str, tuple[str, int]]:
+    return {g.id: (g.status, len(g.findings)) for g in results if g.id in WORKMANSHIP}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="makepcb.cleanup", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("board", type=Path)
+    parser.add_argument("--out", type=Path, required=True, help="the edits, JSON (" + SCHEMA + ")")
+    parser.add_argument("--frozen", type=Path, help="a board whose copper is not to be moved")
+    parser.add_argument("--box", help="x0,y0,x1,y1: only runs wholly inside")
+    parser.add_argument("--rules", type=Path, help="rules file; its 'fab' names the fab's limits")
+    args = parser.parse_args(argv)
+    board = read_board(args.board)
+    frozen = read_board(args.frozen) if args.frozen else None
+    box = tuple(map(float, args.box.split(","))) if args.box else None
+    edits = clean(board, frozen=frozen, box=box, rules=args.rules)  # type: ignore[arg-type]
+    args.out.write_text(json.dumps({"schema": SCHEMA, "board": str(args.board), "edits": edits}, indent=1))
+    before = _counts(run_board_gates(board, rules=args.rules, refill=True))
+    after = _counts(run_board_gates(apply(board, edits), rules=args.rules, refill=True))
+    print(f"{len(edits)} runs laid again -> {args.out}")
+    for gate in WORKMANSHIP:
+        if gate in before:
+            print(f"  {gate:15s} {before[gate][0]:6s} {before[gate][1]:4d} -> {after[gate][0]:6s} {after[gate][1]:4d}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
