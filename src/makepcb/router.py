@@ -36,9 +36,10 @@ from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board, Pad, read_board
 from .pour_fill import refill
 from .cleanup import SCHEMA, WORKMANSHIP, FabSpace, Run, _counts, _key, apply, clean_run, drc_space, entries
-from .geom import Shape, distance
+from .geom import Point, Shape, distance
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
+KEEP_OFF = 0.8       # mm round the entries of a pad the fan-out found no place for: no other pad's via goes there
 MARGIN = 0.005       # over every limit on the grid: a straight move between two cell centres comes at most
                      # 0.002 mm closer to a corner than either end (0.05 mm grid); the cleanup checks exact
 
@@ -207,18 +208,16 @@ class Map:
             self._field(self.holes, Shape((p,), via_drill / 2))
 
     def guard(self, board: Board, guard: PairGuard, space: float) -> None:
-        """Cells closed to every net but the pairs' own (see PairGuard)."""
-        from .board_gates import _pair_nets
-        pairs = _pair_nets(board)
+        """Cells closed to every net but the pairs' own (see PairGuard). `vblocks`: the via cells by the nets a
+        via of which is let in there (it cuts no gap in the pair's reference plane: the plane is its own net's)."""
         self.blocked = np.zeros((len(self.layers), self.ny, self.nx), bool)
         self.vblock = np.zeros((self.ny, self.nx), bool)
+        self.vblocks: dict[frozenset[str], np.ndarray] = {}
         stack = self.layers
         relaxed = lambda pts: any(all(b[0] <= x <= b[2] and b[1] <= y <= b[3] for x, y in pts)  # noqa: E731
                                   for b in guard.relax)
-        items = [(s.shape, s.layer) for s in board.segments if s.net in pairs and s.layer in self.li] + \
-            [(p.shape, None) for p in board.pads if p.via and p.drilled and p.net in pairs]
-        for shape, layer in items:
-            if relaxed(shape.points):
+        for shape, layer, own in pair_copper(board):
+            if relaxed(shape.points) or (layer is not None and layer not in self.li):
                 continue
             i0, i1, j0, j1 = self._window(shape.box, 1.0)
             if i0 > i1 or j0 > j1:
@@ -232,10 +231,49 @@ class Map:
                     plane = self.li[stack[1] if k == 0 else stack[-2]]
                     self.blocked[plane, i0:i1 + 1, j0:j1 + 1] |= d < guard.under
             self.vblock[i0:i1 + 1, j0:j1 + 1] |= d < guard.via
+            if own not in self.vblocks:
+                self.vblocks[own] = np.zeros((self.ny, self.nx), bool)
+            self.vblocks[own][i0:i1 + 1, j0:j1 + 1] |= d < guard.via
+
+    def vblock_for(self, net: str) -> np.ndarray:
+        """Via cells closed to this net by the pairs' guard."""
+        out = np.zeros((self.ny, self.nx), bool)
+        for own, mask in self.vblocks.items():
+            if net not in own:
+                out |= mask
+        return out
 
     def foreign(self, net: str) -> np.ndarray:
         k = self.ids.get(net, -999999)
         return np.where(self.n1 == k, self.d2, self.d1)
+
+
+def pair_copper(board: Board) -> list[tuple[Shape, int | None, frozenset[str]]]:
+    """Differential pair copper the router guards: (shape, layer or None for a via, the nets whose via may stand
+    by it at the fab's gap alone). A via cuts a gap in every plane of another net; next to a pair's trace on an
+    outer layer that gap would open its reference plane (PCB-REFPLANE), unless the plane there is the via's own
+    net: a ground via beside a pair over the ground plane cuts nothing."""
+    from .board_gates import _pair_nets
+    from .geom import point_in_polygon, polygon_area
+    pairs = _pair_nets(board)
+    stack = list(board.layers)
+
+    def plane_net(layer: int, pts: tuple[Point, ...]) -> str | None:
+        over = [po for po in board.pours if po.layer == layer and po.poured and po.net
+                and all(point_in_polygon(q, po.outline) for q in pts)]
+        return min(over, key=lambda po: (po.priority, abs(polygon_area(po.outline)))).net if over else None
+
+    out: list[tuple[Shape, int | None, frozenset[str]]] = []
+    for sg in board.segments:
+        if sg.net not in pairs:
+            continue
+        own: frozenset[str] = frozenset()
+        if len(stack) > 2 and sg.layer in (stack[0], stack[-1]):
+            net = plane_net(stack[1] if sg.layer == stack[0] else stack[-2], (sg.a, sg.b))
+            own = frozenset({net}) if net else own
+        out.append((sg.shape, sg.layer, own))
+    out += [(p.shape, None, frozenset()) for p in board.pads if p.via and p.drilled and p.net in pairs]
+    return out
 
 
 def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, int, int]], goal: np.ndarray,
@@ -393,8 +431,9 @@ def _pour_goal(m: Map, filled: Board, net: str, tree: list, goal: np.ndarray, fr
             for x0, x1, island in spans:
                 if island not in mine:
                     continue
-                j0, j1 = max(0, int(math.ceil((x0 - m.x0) / m.res))), min(m.nx - 1, int((x1 - m.x0) / m.res))
-                goal[L, i, j0:j1 + 1] |= free[L, i, j0:j1 + 1]
+                j0, j1 = max(0, int(math.ceil((x0 - m.x0) / m.res))), min(m.nx - 1, int(math.floor((x1 - m.x0) / m.res)))
+                if j1 >= j0:           # a span wholly left of the window gives a negative end: no slice from the row's end
+                    goal[L, i, j0:j1 + 1] |= free[L, i, j0:j1 + 1]
 
 
 def _assemble(m: Map, cells: list[tuple[int, int, int]], pad_at: dict) -> tuple[list, list[int], list]:
@@ -455,8 +494,11 @@ def _clean(space: FabSpace, route: Route, pads: list[Pad]) -> Route:
 def route(board: Board, nets: list[str], box: tuple[float, float, float, float], *, rules: Path | None = None,
           policy: Policy | None = None, policies: dict[str, Policy] | None = None, rounds: int = 60,
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
-          log: Any = None, max_tries: int = 8, guard: PairGuard | None = None) -> tuple[list[Route], list[str]]:
-    """Routes joining the pieces of these nets inside the box, and the nets left in pieces."""
+          log: Any = None, max_tries: int = 8, guard: PairGuard | None = None,
+          patience: int = 120) -> tuple[list[Route], list[str]]:
+    """Routes joining the pieces of these nets inside the box, and the nets left in pieces. Nets that cannot all
+    fit take each other up in turn; after `patience` rounds without fewer nets waiting, the state with the fewest
+    is returned."""
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     spec = spec if isinstance(spec, dict) else {}
@@ -474,6 +516,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     from .board_gates import _thermal_pads
     thermal = [p for _name, p in _thermal_pads(board, data)]
     it = 0
+    best: tuple[int, int, dict[str, list[Route]]] = (len(queue) + 1, 0, {})   # nets waiting, round, routes
     hard: Map | None = None
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
     while it < rounds:
@@ -485,12 +528,20 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 break
             if log is not None:
                 log(f"pours cut: {list(queue)} back in")
+        if len(queue) < best[0]:
+            best = (len(queue), it, {n: list(rs) for n, rs in routed.items()})
+        elif it - best[1] > patience:
+            # the nets go on taking each other up: the state with the fewest waiting is the result
+            routed = defaultdict(list, best[2])
+            if log is not None:
+                log(f"no better than {best[0]} net(s) waiting since round {best[1]}: that state is kept")
+            break
         net = queue.popleft()
         it += 1
         pol = (policies or {}).get(net, base)
         # the board with every route of this run but this net's: the map it routes on
         others = [r for n2, rs in routed.items() if n2 != net for r in rs]
-        current = apply(board, [_edit(r, pol) for r in others]) if others else board
+        current = apply(board, [_edit(r, (policies or {}).get(r.net, base)) for r in others]) if others else board
         m = Map(current, box, spec)
         if hist is None:
             hist = np.zeros((len(m.layers), m.ny, m.nx), np.float32)
@@ -524,8 +575,9 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             if key not in guards:
                 hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
                                             guard.via + pol.via_pad / 2, guard.relax), hard.space)
-                guards[key] = (hard.blocked.copy(), hard.vblock.copy())
-            m.blocked, m.vblock = guards[key]
+                guards[key] = (hard.blocked.copy(), dict(hard.vblocks))
+            m.blocked, m.vblocks = guards[key]
+            m.vblock = m.vblock_for(net)
             free &= ~m.blocked
         mask = np.zeros_like(free)
         for L in allowed:
@@ -600,6 +652,9 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     if cells is not None:
                         break
                 if cells is None:      # no way in, or none through: a failure, not a skip
+                    ends = [pad_of[n] for n in g if n in pad_of]
+                    stuck.append(("no free entry at " if not start else "no way from ") + (", ".join(
+                        f"{p.owner}.{p.number} ({p.at[0]:.2f}, {p.at[1]:.2f})" for p in ends[:3]) or "a trace"))
                     return False, done
                 pts, lays, vias = _assemble(m, cells, {**start_pads, **tree_pads})
                 r = _clean(space, Route(net, w, pts, lays, vias), pads_of_net)
@@ -607,33 +662,53 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 m.add_route(net, r.points, r.layers, w, pol.via_pad, pol.via_drill, r.vias)  # its drills
                 for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
                     space.add(layer, Shape((a, b), w / 2), net, "trace")
+                # the tree grows by the route as the cleanup laid it: its grid cells may lie 1 mm from that copper
+                for (pa, pb), layer in zip(zip(r.points, r.points[1:]), r.layers):
+                    steps = max(1, int(math.dist(pa, pb) / m.res))
+                    for k in range(steps + 1):
+                        i, j = m.ij(pa[0] + (pb[0] - pa[0]) * k / steps, pa[1] + (pb[1] - pa[1]) * k / steps)
+                        if 0 <= i < m.ny and 0 <= j < m.nx:
+                            goal[m.li[layer], i, j] = True
+                for v in r.vias:
+                    i, j = m.ij(*v)
+                    if 0 <= i < m.ny and 0 <= j < m.nx:
+                        goal[allowed, i, j] = True
                 for c in cells:
-                    goal[c] = True
                     if occ is not None and occ[c]:     # a cell taken from another net: fought over
                         hist[c] += history
             return True, done
 
         pads_of_net = [p for p in current.pads if p.net == net]
+        stuck: list[str] = []
         ok, new_routes = attempt(False)
         if not ok and others:
             ok, new_routes = attempt(True)
         tries[net] += 1
-        routed[net] = new_routes if ok else routed.get(net, [])
-        if log is not None:
-            log(f"{it:4d} {net:16s} {'ok' if ok else 'FAIL'} {len(new_routes)} route(s), queue {len(queue)}")
+        routed[net] = new_routes if ok else []
         if not ok:
-            if tries[net] < max_tries:
+            if log is not None:
+                log(f"{it:4d} {net:16s} FAIL: {stuck[-1]}, queue {len(queue)}")
+            if tries[net] < max_tries and net not in queue:
                 queue.append(net)
             continue
+        took: list[str] = []
         # the routes this one crosses go back in the queue
         for n2 in list(routed):
             if n2 == net:
                 continue
-            if any(_crosses(r, r2, pol.via_pad / 2, m.space) for r in new_routes for r2 in routed[n2]):
+            hit = next((k for k, r2 in enumerate(routed[n2])
+                        if any(_crosses(r, r2, pol.via_pad / 2, m.space) for r in new_routes)), None)
+            if hit is not None:
+                # the whole net goes back: taking up only the route crossed, or pricing a net by how often it was
+                # taken up, both left this board's corner further from done (queue 12 and 22 against 2)
                 routed[n2] = []
-                if tries[n2] < max_tries:
+                took.append(n2)
+                if tries[n2] < max_tries and n2 not in queue:
                     queue.append(n2)
-    left = sorted(set(queue) | set(_in_pieces(board, routed, nets, box, base, policies, spec)))
+        if log is not None:
+            log(f"{it:4d} {net:16s} ok {len(new_routes)} route(s)" + (f", across {', '.join(took)}" if took else "")
+                + f", queue {len(queue)}")
+    left = sorted(set(_in_pieces(board, routed, nets, box, base, policies, spec)))
     return [r for rs in routed.values() for r in rs], left
 
 
@@ -641,11 +716,13 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
            policy: Policy | None = None, policies: dict[str, Policy] | None = None,
            guard: PairGuard | None = None, reach: float = 2.0) -> list[Route]:
     """Ground and supply pads into their planes before any signal is routed: for every SMD pad of these nets in the
-    window, a via as close as it fits on the line the pad is entered by, inside the net's poured copper on an
-    inner layer (another outer layer when it has none), and a straight stub to it. The via keeps the fab's gaps on every
-    layer, the solder mask web to every pad and the guard round differential pairs; the stub keeps the gaps on its
-    layer. Pads with no such place are left to the router."""
-    from .board_gates import _pair_nets
+    window with no trace on it yet, a straight stub into a pad of its net on its layer that holds vias (a thermal
+    pad), or else a via on a line the pad is entered by, or a short 45 degree leg off it, inside the net's poured
+    copper on an inner layer (another outer layer when it has none), and the stub to it. The via keeps the fab's
+    gaps on every layer, the solder mask web to every pad and the guard round differential pairs; the stub keeps the
+    gaps on its layer. The pad with the fewest places left takes its best one first, and a pad with a choice keeps
+    KEEP_OFF from the entries of the pads that have no place at all (the router needs the room there). Pads with no
+    place are left to the router."""
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     space = FabSpace(board, spec if isinstance(spec, dict) else {})
@@ -654,62 +731,186 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
     for pour in filled.pours:
         if pour.net in nets and pour.fill is not None and pour.poured:
             pours[pour.net].append(pour)
-    soldered = [p.shape for p in board.pads if not p.via and p.paste]
-    pairs = _pair_nets(board)
-    pair_copper = [s.shape for s in board.segments if s.net in pairs] + \
-        [p.shape for p in board.pads if p.via and p.drilled and p.net in pairs]
+    lands = [p for p in board.pads if not p.via]
+    drilled = [p for p in board.pads if p.via and p.drilled]
+    guarded = pair_copper(board) if guard is not None else []
+    relaxed = lambda pts: guard is not None and any(  # noqa: E731
+        all(b[0] <= x <= b[2] and b[1] <= y <= b[3] for x, y in pts) for b in guard.relax)
+    guarded = [g for g in guarded if not relaxed(g[0].points)]
     web = 0.1
     inside = lambda q: box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]  # noqa: E731
-    routes: list[Route] = []
-    placed: list[tuple[float, float]] = []
-    for pad in board.pads:
+    stack = list(board.layers)
+    inner = set(stack[1:-1])
+    # every pad gets its own way into a plane: the pour of its own layer that reaches it now is cut by the
+    # signals routed after (a run left ground in 35 pieces); an inner plane first, the far outer layer else
+    Place = tuple[tuple[int, float], list[Point], Shape | None, list[Shape]]   # rank, points, via, stub
+    places: dict[int, list[Place]] = {}
+    none: list[Pad] = []
+    for k, pad in enumerate(board.pads):
         if pad.via or pad.net not in nets or pad.layers is None or not inside(pad.at) or not pours[pad.net]:
             continue
         layer = next(iter(pad.layers))
-        # every pad gets its own way into a plane: the pour of its own layer that reaches it now is cut by the
-        # signals routed after (a run left ground in 35 pieces); an inner plane first, the far outer layer else
-        stack = list(board.layers)
-        inner = set(stack[1:-1])
+        if any(s.net == pad.net and s.layer == layer and distance(Shape((s.a, s.b)), pad.shape) <= 0.0
+               for s in board.segments):
+            continue                   # it has a trace: its way out is laid already
         planes = [po for po in pours[pad.net] if po.layer != layer and po.layer in inner] or \
             [po for po in pours[pad.net] if po.layer != layer]
         pol = (policies or {}).get(pad.net, policy or Policy())
         w, r = pol.width, pol.via_pad / 2
-        best = None
-        for e, d in entries(pad, w):
+        near_lands = [q for q in lands if q is not pad and abs(q.at[0] - pad.at[0]) < reach + 6
+                      and abs(q.at[1] - pad.at[1]) < reach + 6]
+        found: list[Place] = []
+
+        def via_ok(v: Point) -> bool:
+            if not any(po.fill.island_at(v) is not None for po in planes):
+                return False
+            via = Shape((v,), r)
+            if any(distance(via, q.shape) < web for q in near_lands if q.shape.box[0] - 1 < v[0] < q.shape.box[2] + 1
+                   and q.shape.box[1] - 1 < v[1] < q.shape.box[3] + 1):
+                return False           # the solder mask web to every pad (PCB-VIAINPAD), a thermal pad's too
+            if any(pad.net not in own and distance(via, c) < guard.via for c, _l, own in guarded  # type: ignore[union-attr]
+                   if c.box[0] - 1 < v[0] < c.box[2] + 1 and c.box[1] - 1 < v[1] < c.box[3] + 1):
+                return False
+            if not all(space.segment_ok(via, L, pad.net) for L in board.layers):
+                return False
+            return not any(math.dist(h[0], v) - h[1] - pol.via_drill / 2 < 0.2 for h in space.holes
+                           if abs(h[0][0] - v[0]) < 1 and abs(h[0][1] - v[1]) < 1)   # hole to hole, its own net's too
+
+        for e, _d in entries(pad, w):
             ux, uy = e[0] - pad.at[0], e[1] - pad.at[1]
             n = math.hypot(ux, uy)
             ux, uy = ux / n, uy / n
-            t = n + r + web
-            while t <= n + reach and best is None:
-                v = (round(pad.at[0] + ux * t, 4), round(pad.at[1] + uy * t, 4))
-                t += 0.025
-                if not any(po.fill.island_at(v) is not None for po in planes):
+            t = n
+            joined = False
+            while t <= n + reach:
+                a = (round(pad.at[0] + ux * t, 4), round(pad.at[1] + uy * t, 4))
+                t += 0.05
+                if not space.segment_ok(Shape((pad.at, a), w / 2), layer, pad.net):
+                    break              # the stub is blocked here: farther along this line it stays blocked
+                # straight into a pad of the net that its own vias take to the plane
+                home = next((q for q in near_lands if q.net == pad.net and q.on(layer) and q.owner == pad.owner
+                             and distance(Shape((a,)), q.shape) <= 0.0
+                             and distance(Shape(((a[0] - ux * 0.1, a[1] - uy * 0.1),)), q.shape) <= 0.0
+                             and all(distance(Shape((a,), w / 2), c.shape) > 0.0 for c in drilled
+                                     if abs(c.at[0] - a[0]) < 1 and abs(c.at[1] - a[1]) < 1)
+                             and any(v.net == q.net and distance(Shape((v.at,)), q.shape) <= 0.0 for v in drilled)), None)
+                if home is not None and not joined:
+                    found.append(((-1, t), [pad.at, a], None, [Shape((pad.at, a), w / 2)]))
+                    joined = True
+                if t - 0.05 < n + r + web:
                     continue
-                via = Shape((v,), r)
-                if any(distance(via, sp) < web for sp in soldered if abs(sp.box[0] - v[0]) < 2 and abs(sp.box[1] - v[1]) < 2):
-                    continue
-                if guard is not None and any(distance(via, c) < guard.via for c in pair_copper
-                                             if abs(c.box[0] - v[0]) < 3 and abs(c.box[1] - v[1]) < 3):
-                    continue
-                if any(math.dist(v, q) < 2 * r + space.space for q in placed):
-                    continue
-                if not all(space.segment_ok(via, L, pad.net) for L in board.layers):
-                    continue
-                if any(math.dist(h[0], v) - h[1] - pol.via_drill / 2 < 0.2 for h in space.holes
-                       if abs(h[0][0] - v[0]) < 1 and abs(h[0][1] - v[1]) < 1):
-                    continue           # hole to hole: every hole, its own net's too
-                stub = Shape((pad.at, v), w / 2)
-                if not space.segment_ok(stub, layer, pad.net):
-                    continue
-                best = v
-        if best is None:
-            continue
-        placed.append(best)
-        space.add(layer, Shape((pad.at, best), w / 2), pad.net, "trace")
-        for L in board.layers:
-            space.add(L, Shape((best,), r), pad.net, "via")
-        routes.append(Route(pad.net, w, [pad.at, best], [layer], vias=[best]))
+                for lat in (0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3):
+                    v = a if not lat else (round(a[0] + ux * abs(lat) - uy * lat, 4), round(a[1] + uy * abs(lat) + ux * lat, 4))
+                    if not via_ok(v):
+                        continue
+                    stub = [Shape((pad.at, a), w / 2)] + ([Shape((a, v), w / 2)] if lat else [])
+                    if lat and not space.segment_ok(stub[1], layer, pad.net):
+                        continue
+                    found.append(((1 if lat else 0, t + abs(lat)), [pad.at, a] + ([v] if lat else []), Shape((v,), r), stub))
+        if found:
+            places[k] = sorted(found, key=lambda f: f[0])
+        else:
+            none.append(pad)
+    # a pad with no place is the router's: the others keep off its entries when they can
+    keep_off = [e for p in none for e, _d in entries(p, (policies or {}).get(p.net, policy or Policy()).width)]
+    for k in list(places):
+        places[k] = [f for f in places[k] if f[2] is None or all(math.dist(f[1][-1], e) >= KEEP_OFF for e in keep_off)]
+        if not places[k]:              # its only places are another pad's only room: the router settles the two
+            del places[k]
+    routes: list[Route] = []
+    while places:
+        k = min(places, key=lambda q: len(places[q]))
+        pad = board.pads[k]
+        _rank, pts, via, stub = places.pop(k)[0]
+        layer = next(iter(pad.layers))  # type: ignore[arg-type]
+        pol = (policies or {}).get(pad.net, policy or Policy())
+        routes.append(Route(pad.net, pol.width, pts, [layer] * (len(pts) - 1),  # type: ignore[arg-type]
+                            vias=[pts[-1]] if via is not None else []))
+        for k2 in list(places):        # the places this tap takes from the pads still waiting
+            p2 = board.pads[k2]
+            l2 = next(iter(p2.layers))  # type: ignore[arg-type]
+            gap = space.space if p2.net != pad.net else 0.0
+
+            def fits(c: Place) -> bool:
+                if via is not None and c[2] is not None and \
+                        math.dist(c[1][-1], pts[-1]) < via.radius + c[2].radius + space.space:
+                    return False       # the drills' gap too
+                if via is not None and any(distance(sh, via) < gap for sh in c[3]):
+                    return False
+                if c[2] is not None and any(distance(c[2], sh) < gap for sh in stub):
+                    return False
+                return l2 != layer or all(distance(x, y) >= gap for x in c[3] for y in stub)
+            places[k2] = [c for c in places[k2] if fits(c)]
+            if not places[k2]:
+                del places[k2]
     return routes
+
+
+def escapes(board: Board, ref: str, *, rules: Path | None = None, policy: Policy | None = None,
+            guard: PairGuard | None = None, near: float = 1.5, far: float = 2.0, open_mm2: float = 10.0) -> bool:
+    """Whether the part where it stands leaves a way out for each of its pads and of the pads of other parts within
+    `near` of it that have no trace yet: from a pad's entry over free cells of its layer to a place a via fits, to
+    other copper of its net, or into `open_mm2` of free board (a long dead end between two traces is no way out;
+    the window searched reaches `near` + `far` round the part). A placement asks this before it takes a place: a pad shut in between copper that never
+    moves (differential pairs, kept copper) cannot be routed."""
+    data = _rules_data(rules) if rules is not None else {}
+    spec = data.get("fab", JLCPCB_LIMITS)
+    spec = spec if isinstance(spec, dict) else {}
+    pol = policy or Policy()
+    mine = [p for p in board.pads if p.owner == ref and not p.via]
+    if not mine:
+        return True
+    x0, y0 = min(p.shape.box[0] for p in mine), min(p.shape.box[1] for p in mine)
+    x1, y1 = max(p.shape.box[2] for p in mine), max(p.shape.box[3] for p in mine)
+    count = Counter(p.net for p in board.pads if p.net and not p.via)
+    todo = [p for p in board.pads if not p.via and p.net and count[p.net] > 1 and p.layers is not None
+            and (p.owner == ref or (x0 - near <= p.at[0] <= x1 + near and y0 - near <= p.at[1] <= y1 + near))
+            and not any(s.net == p.net and s.layer in p.layers and distance(Shape((s.a, s.b)), p.shape) <= 0.0
+                        for s in board.segments)]
+    if not todo:
+        return True
+    box = (x0 - near - far - 0.5, y0 - near - far - 0.5, x1 + near + far + 0.5, y1 + near + far + 0.5)
+    m = Map(board, box, spec)
+    if guard is not None:
+        m.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
+                                 guard.via + pol.via_pad / 2, guard.relax), m.space)
+    pour_nets = {po.net for po in board.pours if po.poured}
+    for p in todo:
+        if p.net in pour_nets:
+            continue                   # a plane's pad: the fan-out's
+        fd = m.foreign(p.net)
+        free = fd >= pol.width / 2 + m.space + MARGIN
+        vfree = np.all(fd >= pol.via_pad / 2 + m.space + MARGIN, axis=0) \
+            & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
+        if guard is not None:
+            free &= ~m.blocked
+            vfree &= ~m.vblock_for(p.net)
+        L = m.li[next(iter(p.layers))]
+        seen = np.zeros((m.ny, m.nx), bool)
+        own = m._dist(p.shape, 0, m.ny - 1, 0, m.nx - 1) <= pol.width     # the pad itself is no way out
+        todo_cells = deque()
+        for e, _d in entries(p, pol.width):
+            i, j = m.ij(*e)
+            if 0 <= i < m.ny and 0 <= j < m.nx and free[L, i, j] and not seen[i, j]:
+                seen[i, j] = True
+                todo_cells.append((i, j))
+        out = False
+        room = int(open_mm2 / (m.res * m.res))
+        while todo_cells and not out:
+            i, j = todo_cells.popleft()
+            room -= 1
+            if vfree[i, j] or room <= 0 or (
+                    not own[i, j] and m.n1[L, i, j] == m.ids.get(p.net, -9) and m.d1[L, i, j] <= pol.width / 2):
+                out = True
+                break
+            for dj, di in DIRS:
+                ii, jj = i + di, j + dj
+                if 0 <= ii < m.ny and 0 <= jj < m.nx and free[L, ii, jj] and not seen[ii, jj]:
+                    seen[ii, jj] = True
+                    todo_cells.append((ii, jj))
+        if not out:
+            return False
+    return True
 
 
 def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board | None = None,
@@ -742,10 +943,16 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
     left = [s for s in board.segments if (s.layer, *sorted((_key(s.a), _key(s.b)))) not in gone
             and math.dist(s.a, s.b) > 1e-6]
     vias: dict[str, list] = defaultdict(list)
+    own_pads: dict[str, list[Pad]] = defaultdict(list)
+    for q in board.pads:
+        if not q.via and q.net and inside(q.at):
+            own_pads[q.net].append(q)
     for p in board.pads:
         if not (p.via and p.net and p.net not in skip and inside(p.at)) \
                 or (round(p.at[0], 3), round(p.at[1], 3)) in frozen_vias:
             continue
+        if p.trace is None and any(distance(Shape((p.at,)), q.shape) <= 0.0 for q in own_pads.get(p.net, ())):
+            continue                   # a via of no trace in a pad of its net: a thermal pad's, the part's land pattern
         if not any(s.net == p.net and distance(Shape((s.a, s.b)), p.shape) <= 0.0 for s in left):
             vias[p.net].append(list(p.at))
             for s in board.segments:

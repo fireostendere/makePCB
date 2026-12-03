@@ -183,10 +183,12 @@ LIFT = 1000.0   # parts not placed yet wait this far off the board, out of every
 def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing: float = 0.4,
           radii: tuple[float, ...] = (4.0, 6.0, 8.0), step: float = 0.25, crowd: int = 8,
           window: tuple[float, float, float, float] | None = None,
-          log: Any = None) -> tuple[Board, list[dict[str, Any]], list[str]]:
+          log: Any = None, accept: Any = None, tries: int = 40) -> tuple[Board, list[dict[str, Any]], list[str]]:
     """Place these parts again: all of them lifted off the board, then put back one after another (the most pads
     first), each where its nets to the parts already in place come out shortest among the free places near them,
     inside the window, courtyards `spacing` apart for the traces between them (narrower where nothing else fits).
+    `accept(board, ref)`: a place is taken only if this holds for the board with the part there (the router's
+    `escapes`: every pad keeps a way out); the `tries` best places are asked, the best of all is kept if none holds.
     The other parts stay. Returns the board, the move edits (one per part, from where it was) and the parts no
     place took (they stay lifted, off the board: the caller decides)."""
     from .cleanup import apply
@@ -211,17 +213,33 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
             at = [q.at for q in board.pads if q.net == n and q.owner != ref and q.owner not in waiting and not q.via]
             if at:
                 boxes[n] = (min(x for x, _ in at), min(y for _, y in at), max(x for x, _ in at), max(y for _, y in at))
-        found = []
-        # the channel narrows before the search reaches farther, down to the fab's gaps alone
+        def cost(e: dict[str, Any]) -> float:
+            moved = [_moved_pad(p, tuple(e["about"]), e["rotate"], e["dx"], e["dy"]) for p in mine]
+            return _wirelength(moved, boxes) + 0.2 * e["distance"]
+
+        strip = lambda e: {k: v for k, v in e.items() if k not in ("distance", "in_the_way")}  # noqa: E731
+        best, first = None, None
+        # the channel narrows before the search reaches farther, down to the fab's gaps alone; a place no pad can
+        # be routed out of is no place: the search goes on
         for gap in sorted({spacing, min(spacing, 0.25), min(spacing, 0.15), 0.0}, reverse=True):
             for radius in radii:
                 found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=gap, window=window,
                                     hard_copper=True)
-                if found:
+                if not found:
+                    continue
+                ranked = sorted(found, key=cost)
+                first = first or ranked[0]
+                best = ranked[0] if accept is None else \
+                    next((e for e in ranked[:tries] if accept(apply(board, [strip(e)]), ref)), None)
+                if best is not None:
                     break
-            if found:
+            if best is not None:
                 break
-        if not found:              # its old place, if that keeps every rule; else it stays off the board
+        if best is None and first is not None:
+            best = first
+            if log is not None:
+                log(f"{ref}: no place within {radii[-1]} mm leaves every pad a way out; the nearest free one taken")
+        if best is None:           # its old place, if that keeps every rule; else it stays off the board
             # the fab's gaps alone: a part placed tight before may keep a courtyard that touches a neighbour's
             back = free_places(board, ref, home[ref], 0.001, frozen=frozen, step=0.001, window=window,
                                courtyards=False, hard_copper=True)
@@ -231,21 +249,16 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
                 if log is not None:
                     log(f"{ref}: no free place within {radii[-1]} mm of its nets in the window, nor its old one")
                 continue
-            found = back
+            best = back[0]
             if log is not None:
                 log(f"{ref}: no new place; its old one keeps the fab's gaps (courtyard tight)")
-        if found:
-            def cost(e: dict[str, Any]) -> float:
-                moved = [_moved_pad(p, tuple(e["about"]), e["rotate"], e["dx"], e["dy"]) for p in mine]
-                return _wirelength(moved, boxes) + 0.2 * e["distance"]
-            best = min(found, key=cost)
-            pick = {k: v for k, v in best.items() if k not in ("distance", "in_the_way")}
+        pick = strip(best)
         board = apply(board, [pick])
         # one edit per part from its old place: the turn about the old centre, then the shift
         now = centre([p for p in board.pads if p.owner == ref and not p.via])
         total[ref] = {"op": "move", "ref": ref, "rotate": pick["rotate"], "about": list(home[ref]),
                       "dx": round(now[0] - home[ref][0], 4), "dy": round(now[1] - home[ref][1], 4)}
-        if log is not None and found:
+        if log is not None:
             log(f"{ref}: {total[ref]['dx']:+.2f}, {total[ref]['dy']:+.2f}, turned {pick['rotate']:.0f}")
     moves = [e for e in total.values() if abs(e["dx"]) > 1e-6 or abs(e["dy"]) > 1e-6 or e["rotate"]]
     return board, moves, unplaced
