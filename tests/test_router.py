@@ -126,6 +126,37 @@ def test_a_wide_net_narrows_into_a_fine_pitch_lead(tmp_path: Path) -> None:
         assert after[gate][0] == "PASS", (gate, after[gate])
 
 
+
+def test_a_trunk_with_a_least_width_is_left_open_where_only_a_narrower_trace_fits(tmp_path: Path) -> None:
+    """The same supply told never to go below 0.3 mm: the lead stays unjoined, it is not entered at 0.2."""
+    pcb = Pcb()
+    pcb.clearance = 0.09
+    pcb.comp("U1", "Row3", (6, 10), {1: "A", 2: "VCC", 3: "B"}, silk=None)
+    pcb.comp("R1", "Chip", (14, 10), {1: "VCC", 2: "C"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    routes, left = route(board, ["VCC"], (0.5, 0.5, 19.5, 19.5), policy=Policy(width=0.1),
+                         policies={"VCC": Policy(width=0.3, via_pad=0.45, via_drill=0.2, min_width=0.3)})
+    assert left == ["VCC"] and not routes
+
+def test_a_via_clears_the_copper_of_a_layer_its_net_may_not_use(tmp_path: Path) -> None:
+    """A via is drilled through the whole board: another net's copper on an inner layer keeps it away, though the
+    route itself stays on Top and Bottom."""
+    from makepcb.geom import Shape, distance
+    pcb = Pcb()
+    pcb.layer_names = ["Top", "Inner", "Bottom"]
+    pcb.comp("R1", "Chip", (4, 10), {1: "A", 2: "SIG"}, silk=None)                    # SIG at (5, 10) on Top
+    pcb.comp("R2", "Chip", (16, 10), {1: "SIG", 2: "B"}, side="Bottom", silk=None)    # SIG on Bottom
+    pcb.trace("X", [(1, 10), (19, 10, 1, 6.0)])       # another net fills y 7..13 of the inner layer
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3, layers=(0, 2))
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == [] and [v for r in routes for v in r.vias]
+    inner = [s.shape for s in board.segments if s.net == "X"]
+    for r in routes:
+        for v in r.vias:
+            assert min(distance(Shape((v,), pol.via_pad / 2), x) for x in inner) >= pcb.clearance - 1e-6
+
+
 def test_an_edit_has_no_zero_length_segment() -> None:
     from makepcb.router import Route
     r = Route("A", 0.1, [(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [0, 0, 3], vias=[(1.0, 0.0)])
@@ -147,3 +178,15 @@ def test_fanout_drops_a_ground_pad_into_its_plane_with_a_short_stub(tmp_path: Pa
     assert 0.5 < ((r.vias[0][0] - 11) ** 2 + (r.vias[0][1] - 10) ** 2) ** 0.5 < 1.3
     after = _gates(apply(board, [_edit(r, Policy(width=0.25, via_pad=0.6, via_drill=0.3))]))
     assert after["PCB-CLEARANCE"][0] == "PASS" and after["PCB-VIAINPAD"][0] == "PASS"
+
+
+def test_a_free_way_is_laid_with_few_bends_and_no_via(tmp_path: Path) -> None:
+    """Nothing in the way: one layer, at most the two bends a 45-degree leg needs."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)    # SIG pad at (5, 4)
+    pcb.comp("R2", "Chip", (13, 12), {1: "SIG", 2: "B"}, silk=None)  # SIG pad at (12, 12)
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3, layer_dir={0: "h", 1: "v"})
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == [] and len(routes) == 1
+    assert not routes[0].vias and len(routes[0].points) <= 4, routes[0].points

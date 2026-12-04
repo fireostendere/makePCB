@@ -49,10 +49,17 @@ class Policy:
     width: float = 0.127
     via_pad: float = 0.45          # JLCPCB's standard price: drill 0.2 mm under a pad of 0.45 mm or more
     via_drill: float = 0.2
-    via_cost: float = 1.2          # mm a via is worth
-    turn_cost: float = 0.25
+    via_cost: float = 4.0          # mm a via is worth: a net changes layer only where it must
+    turn_cost: float = 0.5         # mm each 45 degrees of a bend is worth: a route bends only for a reason
+    layer_dir: dict[int, str] = dataclasses.field(default_factory=dict)      # layer -> 'h' or 'v', its preferred direction
+    off_dir: float = 0.6           # a mm across the layer's direction costs this much more (a diagonal half of it)
     layer_cost: dict[int, float] = dataclasses.field(default_factory=dict)   # layer -> cost per mm (default 1)
+    halo: float = 0.0              # mm beyond the fab's gap inside which a mm along other nets' copper costs more:
+    halo_cost: float = 1.0         # up to this much more at the gap itself; routes leave the pins of others a way out
+    lane: float = 0.0              # mm straight out of every pin of a part of 4 pads or more kept for that pin's own
+    lane_cost: float = 4.0         # net: no other net's via there, and a mm of another net's trace costs this much more
     layers: tuple[int, ...] | None = None                                    # None: every copper layer
+    min_width: float = 0.0         # a wide net narrows into fine-pitch pins, but never below this (a supply trunk)
 
 
 @dataclasses.dataclass
@@ -286,6 +293,13 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
     sample = gi[:: max(1, len(gi) // 64)][:, 1:].astype(float)
     r2 = math.sqrt(2) - 1
     cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
+    # the length of each move on each layer: longer across the layer's preferred direction
+    move = np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
+        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
+                                0.5 if dj and di else
+                                float((di != 0) == (policy.layer_dir[L] == "h"))))
+        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+    turn_step = policy.turn_cost / m.res
 
     hcache: dict[tuple[int, int], float] = {}
 
@@ -330,7 +344,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             ii, jj = i + di, j + dj
             if not (0 <= ii < m.ny and 0 <= jj < m.nx) or not (free[L, ii, jj] or goal[L, ii, jj]):
                 continue
-            step = (1.41421356 if dj and di else 1.0) * cost_of[L] + policy.turn_cost * t
+            step = move[L, d] + turn_step * t
             if penalty is not None:
                 step += penalty[L, ii, jj]
             nxt = (L, ii, jj)
@@ -495,7 +509,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
           policy: Policy | None = None, policies: dict[str, Policy] | None = None, rounds: int = 60,
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
           log: Any = None, max_tries: int = 8, guard: PairGuard | None = None,
-          patience: int = 120) -> tuple[list[Route], list[str]]:
+          patience: int = 120, short_first: bool = False) -> tuple[list[Route], list[str]]:
     """Routes joining the pieces of these nets inside the box, and the nets left in pieces. Nets that cannot all
     fit take each other up in turn; after `patience` rounds without fewer nets waiting, the state with the fewest
     is returned."""
@@ -512,13 +526,47 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         at = [p.at for p in board.pads if p.net == net and box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]]
         return (max(x for x, _ in at) - min(x for x, _ in at) + max(y for _, y in at) - min(y for _, y in at)) if at else 0.0
 
-    queue = deque(sorted(nets, key=span, reverse=True))
+    queue = deque(sorted(nets, key=span, reverse=not short_first))
     from .board_gates import _thermal_pads
     thermal = [p for _name, p in _thermal_pads(board, data)]
     it = 0
     best: tuple[int, int, dict[str, list[Route]]] = (len(queue) + 1, 0, {})   # nets waiting, round, routes
     hard: Map | None = None
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
+    # the way out of each pin: pins of a fine-pitch row are fanned out together, no via of one in front of the next
+    lanes: list[tuple[str, int, tuple[int, int, int, int], np.ndarray]] = []
+    if base.lane > 0:
+        m0 = Map(board, box, spec)
+        owners: dict[str, list[Pad]] = defaultdict(list)
+        for p in board.pads:
+            if not p.via and p.owner:
+                owners[p.owner].append(p)
+        for ps in owners.values():
+            if len(ps) < 4:
+                continue
+            cx, cy = sum(p.at[0] for p in ps) / len(ps), sum(p.at[1] for p in ps) / len(ps)
+            for p in ps:
+                if not p.net or p.layers is None or len(p.layers) != 1 or not (
+                        box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]):
+                    continue
+                bx0, by0, bx1, by1 = p.shape.box
+                w, h = bx1 - bx0, by1 - by0
+                dx, dy = p.at[0] - cx, p.at[1] - cy
+                if abs(w - h) < 0.05:          # a square pad: out is away from the part's middle
+                    along_x = abs(dx) >= abs(dy)
+                else:                          # a pin: out is along its length
+                    along_x = w > h
+                ux, uy = ((1.0 if dx >= 0 else -1.0), 0.0) if along_x else (0.0, (1.0 if dy >= 0 else -1.0))
+                half, side = (w / 2, h / 2) if along_x else (h / 2, w / 2)
+                a0 = (p.at[0] + ux * half, p.at[1] + uy * half)
+                a1 = (a0[0] + ux * base.lane, a0[1] + uy * base.lane)
+                shape = Shape((a0, a1), min(side, 0.15))
+                L = next(iter(p.layers))
+                if L not in m0.li:
+                    continue
+                win = m0._window(shape.box, 0.6)
+                if win[0] <= win[1] and win[2] <= win[3]:
+                    lanes.append((p.net, m0.li[L], win, m0._dist(shape, *win)))
     while it < rounds:
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
@@ -584,10 +632,19 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             mask[L] = True
         free &= mask
         vneed = pol.via_pad / 2 + m.space + MARGIN
-        vfree = np.all(fd[allowed] >= vneed, axis=0) & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) \
+        # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
+        vfree = np.all(fd >= vneed, axis=0) & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) \
             & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
         if guard is not None:
             vfree &= ~m.vblock
+        lane_pen = None
+        if lanes:
+            lane_pen = np.zeros(free.shape, np.float32)
+            for n2, L2, (i0, i1, j0, j1), d in lanes:
+                if n2 != net:
+                    vfree[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+                    np.maximum(lane_pen[L2, i0:i1 + 1, j0:j1 + 1], base.lane_cost * (d < pol.width / 2 + m.space),
+                               out=lane_pen[L2, i0:i1 + 1, j0:j1 + 1])
         if thermal:                    # under a thermal pad every layer is its net's (PCB-THERMAL)
             for t in thermal:
                 if t.net != net:
@@ -611,16 +668,21 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             """Join the pieces: around this run's other routes, or (negotiate) across them at a price."""
             f, vf = free.copy(), vfree.copy()
             # cells nets fought over cost every net more, so they spread out (PathFinder's history)
-            penalty = hist if hist.any() else None
+            near = None
+            if pol.halo > 0:
+                near = (pol.halo_cost * np.clip((need + pol.halo - fd) / pol.halo, 0.0, 1.0)).astype(np.float32)
+            if lane_pen is not None:
+                near = lane_pen if near is None else near + lane_pen
+            penalty = (hist + near if near is not None else hist) if near is not None or hist.any() else None
             vpenalty = None
             occ = None
             if negotiate:        # crossing this run's routes costs, more as the run goes on
                 hfd = hard.foreign(net)
                 occ = (fd < need) & (hfd >= need) & mask
                 pen = present * (1.0 + it / 10.0)
-                penalty = (hist + occ * pen).astype(np.float32)
+                penalty = (hist + occ * pen + (near if near is not None else 0.0)).astype(np.float32)
                 f |= occ
-                vocc = np.any(fd[allowed] < vneed, axis=0) & np.all(hfd[allowed] >= vneed, axis=0)
+                vocc = np.any(fd < vneed, axis=0) & np.all(hfd >= vneed, axis=0)
                 vpenalty = vocc * pen
                 vf |= vocc & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
             names = [m.layers[L] for L in allowed]
@@ -635,7 +697,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             for g in groups[1:]:
                 cells = None
                 # a wide net narrows where it must: into the pins of a fine-pitch connector or part
-                for w in sorted({pol.width, min(pol.width, 0.2), min(pol.width, base.width)}, reverse=True):
+                for w in sorted({x for x in (pol.width, min(pol.width, 0.2), min(pol.width, base.width))
+                                 if x >= pol.min_width}, reverse=True):
                     fw = f if w == pol.width else _free_for(w, negotiate)
                     start, start_pads = _terminal_cells(m, current, g, pad_of, w, names, fw)
                     if not start:

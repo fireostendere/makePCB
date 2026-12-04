@@ -297,6 +297,7 @@ class Pcb:
 
     def __init__(self, size: tuple[float, float] = (20.0, 20.0)) -> None:
         self.size = size
+        self.layer_names = ["Top", "Bottom"]   # copper layers top to bottom; put inner ones between
         self.components: list[str] = []
         self.nets: dict[str, list[str]] = {}
         self.pours: list[str] = []
@@ -393,11 +394,12 @@ class Pcb:
             f'<Source Type="DipTrace-PCB" Version="5.3.0.3" Units="mm">{BOARD_LIBRARY}<Board>'
             f'<BoardOutline><Points><Point X="0" Y="0"/><Point X="{w}" Y="0"/>'
             f'<Point X="{w}" Y="{h}"/><Point X="0" Y="{h}"/></Points></BoardOutline>'
-            '<CopperLayers><Lay Id="0"><Name>Top</Name></Lay><Lay Id="1"><Name>Bottom</Name>'
-            '</Lay></CopperLayers>'
+            '<CopperLayers>' + "".join(f'<Lay Id="{k}"><Name>{name}</Name></Lay>'
+                                       for k, name in enumerate(self.layer_names)) + '</CopperLayers>'
             f'<ViaStyles><ViaStyle Id="0" Size="{self.via_size[0]}" HoleSize="{self.via_size[1]}"/>'
-            f'</ViaStyles><DRC><LayClearances><LayClearance Lay="0" {rule}/>'
-            f'<LayClearance Lay="1" {rule}/></LayClearances>{sizes}{done}</DRC>'
+            '</ViaStyles><DRC><LayClearances>'
+            + "".join(f'<LayClearance Lay="{k}" {rule}/>' for k in range(len(self.layer_names)))
+            + f'</LayClearances>{sizes}{done}</DRC>'
             f'<NetClasses><NetClass Id="1" Type="Differential Pair" PerformDRC="N"><Name>Pair</Name>'
             f'<LayProperties><LayProperty Width="0.2" Clearance="0.2" DifClearance="{self.pair_gap}"/>'
             f'</LayProperties></NetClass></NetClasses>'
