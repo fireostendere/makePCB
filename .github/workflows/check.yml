@@ -1,0 +1,40 @@
+name: Test and package
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --python ${{ matrix.python }} --locked --all-extras pytest -q
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build --out-dir dist
+      - name: Smoke test the installed wheel
+        run: |
+          uv venv --python 3.12 /tmp/makepcb-release
+          uv pip install --python /tmp/makepcb-release/bin/python dist/*.whl
+          wheel=$(realpath dist/*.whl)
+          cd /tmp
+          for cli in makepcb makepcb-handoff makepcb-memory makepcb-live; do
+            /tmp/makepcb-release/bin/"$cli" --help
+          done
+          uv pip install --python /tmp/makepcb-release/bin/python "${wheel}[mcp,altium]"
+          /tmp/makepcb-release/bin/makepcb-mcp --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: makepcb-distributions
+          path: dist/*
