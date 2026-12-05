@@ -406,6 +406,10 @@ def test_a_trace_ends_on_a_via_s_centre(tmp_path: Path) -> None:
     assert result.status == "FAIL" and "0.100 mm off its centre" in text(result)
     tee = via_joint(tmp_path, (8.0, 5.0), [(6, 5), (10, 5, 0, 0.25)], [(8, 5), (8, 8, 0, 0.25)])
     assert tee.status == "PASS" and tee.numbers["joints"] == 2
+    tap = via_joint(tmp_path, (8.0, 5.0), [(6, 5), (8, 5, 0, 0.25)], [(8, 5), (8.05, 5, 0, 0.2)])   # inside the pad
+    assert tap.status == "PASS"
+    stub = via_joint(tmp_path, (8.0, 5.0), [(6, 5), (8, 5, 0, 0.25)], [(8, 5), (8.25, 5, 0, 0.2)])   # pokes out of it
+    assert stub.status == "FAIL"
 
 
 # ------------------------------------------------------------------------- PCB-ANGLES, PCB-JOGS
@@ -418,6 +422,17 @@ def test_a_trace_off_the_grid_fails_and_a_rounding_stub_does_not(tmp_path: Path)
     pcb = base_board(signal=False)
     pcb.trace("SIG", [(9, 10), (12.96, 10, 0, 0.25), (13, 10.02, 0, 0.25)])   # a 0.045 mm stub
     assert gate(pcb.write(tmp_path), "PCB-ANGLES").status == "PASS"
+
+
+def test_a_right_angle_bend_fails_and_a_45_degree_one_does_not(tmp_path: Path) -> None:
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (11, 10, 0, 0.25), (11, 12, 0, 0.25), (13, 12, 0, 0.25)])
+    result = gate(pcb.write(tmp_path), "PCB-ANGLES")
+    assert result.status == "FAIL" and result.numbers["corners"] == 2
+    assert "corner of 90 degrees" in text(result)
+    pcb = base_board(signal=False)
+    pcb.trace("SIG", [(9, 10), (10, 10, 0, 0.25), (12, 12, 0, 0.25), (13, 12, 0, 0.25)])
+    assert gate(pcb.write(tmp_path), "PCB-ANGLES").numbers["corners"] == 0
 
 
 def test_a_zigzag_fails_and_a_detour_is_a_remark(tmp_path: Path) -> None:
@@ -554,3 +569,40 @@ def test_a_rules_file_that_gives_a_supply_net_no_current_fails(tmp_path: Path) -
     rules.write_text(json.dumps({"nets": {"+5V": 1.0}}))
     assert gate(path, "PCB-WIDTH", rules=rules).status == "PASS"
     assert gate(path, "PCB-WIDTH").status == "PASS"   # no rules file: the 0.5 mm default, as before
+
+
+# ------------------------------------------------------------------------- PCB-NARROWED
+
+
+def test_a_trace_narrower_than_the_reference_drew_it_at_a_pad_fails(tmp_path: Path) -> None:
+    from makepcb.board_gates import narrowed
+    from makepcb.board_reader import read_board
+
+    wide = base_board(signal=False)
+    wide.trace("SIG", [(9, 10), (13, 10, 0, 0.5)])
+    (tmp_path / "reference").mkdir()
+    (tmp_path / "rework").mkdir()
+    reference = read_board(wide.write(tmp_path / "reference"))
+    assert narrowed(reference, reference).status == "PASS"
+    thin = base_board(signal=False)
+    thin.trace("SIG", [(9, 10), (13, 10, 0, 0.2)])
+    result = narrowed(read_board(thin.write(tmp_path / "rework")), reference)
+    assert result.status == "FAIL" and "0.20 mm wide where the reference board drew 0.50 mm" in text(result)
+
+
+def test_a_trace_as_wide_as_the_via_it_runs_to_is_not_narrowed(tmp_path: Path) -> None:
+    from makepcb.board_gates import narrowed
+    from makepcb.board_reader import read_board
+
+    def board(name: str, width: float):
+        pcb = Pcb()
+        pcb.comp("R1", "Chip", (5, 5), {1: "B", 2: "A"}, silk=None)
+        pcb.via("A", (8.0, 5.0))                      # a 0.6 mm via
+        pcb.trace("A", [(6, 5), (8, 5, 0, width)])
+        (tmp_path / name).mkdir()
+        return read_board(pcb.write(tmp_path / name))
+
+    reference = board("reference", 0.8)
+    assert narrowed(board("via-wide", 0.6), reference).status == "PASS"
+    result = narrowed(board("thin", 0.4), reference)
+    assert result.status == "FAIL" and "0.40 mm wide where the reference board drew 0.80 mm" in text(result)

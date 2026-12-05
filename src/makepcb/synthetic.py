@@ -430,11 +430,15 @@ def base_board(*, supply_width: float = 0.5, supply_bend: tuple[float, float] = 
     pcb.comp("J1", "Header", (3, 5), {1: "+5V", 2: "GND"}, silk=(0, 2.5), font=font)
     pcb.comp("R1", "Chip", (8, 10), {1: "+5V", 2: "SIG"}, silk=r1_silk, font=font, mark=r1_mark)
     pcb.comp("R2", "Chip", (14, 10), {1: "SIG", 2: "GND"}, font=font)
-    pcb.trace("+5V", [(1.73, 5), (*supply_bend, 0, supply_width), (7, 10, 0, supply_width)])
+    bend = [(*supply_bend, 0, supply_width)]
+    if supply_bend == (1.73, 10.0):   # the default turn, in two 45 degree steps (PCB-ANGLES: no square corner)
+        bend = [(1.73, 9.0, 0, supply_width), (2.73, 10.0, 0, supply_width)]
+    pcb.trace("+5V", [(1.73, 5), *bend, (7, 10, 0, supply_width)])
     if signal:
         pcb.trace("SIG", [(9, 10), (13, 10, 0, 0.25)])
     via = ("via",) if ground_via else ()
-    pcb.trace("GND", [(15, 10), (17, 10, 0, 0.25, *via), (17, 5, 1, 0.25), (4.27, 5, 1, 0.25)])
+    pcb.trace("GND", [(15, 10), (17, 10, 0, 0.25, *via), (17, 6, 1, 0.25), (16, 5, 1, 0.25),
+                      (4.27, 5, 1, 0.25)])
     pcb.pour(0, poured=poured, spoke=spoke)
     pcb.pour(1, poured=poured, spoke=spoke)
     return pcb

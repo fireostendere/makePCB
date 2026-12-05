@@ -66,8 +66,8 @@ def test_a_failing_gate_fails_offline_too_and_prints_its_findings(tmp_path: Path
     assert main([str(path), "--offline"]) == 1
     lines = capsys.readouterr().out.splitlines()
     assert lines[2].startswith("FAIL    PCB-WIDTH")
-    assert "PCB-WIDTH: Top: +5V, trace +5V #0: 2 segment(s), 10.3 mm, are narrower than " \
-        "0.50 mm (house default for a supply net) at (1.73, 7.50) [0.250, limit 0.5]" in lines
+    assert "PCB-WIDTH: Top: +5V, trace +5V #0: 3 segment(s), 9.7 mm, are narrower than " \
+        "0.50 mm (house default for a supply net) at (1.73, 7.00) [0.250, limit 0.5]" in lines
     assert lines[-2] == "FAIL: 27 gates, 1 failed, 0 with remarks, 2 not run"
 
 

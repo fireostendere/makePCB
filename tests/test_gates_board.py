@@ -211,6 +211,18 @@ def test_two_via_holes_too_close_fail_the_fab_limits(tmp_path: Path) -> None:
     assert "two holes are closer than the fab drills them" in messages(found)
 
 
+def test_a_via_marked_on_each_trace_point_on_it_is_one_hole(tmp_path: Path) -> None:
+    """DipTrace saves a via's mark on the trace that changes layer there and on each trace ending on it."""
+    pcb = Pcb()
+    pcb.trace("A", [(5, 10), (10, 10, 0, 0.2, "via"), (15, 10, 1, 0.2)])
+    pcb.trace("A", [(10, 14), (10, 10, 0, 0.2, "via")])
+    found = gate(pcb.write(tmp_path), "PCB-FABLIMITS")
+    assert "two holes" not in messages(found)
+    pcb.via("A", (10.0, 10.0))
+    pcb.via("A", (10.0, 10.0))    # two via components on one spot are two drill hits
+    assert "two holes" in messages(gate(pcb.write(tmp_path), "PCB-FABLIMITS"))
+
+
 def test_pads_of_two_parts_on_one_net_that_touch_fail_the_fab_limits(tmp_path: Path) -> None:
     """Two parts placed on one spot: their pads touch, and being one net, no copper rule sees it."""
     pcb = Pcb()
@@ -477,7 +489,7 @@ def test_two_traces_on_two_layers_must_meet_on_a_via(tmp_path: Path, via_x, expe
     pcb = base_board()
     pcb.nets["GND"] = []
     pcb.trace("GND", [(15, 10), (17, 10, 0, 0.25)])
-    pcb.trace("GND", [(17, 10), (17, 5, 1, 0.25), (4.27, 5, 1, 0.25)])
+    pcb.trace("GND", [(17, 10), (17, 6, 1, 0.25), (16, 5, 1, 0.25), (4.27, 5, 1, 0.25)])
     pcb.via("GND", (via_x, 10))
     path = pcb.write(tmp_path)
     assert failed(path) == expected
@@ -591,12 +603,13 @@ def test_a_matched_pair_passes(tmp_path: Path, names: tuple[str, str]) -> None:
 
 
 def test_a_pair_that_differs_in_length_fails_the_pair_gate(tmp_path: Path) -> None:
-    detour = [(9, 17.5), (9, 18.7, 0, 0.25), (13, 18.7, 0, 0.25), (13, 17.5, 0, 0.25)]
+    detour = [(9, 17.5), (9, 18.2, 0, 0.25), (9.5, 18.7, 0, 0.25), (12.5, 18.7, 0, 0.25),
+              (13, 18.2, 0, 0.25), (13, 17.5, 0, 0.25)]
     path = _pair(detour).write(tmp_path)
     assert failed(path) == {"PCB-DIFFPAIR"}
     finding = gate(path, "PCB-DIFFPAIR").findings[0]
     assert finding.objects == ("USB_DP", "USB_DM")
-    assert (finding.measured, finding.limit) == (pytest.approx(2.4), 1.5)
+    assert (finding.measured, finding.limit) == (pytest.approx(1.4 + 2 ** 0.5 - 1.0, abs=1e-3), 1.5)
 
 
 def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:
@@ -611,9 +624,10 @@ def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("net", "points", "said", "measured"), [
-    ("+5V", [(7, 10), (7, 10.8, 0, 0.5), (11, 10.8, 0, 0.5)],
+    ("+5V", [(7, 10), (7, 10.5, 0, 0.5), (7.3, 10.8, 0, 0.5), (11, 10.8, 0, 0.5)],
      "copper of two nets is closer than the DRC clearance", 0.05),
-    ("+5V", [(7, 10), (7, 12, 0, 0.5), (11, 12, 0, 0.5), (11, 9, 0, 0.5)],
+    ("+5V", [(7, 10), (7, 11.5, 0, 0.5), (7.5, 12, 0, 0.5), (10.5, 12, 0, 0.5), (11, 11.5, 0, 0.5),
+             (11, 9, 0, 0.5)],
      "copper of two nets touches", 0.0),
     ("SIG", [(13, 10), (13, 19.8, 0, 0.25)],
      "copper is closer to the board edge than the trace clearance", 0.075),

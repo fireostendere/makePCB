@@ -231,8 +231,8 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],
-            counts["PCB-DIFFPAIR"]) == (10, 2, 21, 1)   # SILK: 3 of them footprint outlines
-    assert any(item.startswith("PCB-ANGLES FAIL: 10 finding(s), first: ")   # blocking since 2026-12-02
+            counts["PCB-DIFFPAIR"]) == (25, 2, 21, 1)   # SILK: 3 of them footprint outlines; ANGLES: 15 are corners
+    assert any(item.startswith("PCB-ANGLES FAIL: 25 finding(s), first: ")   # blocking since 2026-12-02
                for item in report["blocked"])
     assert any(item.startswith("PCB-WIDTH FAIL: 2 finding(s), first: ")
                for item in report["blocked"])

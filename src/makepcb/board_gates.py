@@ -8,7 +8,7 @@ import json
 import math
 import re
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -287,14 +287,46 @@ def unrouted(layout: Layout) -> GateResult:
 # --------------------------------------------------------------------------- PCB-ANGLES
 
 
+CORNER_MAX_TURN_DEG = 89.0  # a trace that turns more than this at one vertex has a right or sharper corner
+
+
 def angles(layout: Layout) -> GateResult:
-    return track_angles(layout.board.segments, layout.board.layer_name)
+    return track_angles(layout.board.segments, layout.board.layer_name, layout.board.pads)
 
 
-def track_angles(segments: list[Segment], layer_name: Callable[[int], str]) -> GateResult:
-    gate = GateResult("PCB-ANGLES", "trace segments run at 0, 45 or 90 degrees",
+def track_angles(segments: list[Segment], layer_name: Callable[[int], str],
+                 pads: Sequence[Pad] = ()) -> GateResult:
+    """Segments run at 0, 45 or 90 degrees, and a trace bends in 45 degree steps: two segments of one
+    trace that meet on a layer at 90 degrees or sharper are a corner. A vertex inside a pad or via of
+    the net is that pad's copper, not a corner; where a third segment ends (a T) is not one either."""
+    gate = GateResult("PCB-ANGLES", "trace segments run at 0, 45 or 90 degrees and bend in 45 degree steps",
                       limits={"tolerance_deg": ANGLE_TOLERANCE_DEG,
-                              "min_segment_mm": ANGLE_MIN_SEGMENT_MM})
+                              "min_segment_mm": ANGLE_MIN_SEGMENT_MM,
+                              "corner_max_turn_deg": CORNER_MAX_TURN_DEG})
+    by_trace: dict[tuple[str, int], list[Segment]] = defaultdict(list)
+    ends: Counter[tuple[str, int, int, int]] = Counter()   # segment ends at a point: three and more are a T
+    for seg in segments:
+        if not seg.arc and seg.length >= ANGLE_MIN_SEGMENT_MM:
+            by_trace[(seg.net, seg.trace)].append(seg)
+            ends.update((seg.net, seg.layer, round(p[0] * 50), round(p[1] * 50)) for p in (seg.a, seg.b))
+    corners = 0
+    for run in by_trace.values():
+        for one, two in zip(run, run[1:], strict=False):
+            if one.layer != two.layer or math.dist(one.b, two.a) > ANGLE_MIN_SEGMENT_MM:
+                continue
+            turn = abs(math.degrees(math.atan2(two.b[1] - two.a[1], two.b[0] - two.a[0])
+                                    - math.atan2(one.b[1] - one.a[1], one.b[0] - one.a[0]))) % 360.0
+            turn = min(turn, 360.0 - turn)
+            if turn <= CORNER_MAX_TURN_DEG or ends[(one.net, one.layer, round(one.b[0] * 50), round(one.b[1] * 50))] > 2:
+                continue
+            if any(pad.net == one.net and (pad.layers is None or one.layer in pad.layers)
+                   and distance(Shape((one.b,), 0.0), pad.shape) <= 0.0 for pad in pads):
+                continue
+            corners += 1
+            gate.add(Finding(layer_name(one.layer), (one.label,),
+                             f"corner of {180.0 - turn:.0f} degrees: bend the trace in 45 degree steps",
+                             at=one.b, measured=turn, limit=CORNER_MAX_TURN_DEG))
+    gate.numbers.update(corners=corners)
     measured = 0
     total = odd = 0.0
     for seg in segments:
@@ -1193,9 +1225,15 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
     for pad in board.pads:
         if not pad.via and pad.hole <= 0:
             lands[pad.owner].append(pad)
+    spots: set[tuple[str | None, float, float]] = set()
     for pad in board.pads:
         if pad.hole <= 0 or (pad.via and not pad.drilled):
             continue
+        if pad.via:   # DipTrace writes a via's mark on every trace point that is on it: one hole
+            spot = (pad.net, round(pad.at[0], 3), round(pad.at[1], 3))
+            if pad.trace is not None and spot in spots:
+                continue
+            spots.add(spot)
         # a plated hole inside another pad of its part is that pad's thermal via, not a pin
         via = pad.via or any(distance(land.shape, pad.shape) <= 0.0 for land in lands[pad.owner])
         holes.append((pad.at, pad.hole / 2.0, "via" if via else "pth", pad.owner, pad.net, pad.label))
@@ -2780,7 +2818,8 @@ def via_joint(layout: Layout) -> GateResult:
     """A trace that ends on a via ends at its centre, and a via a trace runs over sits on the trace's
     centre line: an off-centre joint is lopsided copper (R62 of the fixture's run 94). Every point
     of a trace of the via's net that lies in the via's ring is judged, and a trace that runs over
-    the via's centre without a point there; one that only grazes the ring is not."""
+    the via's centre without a point there; one that only grazes the ring is not. A tap from the
+    centre whose copper stays inside the via's pad (what carries a plane via in DipTrace) is the via's own copper."""
     board = layout.board
     gate = GateResult("PCB-VIAJOINT", "traces end on a via's centre; vias sit on their traces' centre lines",
                       limits={"tolerance_mm": VIA_JOINT_MM})
@@ -2798,6 +2837,9 @@ def via_joint(layout: Layout) -> GateResult:
                     continue
                 seg = c.ref
                 inside = [q for q in (seg.a, seg.b) if math.dist(q, via.at) <= via.shape.radius]
+                if len(inside) == 2 and min(math.dist(q, via.at) for q in inside) <= VIA_JOINT_MM \
+                        and max(math.dist(q, via.at) for q in inside) + seg.width / 2 <= via.shape.radius:
+                    continue    # a tap from the centre that stays inside the via's pad adds no copper to it
                 if inside:
                     off = max(math.dist(q, via.at) for q in inside)
                     what = "ends"
@@ -2813,6 +2855,80 @@ def via_joint(layout: Layout) -> GateResult:
                                      f"trace {what} the via {off:.3f} mm off its centre: an off-centre "
                                      "joint", at=via.at, measured=off, limit=VIA_JOINT_MM))
     gate.numbers.update(joints=joints)
+    return gate.close()
+
+
+# --------------------------------------------------------------------------- PCB-NARROWED
+
+NARROWED_MM = 0.02   # a trace this much narrower than the reference board drew it at the same pad is narrowed
+
+
+def pad_trace_widths(board: Board) -> dict[tuple[str, str], tuple[str, float, Pad]]:
+    """(part, pad number) -> (net, width of the widest trace that ends in the pad, the pad); a pad no trace
+    ends in (one a pour alone joins) is left out."""
+    by_net: dict[str, list[Segment]] = defaultdict(list)
+    for seg in board.segments:
+        by_net[seg.net].append(seg)
+    out: dict[tuple[str, str], tuple[str, float, Pad]] = {}
+    for pad in board.pads:
+        if pad.via or not pad.net:
+            continue
+        widths = [seg.width for seg in by_net[pad.net] if (pad.layers is None or seg.layer in pad.layers)
+                  and any(distance(Shape((q,), 0.0), pad.shape) <= 0.0 for q in (seg.a, seg.b))]
+        key = (pad.owner, str(pad.number))
+        if widths and (key not in out or max(widths) > out[key][1]):
+            out[key] = (pad.net, max(widths), pad)
+    return out
+
+
+def _run_via(board: Board, pad: Pad, width: float) -> float | None:
+    """Diameter of the via the pad's trace of this width runs to without a branch, or None when it ends elsewhere."""
+    segs = [s for s in board.segments if s.net == pad.net and (pad.layers is None or s.layer in pad.layers)]
+    vias = [v for v in board.pads if v.via and v.net == pad.net]
+    for first in segs:
+        in_pad = [distance(Shape((q,), 0.0), pad.shape) <= 0.0 for q in (first.a, first.b)]
+        if abs(first.width - width) > 1e-9 or not any(in_pad):
+            continue
+        seg, end, seen = first, first.b if in_pad[0] else first.a, {id(first)}
+        for _ in range(len(segs)):
+            via = next((v for v in vias if math.dist(v.at, end) <= VIA_JOINT_MM), None)
+            if via is not None:
+                return 2 * via.shape.radius
+            on = [t for t in segs if t.layer == seg.layer and id(t) not in seen
+                  and min(math.dist(t.a, end), math.dist(t.b, end)) < 1e-6]
+            if len(on) != 1:
+                break
+            seg = on[0]
+            seen.add(id(seg))
+            end = seg.b if math.dist(seg.a, end) < 1e-6 else seg.a
+    return None
+
+
+def narrowed(board: Board, reference: Board) -> GateResult:
+    """No pad's trace is narrower than the reference board drew it: a rework keeps the widths the designer chose
+    (supply, shield and decoupling traces above all; the fixture's rework took 57 pads from 0.26..1.0 mm to
+    0.2 mm unseen). A trace as wide as the pad it enters is wide enough whatever the reference drew (PCB-PADENTRY
+    faults a wider one), and so is one as wide as the via it runs to without a branch (PCB-APPENDIX faults copper
+    past a via's edge; a board on smaller vias than the reference cannot keep a wider feed). A pad whose net
+    changed, or that a pour alone joins on either board, is not judged."""
+    gate = GateResult("PCB-NARROWED", "no pad's trace is narrower than on the reference board",
+                      limits={"tolerance_mm": NARROWED_MM})
+    was, now = pad_trace_widths(reference), pad_trace_widths(board)
+    judged = 0
+    for key, (net, width, pad) in sorted(now.items()):
+        if key not in was or was[key][0] != net:
+            continue
+        judged += 1
+        x0, y0, x1, y1 = pad.shape.box
+        wanted = min(was[key][1], x1 - x0, y1 - y0)   # a trace as wide as the pad it enters is as wide as it gets
+        if width < wanted - NARROWED_MM:
+            via = _run_via(board, pad, width)
+            if via is not None and width >= min(wanted, via) - NARROWED_MM:
+                continue
+            gate.add(Finding("board", (pad.label, net),
+                             f"trace is {width:.2f} mm wide where the reference board drew {was[key][1]:.2f} mm",
+                             at=pad.at, measured=width, limit=wanted))
+    gate.numbers.update(pads_judged=judged)
     return gate.close()
 
 
