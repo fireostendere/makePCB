@@ -449,6 +449,23 @@ def test_a_zigzag_fails_and_a_detour_is_a_remark(tmp_path: Path) -> None:
     assert result.status == "REMARK" and "detour (a remark): 14.0 mm routed" in text(result)
 
 
+def test_a_trace_led_round_a_via_of_another_net_fails(tmp_path: Path) -> None:
+    def board(name: str, points: list[tuple]) -> GateResult:
+        pcb = Pcb()
+        pcb.comp("R1", "Chip", (5, 5), {1: "B", 2: "A"}, silk=None)
+        pcb.via("B", (8.0, 7.0))
+        pcb.trace("A", points)
+        (tmp_path / name).mkdir()
+        return gate(pcb.write(tmp_path / name), "PCB-JOGS")
+
+    past = board("past", [(7.4, 6.0), (7.4, 8.0, 0, 0.2)])
+    assert past.numbers["hooks"] == 0 and past.status == "PASS"
+    hook = board("hook", [(7.4, 6.2), (7.4, 7.2, 0, 0.2), (7.8, 7.6, 0, 0.2), (8.2, 7.6, 0, 0.2),
+                          (8.6, 7.2, 0, 0.2), (8.6, 6.2, 0, 0.2)])
+    assert hook.status == "FAIL" and hook.numbers["hooks"] == 1
+    assert "runs round" in text(hook) and "a via of B" in text(hook)
+
+
 # ------------------------------------------------------------------------- PCB-REFDES
 
 

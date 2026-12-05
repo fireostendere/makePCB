@@ -2947,17 +2947,72 @@ def _pair_nets(board: Board) -> set[str]:
     return named | {n for pos, neg, _ in board.diff_pairs for n in (pos, neg)}
 
 
+HOOK_REACH_MM = 0.6     # copper within this of another net's via edge runs past the via ...
+HOOK_ARC_DEG = 180.0    # ... and round more than this much of it, it is a hook round the via
+
+
+def _hooks(board: Board, pairs: set[str]) -> list[Finding]:
+    """One net's joined copper on a layer that runs round more than HOOK_ARC_DEG of another net's via, seen from
+    the via and within HOOK_REACH_MM of its edge: a spur led round the via instead of past one side of it
+    (the fixture's Net 155 at U18: a T off the trunk, three sides of the GND via, a via on the next pin's row)."""
+    by_layer: dict[int, list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        if s.net not in pairs and not s.arc:
+            by_layer[s.layer].append(s)
+
+    def touch(s: Segment, t: Segment) -> bool:
+        return any(distance(Shape((q,), 0.0), Shape((u.a, u.b), 0.0)) < 2e-3
+                   for q, u in ((s.a, t), (s.b, t), (t.a, s), (t.b, s)))
+
+    out: list[Finding] = []
+    for via in board.pads:
+        if not via.via or not via.net:
+            continue
+        reach = via.shape.radius + HOOK_REACH_MM
+        cx, cy = via.at
+        for layer, segs in by_layer.items():
+            if via.layers is not None and layer not in via.layers:
+                continue
+            chains: list[list[Segment]] = []     # of one net, touching each other, near the via
+            for s in segs:
+                if (s.net == via.net or not (min(s.a[0], s.b[0]) - reach <= cx <= max(s.a[0], s.b[0]) + reach
+                                             and min(s.a[1], s.b[1]) - reach <= cy <= max(s.a[1], s.b[1]) + reach)
+                        or distance(Shape((s.a, s.b), 0.0), Shape((via.at,), 0.0)) >= reach):
+                    continue
+                joined = [k for k, c in enumerate(chains) if c[0].net == s.net and any(touch(s, t) for t in c)]
+                chains = [c for k, c in enumerate(chains) if k not in joined] + \
+                    [[s] + [t for k in joined for t in chains[k]]]
+            for chain in chains:
+                angles: list[float] = []
+                for s in chain:
+                    steps = max(1, math.ceil(s.length / 0.05))
+                    for k in range(steps + 1):
+                        x = s.a[0] + (s.b[0] - s.a[0]) * k / steps
+                        y = s.a[1] + (s.b[1] - s.a[1]) * k / steps
+                        if math.hypot(x - cx, y - cy) <= reach:
+                            angles.append(math.degrees(math.atan2(y - cy, x - cx)) % 360.0)
+                angles.sort()
+                arc = 360.0 - max(b - a for a, b in zip(angles, [*angles[1:], angles[0] + 360.0], strict=True))
+                if arc > HOOK_ARC_DEG:
+                    out.append(Finding(board.layer_name(layer), (chain[0].net, chain[0].label),
+                                       f"hook: the net's copper runs round {arc:.0f} degrees of a via of "
+                                       f"{via.net}: lay it past one side of the via", at=via.at,
+                                       measured=arc, limit=HOOK_ARC_DEG))
+    return out
+
+
 def jogs(layout: Layout) -> GateResult:
     """No needless bends. A zigzag, two consecutive bends of a trace that cancel (the runs before and
     after them parallel and on their way) over an offset under JOG_OFFSET_MM, fails. A trace more
     than DETOUR_FACTOR times, and DETOUR_SLACK_MM longer than, the shortest 0/45/90 path between its
-    two ends is a remark: whether the board forces the detour is not in the file. Segments shorter
+    two ends is a remark: whether the board forces the detour is not in the file. A hook, one net's
+    copper led round more than HOOK_ARC_DEG of another net's via, fails. Segments shorter
     than ANGLE_MIN_SEGMENT_MM are rounding; the nets of differential pairs, whose meanders match
     their lengths, are left out (PCB-DIFFPAIR)."""
     board = layout.board
     gate = GateResult("PCB-JOGS", "no needless bends: no zigzag, no detour",
                       limits={"zigzag_offset_mm": JOG_OFFSET_MM, "detour_factor": DETOUR_FACTOR,
-                              "detour_slack_mm": DETOUR_SLACK_MM})
+                              "detour_slack_mm": DETOUR_SLACK_MM, "hook_arc_deg": HOOK_ARC_DEG})
     pairs = _pair_nets(board)
     by_trace: dict[int, list[Segment]] = defaultdict(list)
     for s in board.segments:
@@ -2997,8 +3052,12 @@ def jogs(layout: Layout) -> GateResult:
                              f"detour (a remark): {routed:.1f} mm routed where the shortest 0/45/90 path "
                              f"between its ends is {shortest:.1f} mm", at=segs[0].a,
                              measured=routed / shortest, limit=DETOUR_FACTOR))
-    gate.blocks = zigzags > 0 or not detours
-    gate.numbers.update(traces=len(by_trace), zigzags=zigzags, detours=detours, pair_traces_left_out=skipped)
+    hooks = _hooks(board, pairs)
+    for finding in hooks:
+        gate.add(finding)
+    gate.blocks = zigzags > 0 or bool(hooks) or not detours
+    gate.numbers.update(traces=len(by_trace), zigzags=zigzags, hooks=len(hooks), detours=detours,
+                        pair_traces_left_out=skipped)
     return gate.close()
 
 
