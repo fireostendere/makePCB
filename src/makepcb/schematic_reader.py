@@ -1,8 +1,8 @@
 """One reading of a schematic file that every schematic gate shares.
 
 Conventions, checked on DipTrace 5.3 files: Y points up, the sheet origin is the middle
-of the page, a part is flipped in its own frame, then rotated counter-clockwise by
-``Angle`` radians, a pin runs from its base ``(X, Y)`` by ``Length`` in the direction
+of the page, a part is rotated counter-clockwise by ``Angle`` radians (a flipped part has a
+style of its own, drawn flipped already: ``HorzFlip``/``VertFlip`` only say so), a pin runs from its base ``(X, Y)`` by ``Length`` in the direction
 ``(-cos, sin)`` of ``Orientation`` degrees, and a marking offset is in sheet axes.
 ``Sheet="n"`` on a part, wire or shape is the position of the sheet in the list, as in
 the rest of this package; DipTrace's own files number their sheets that way.
@@ -19,7 +19,7 @@ from typing import Any
 
 from .xml_load import Export, load_export
 from .geom import Box, Point, Shape, box_of, box_union, rectangle, transform
-from .text import block_size, text_corners, text_size
+from .text import block_size, marking_anchor, marking_size, text_corners, text_size
 
 
 # Used when the file has no Schematic/Settings/Markings font size.
@@ -281,9 +281,10 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
             no_symbol.append(part.refdes)
             continue
 
-        def place(p: Point, at: Point = at, angle: float = angle, flip_x: bool = flip_x,
-                  flip_y: bool = flip_y) -> Point:
-            return transform(p, at=at, angle=angle, flip_x=flip_x, flip_y=flip_y)
+        # DipTrace gives a flipped part its own style, drawn flipped already: HorzFlip/VertFlip only say so. Flipped
+        # once more, the pins of a kvm_modem export met their wires at 86 of 187 tips, as drawn at 180 (2026-12-08)
+        def place(p: Point, at: Point = at, angle: float = angle) -> Point:
+            return transform(p, at=at, angle=angle)
 
         placed = element.findall("Pins/Pin")
         show_numbers = numbers_on and element.get("ShowNumbers") != "Hide"
@@ -334,11 +335,12 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
             marking = element.find(tag + "Marking")
             if marking is None or not shown_text or not _visible(marking, global_show[tag]):
                 continue
-            size = text_size(shown_text, points)
+            size = marking_size(shown_text, points)  # the board's vector font: DipTrace's PDF of a sheet agreed
             if marking.get("Align") == "Position":
-                corners = text_corners((at[0] + _f(marking, "X"), at[1] + _f(marking, "Y")), size,
-                                       marking.get("Horz") or "Center",
-                                       marking.get("Vert") or "Center", _f(marking, "Angle"))
+                spin = _f(marking, "Angle")
+                anchor = marking_anchor((at[0] + _f(marking, "X"), at[1] + _f(marking, "Y")),
+                                        marking.get("Vert") or "Center", points, spin)
+                corners = text_corners(anchor, size, marking.get("Horz") or "Center", "Center", spin)
                 guessed = False
             else:  # DipTrace decides: assume RefDes above the body, everything else below
                 above = role == "refdes"

@@ -11,8 +11,10 @@ A marking offset is in board axes, it does not turn with the component.
 
 from __future__ import annotations
 
+import base64
 import math
 import xml.etree.ElementTree as ET
+import zlib
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,10 +23,11 @@ from typing import Any
 
 from .xml_load import Export, load_export
 from .geom import Point, Shape, box_of, distance, point_in_polygon, rectangle, transform
-from .text import HEIGHT_MM_PER_PT, block_size, text_corners
+from .text import HEIGHT_MM_PER_PT, block_size, marking_anchor, marking_size, text_corners
 
 ELLIPSE_SIDES = 24  # a non-round ellipse pad becomes a polygon of this many sides
 MIRROR_ATTRIBUTES = ("Mirror", "Mirrored", "TextMirror", "Flip", "HorzFlip")
+DEFAULT_LINE_MM = 0.127  # a drawn shape without LineWidth
 
 
 def _f(element: ET.Element, name: str, default: float = 0.0) -> float:
@@ -70,6 +73,29 @@ def _fill(element: ET.Element | None, line_width: float) -> Fill | None:
                 [(Shape(((spokes[i], spokes[i + 1]), (spokes[i + 2], spokes[i + 3])),
                         spokes[i + 4] / 2.0), int(spokes[i + 5]))
                  for i in range(0, len(spokes), 6)], line_width, outlines)
+
+
+def _packed_fills(text: str | None) -> dict[str, ET.Element]:
+    """<CopperPourFillsZ>, the form DipTrace 5 saves by default: the same fill as <CopperPourFills>,
+    as base64 of a raw deflate stream of text lines. "F id" opens a pour; "L n" is followed by n
+    hatch lines of five numbers, "S n" by n spokes of six, "P island n" by n points. Returns the
+    <Fill> elements _fill() reads; a text that does not unpack gives none (the fill is computed)."""
+    fills: dict[str, ET.Element] = {}
+    try:
+        lines = zlib.decompress(base64.b64decode((text or "").strip()), -15).decode().split("\n")
+    except (ValueError, zlib.error):
+        return fills
+    fill = None
+    for line in lines:
+        kind, _, rest = line.partition(" ")
+        if kind == "F":
+            fill = fills[rest.strip()] = ET.Element("Fill", Id=rest.strip())
+        elif fill is not None and kind in ("L", "S"):
+            ET.SubElement(fill, kind).text = rest.partition(" ")[2]
+        elif fill is not None and kind == "P":
+            island, _, points = rest.partition(" ")
+            ET.SubElement(fill, "P", r=island).text = points.partition(" ")[2]
+    return fills
 
 
 @dataclass
@@ -325,15 +351,24 @@ def _paste(
 
 
 def _stroke(element: ET.Element, place: Callable[[Point], Point]) -> Shape | None:
-    """A drawn shape: a line or polyline as itself, a polygon as its area, an obround (a pin-1
-    dot) as a capsule in its box, anything else (an arc, a rectangle) as its box, filled."""
+    """A drawn shape: a line or polyline as itself, a polygon as its area, a rectangle as its
+    outline (DipTrace fills only FillRect), an obround (a pin-1 dot) as a capsule in its box,
+    anything else (an arc, a filled rectangle) as its box, filled."""
     drawn = _points(element)
     if not drawn:
         return None
-    kind, half = element.get("Type") or "?", _f(element, "LineWidth") / 2.0
+    # A line with no LineWidth is drawn 0.127 mm wide; a filled shape without one is its own size (DipTrace's own
+    # PDF and DRC, 2026-12-08)
+    kind = element.get("Type") or "?"
+    width = _f(element, "LineWidth") if element.get("LineWidth") is not None or kind.startswith("Fill") \
+        or kind == "Polygon" else DEFAULT_LINE_MM
+    half = width / 2.0
     if kind in ("Line", "Polyline", "Polygon"):
         return Shape(tuple(place(p) for p in drawn), half, filled=kind == "Polygon")
     x0, y0, x1, y1 = box_of(drawn)
+    if kind == "Rectangle":
+        ring = rectangle((x0, y0, x1, y1)).points
+        return Shape(tuple(place(p) for p in (*ring, ring[0])), half)
     if kind.endswith("Obround"):
         r, cx, cy = min(x1 - x0, y1 - y0) / 2.0, (x0 + x1) / 2.0, (y0 + y1) / 2.0
         ends = ((x0 + r, cy), (x1 - r, cy)) if x1 - x0 >= y1 - y0 else ((cx, y0 + r), (cx, y1 - r))
@@ -455,6 +490,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         size, hole = via_styles.get(style or "", (0.0, 0.0))
         return Pad("via", "", net, None, Shape((at,), size / 2.0), at, hole, via=True)
 
+    pad_at: dict[tuple[str, str], Point] = {}  # (component Id, pad Id): what a ratline names its ends by
     for comp in board.findall("Components/Component"):
         at = (_f(comp, "X"), _f(comp, "Y"))
         pad_nets = {p.get("Id") or "": nets.get(p.get("NetId") or "") or None
@@ -463,6 +499,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                     for p in comp.findall("Pads/Pad")}
         if comp.get("Type") == "Via":
             pads.append(via(next(iter(pad_nets.values()), None), at, comp.get("ViaStyle")))
+            pad_at.update(((comp.get("Id") or "", pad), at) for pad in pad_nets)
             continue
         components += 1
         refdes = comp.findtext("RefDes") or f"component {comp.get('Id')}"
@@ -506,6 +543,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                             None if through else frozenset({side}), shape, centre, hole,
                             paste=paste, internal=internal.get(pad.get("Id") or "", -1),
                             angle=angle - turn if under else angle + turn))
+            pad_at[comp.get("Id") or "", pad.get("Id") or ""] = centre
             if hole:
                 holes.append((centre, hole, refdes))
         for hole_el in pattern.findall("Holes/Hole") if pattern is not None else []:
@@ -542,13 +580,20 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                     continue
                 layer = f"{'Bottom' if under else 'Top'} {kind}"
                 placed = mark.get("Align") == "Position"
-                size = block_size([value], points or 0.0)
-                corners = text_corners((at[0] + _f(mark, "X"), at[1] + _f(mark, "Y")), size,
-                                       mark.get("Horz") or "Center", mark.get("Vert") or "Center",
-                                       _f(mark, "Angle")) if placed else [at]
+                size = marking_size(value, points or 0.0)
+                # DipTrace draws a positioned marking in its part's frame: the offset turns with the part
+                # and the text's angle is the part's plus the marking's, on the bottom side too (not
+                # mirrored); Vert="Bottom" is the font's descent line, the middle of the letters
+                # text.MARK_DESCENT_MM_PER_PT above it (DipTrace's own PDF of a refilled board, 2026-12-08)
+                spin, vert = _f(mark, "Angle"), mark.get("Vert") or "Center"
+                anchor = (_f(mark, "X"), _f(mark, "Y"))
+                if vert == "Bottom":  # Top is measured on a schematic only, so it keeps the plain box here
+                    anchor, vert = marking_anchor(anchor, vert, points or 0.0, spin), "Center"
+                corners = [transform(p, at=at, angle=angle) for p in text_corners(
+                    anchor, size, mark.get("Horz") or "Center", vert, spin)] if placed else [at]
                 texts.append(BoardText(layer, refdes, value, Shape(tuple(corners), filled=placed),
                                        HEIGHT_MM_PER_PT * points if points else None,
-                                       _f(mark, "Angle"), _mirrored(mark), placed))
+                                       angle + spin, _mirrored(mark), placed))
 
     segments: list[Segment] = []
     turns: list[Turn] = []
@@ -588,6 +633,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                                         start, here, trace_id, arc))
             trace_id += 1
     fills = {f.get("Id"): f for f in board.findall("CopperPourFills/Fill")}
+    fills.update(_packed_fills(board.findtext("CopperPourFillsZ")))
     pours = []
     for p in board.findall("CopperPours/CopperPour"):
         spoke, smd = p.get("Spoke") or "", p.get("SMD_Separate") == "Y"
@@ -676,7 +722,9 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         path=path, source_sha256=export.sha256, outline=outline, layers=layers, layer_names=layer_names, pads=pads,
         segments=segments, turns=turns, pours=pours, texts=texts, strokes=strokes, holes=holes,
         ratlines=len(ratlines) if ratlines is not None else 0,
-        ratline_ends=[((_f(line, "X1"), _f(line, "Y1")), (_f(line, "X2"), _f(line, "Y2")))
+        # by the pads it names: DipTrace keeps a hidden ratline's X, Y as they were before its part was moved
+        ratline_ends=[(pad_at.get((line.get("Comp1") or "", line.get("Pad1") or ""), (_f(line, "X1"), _f(line, "Y1"))),
+                       pad_at.get((line.get("Comp2") or "", line.get("Pad2") or ""), (_f(line, "X2"), _f(line, "Y2"))))
                       for line in (ratlines if ratlines is not None else ())],
         clearances=clearances,
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")

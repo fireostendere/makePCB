@@ -108,6 +108,30 @@ def _said(results: list, gate_id: str) -> object:
     return next(g for g in results if g.id == gate_id).numbers["pour_fill"]
 
 
+def test_a_fill_saved_packed_is_read_like_the_plain_one(tmp_path: Path) -> None:
+    """DipTrace 5 saves <CopperPourFillsZ> by default: base64 of a raw deflate stream."""
+    import base64, re, zlib
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (10.0, 10.0), {1: "GND", 2: "GND"})
+    pcb.pour(0, fill=([(1.0, 1.0, 19.0, 19.0, 0)], [(10.0, 9.0, 10.0, 8.0, 0.3, 0)]), outlines=[([(1.0, 1.0), (19.0, 1.0), (19.0, 19.0)], 0)])
+    plain = read_board(pcb.write(tmp_path)).pours[0].fill
+    xml = pcb.xml().decode()
+    body = re.search(r'<Fill Id="0"><L>(.*?)</L><P r="0">(.*?)</P><S>(.*?)</S></Fill>', xml)
+    hatch, ring, spokes = (body.group(k).split() for k in (1, 2, 3))
+    packed = (f"F 0\nL {len(hatch) // 5} {' '.join(hatch)}\nP 0 {len(ring) // 2} {' '.join(ring)}\n"
+              f"S {len(spokes) // 6} {' '.join(spokes)}\n")
+    squeeze = zlib.compressobj(wbits=-15)
+    text = base64.b64encode(squeeze.compress(packed.encode()) + squeeze.flush()).decode()
+    xml, n = re.subn(r"<CopperPourFills>.*?</CopperPourFills>", f"<CopperPourFillsZ>{text}</CopperPourFillsZ>", xml)
+    assert n == 1
+    path = tmp_path / "packed.dipxml"
+    path.write_text(xml)
+    assert plain is not None and plain.spokes and plain.outlines and read_board(path).pours[0].fill == plain
+    assert _said(run_gates(path), "PCB-POUR") == "saved"
+    path.write_text(xml.replace(text, "not base64 !"))
+    assert read_board(path).pours[0].fill is None
+
+
 def test_the_gates_say_which_copper_they_judged(tmp_path: Path, capsys) -> None:
     pcb = Pcb()  # nothing of another net in the saved fill: it is fresh and read as saved
     pcb.comp("R1", "Chip", (10.0, 10.0), {1: "GND", 2: "GND"})

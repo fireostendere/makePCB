@@ -279,6 +279,27 @@ def test_a_footprint_mark_on_a_via_or_on_a_text_is_a_silk_finding(tmp_path: Path
     assert "a silk line or mark lies on a silk text" in text(result)
 
 
+def test_a_silk_rectangle_is_its_outline_and_a_via_inside_it_is_clear(tmp_path: Path) -> None:
+    """DipTrace fills only a FillRect: a Rectangle is four lines, so a via 1 mm inside one touches no silk."""
+    def found(kind: str) -> GateResult:
+        pcb = Pcb()
+        pcb.via("X", (10, 10))
+        pcb.shapes.append(f'<Shape Id="0" Layer="Top Silk" LineWidth="0.15" {line((7, 7), (13, 13), kind=kind)}</Shape>')
+        return gate(pcb.write(tmp_path), "PCB-SILK")
+    assert not [f for f in found("Rectangle").findings if "via X" in str(f.objects)]
+    assert [f for f in found("FillRect").findings if "via X" in str(f.objects)]
+
+
+def test_a_silk_line_without_a_width_is_drawn_0_127_wide(tmp_path: Path) -> None:
+    from makepcb.board_reader import read_board
+    pcb = Pcb()
+    pcb.shapes.append(f'<Shape Id="0" Layer="Top Silk" {line((7, 7), (13, 7), kind="Line")}</Shape>')
+    pcb.shapes.append(f'<Shape Id="1" Layer="Top Silk" LineWidth="0.2" {line((7, 9), (13, 9), kind="Line")}</Shape>')
+    pcb.shapes.append(f'<Shape Id="2" Layer="Top Silk" {line((7, 11), (7.5, 11.5), kind="FillObround")}</Shape>')
+    widths = sorted(round(2 * s.radius, 3) for _layer, s, _label in read_board(pcb.write(tmp_path)).strokes)
+    assert widths == [0.127, 0.2, 0.5]   # a filled dot is its own size
+
+
 def test_a_footprint_mark_turns_with_its_part(tmp_path: Path) -> None:
     from makepcb.board_reader import read_board
 
@@ -481,6 +502,23 @@ def test_every_refdes_is_on_its_silk_readable_and_clear_of_pads(tmp_path: Path) 
     assert "RefDes is not on the silk of its side" in text(result)
 
 
+def test_a_positioned_refdes_turns_with_its_part(tmp_path: Path) -> None:
+    """DipTrace draws a marking's offset in the part's frame and adds the part's angle to the text's, on the bottom
+    side too; Vert="Bottom" is the descent line, 0.243 mm/pt under the middle of the letters (its own PDF, 2026-12-08)."""
+    from makepcb.board_reader import read_board
+    pcb = base_board()
+    pcb.comp("Q1", "Chip", (10, 30), {1: "A", 2: "B"}, angle=math.pi / 2, silk=(2.0, 0.0))
+    pcb.comp("Q2", "Chip", (20, 30), {1: "A", 2: "B"}, angle=math.pi, side="Bottom", silk=(0.0, 2.0),
+             mark='Align="Position" Angle="1.5707963"')
+    pcb.comp("Q3", "Chip", (30, 30), {1: "A", 2: "B"}, silk=(0.0, -2.0))
+    path = pcb.write(tmp_path)
+    path.write_text(path.read_text().replace('Vert="Center" X="0.0" Y="-2.0"', 'Vert="Bottom" X="0.0" Y="-2.0"'))
+    marks = {t.owner: t for t in read_board(path).texts if t.owner == t.text}
+    centre = {r: [round(c, 3) for c in marks[r].shape.centre()] for r in ("Q1", "Q2", "Q3")}
+    assert centre == {"Q1": [10.0, 32.0], "Q2": [20.0, 28.0], "Q3": [30.0, round(28.0 + 0.243 * 3, 3)]}
+    assert math.isclose(marks["Q1"].angle, math.pi / 2) and math.isclose(marks["Q2"].angle, 1.5 * math.pi, rel_tol=1e-6)
+
+
 # ------------------------------------------------------------------------- PCB-PAIRFANOUT
 
 
@@ -496,6 +534,38 @@ def fanout(tmp_path: Path, pattern: str, dp: list[tuple], dm: list[tuple]) -> Ga
 def test_a_pair_straight_through_a_part_at_its_pitch_passes(tmp_path: Path) -> None:
     result = fanout(tmp_path, "Pair", [[(9.75, 3), (9.75, 10, 0, 0.2)], [(9.75, 10), (9.75, 17, 0, 0.2)]],
                     [[(10.25, 3), (10.25, 10, 0, 0.2)], [(10.25, 10), (10.25, 17, 0, 0.2)]])
+    assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
+
+
+def test_a_bend_of_the_pair_right_after_the_part_is_not_its_fan_out(tmp_path: Path) -> None:
+    """The pair turns 45 degrees 2 mm past the part: the outer line's corner lies 0.5 * tan(22.5) = 0.207 mm further on,
+    so its segment from the pad is that much longer than the inner line's. Both run beside each other from the pad."""
+    result = fanout(tmp_path, "Pair", [[(9.75, 3), (9.75, 10, 0, 0.2)], [(9.75, 10), (9.75, 12, 0, 0.2), (8.75, 13, 0, 0.2)]],
+                    [[(10.25, 3), (10.25, 10, 0, 0.2)], [(10.25, 10), (10.25, 12.2071, 0, 0.2), (9.25, 13.2071, 0, 0.2)]])
+    assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
+
+
+def test_a_declared_pair_that_necks_for_most_of_its_length_is_still_coupled(tmp_path: Path) -> None:
+    """A pair runs 0.5 mm apart through the part and 1 mm on, then 0.42 mm apart for 13 mm, as between the holes of a
+    connector: its pitch is the 0.5 mm, and the neck, no closer than the pair's gap rule, is coupled run too."""
+    pcb = Pcb()
+    pcb.comp("D1", "Pair", (10, 10), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    pcb.diff_pairs = [("USB_DP", "USB_DM")]
+    for net, x, to in (("USB_DP", 9.75, 9.79), ("USB_DM", 10.25, 10.21)):
+        pcb.trace(net, [(x, 3), (x, 10, 0, 0.2)])
+        pcb.trace(net, [(x, 10), (x, 11, 0, 0.2), (to, 11.04, 0, 0.2), (to, 24, 0, 0.2)])
+    result = gate(pcb.write(tmp_path), "PCB-PAIRFANOUT")
+    assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
+
+
+def test_a_pair_that_runs_at_45_degrees_is_judged_along_its_own_direction(tmp_path: Path) -> None:
+    """The pair comes diagonally, 0.5 mm apart, to pads 2 mm apart: each line steps 0.65 mm along an axis and runs on
+    diagonally to its pad, here in two segments. Its one oblique run per side is the step, not the diagonals."""
+    dp = [[(2, 2.354), (8, 8.354, 0, 0.2), (8, 9, 0, 0.2), (8.5, 9.5, 0, 0.2), (9, 10, 0, 0.2)],
+          [(9, 10), (9.5, 10.5, 0, 0.2), (10, 11, 0, 0.2), (10.646, 11, 0, 0.2), (16, 16.354, 0, 0.2)]]
+    dm = [[(2.354, 2), (9.354, 9, 0, 0.2), (10, 9, 0, 0.2), (10.5, 9.5, 0, 0.2), (11, 10, 0, 0.2)],
+          [(11, 10), (11.5, 10.5, 0, 0.2), (12, 11, 0, 0.2), (12, 11.646, 0, 0.2), (16.354, 16, 0, 0.2)]]
+    result = fanout(tmp_path, "Chip", dp, dm)
     assert result.status == "PASS" and result.numbers["in_pair_parts"] == 1
 
 

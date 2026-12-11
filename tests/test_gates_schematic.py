@@ -51,6 +51,13 @@ def test_the_base_schematic_passes_every_gate(tmp_path: Path) -> None:
     assert all(g.numbers["sheets_checked"] == 1 for g in results if "sheets_checked" in g.numbers)
 
 
+def test_a_flipped_part_is_drawn_by_its_own_style_not_flipped_again(tmp_path: Path) -> None:
+    """DipTrace gives a flipped part its own style with the pins already mirrored; HorzFlip only says so."""
+    path = base_schematic().write(tmp_path)
+    path.write_text(path.read_text().replace('<Part Id="1" ', '<Part Id="1" HorzFlip="Y" VertFlip="Y" ', 1))
+    assert failed(path) == failed(base_schematic().write(tmp_path, "plain.dchxml"))
+
+
 def test_results_are_deterministic_and_json_serialisable(tmp_path: Path) -> None:
     path = base_schematic(r1_marks={"RefDes": (4, 1.2), "Value": (0, -12)}).write(tmp_path)
     first = json.dumps([g.to_dict() for g in run_gates(path)], sort_keys=True)
@@ -212,10 +219,31 @@ def test_the_font_model_is_the_measured_one() -> None:
     assert (width, height) == pytest.approx((16.92, 2.52))  # not 8 x 3.45 = 27.6 mm
 
 
+def test_a_schematic_marking_sits_where_diptrace_draws_it(tmp_path: Path) -> None:
+    """The board's vector font and alignment: per-character width, Top/Bottom 0.243 mm/pt off the letters' middle
+    (DipTrace's PDF of the kvm_modem USB sheet, 6 pt, 2026-12-08)."""
+    from makepcb.schematic_reader import DEFAULT_FONT_PT, read_schematic
+    from makepcb.text import MARK_DESCENT_MM_PER_PT, marking_size
+
+    def box(vert: str) -> tuple[float, ...]:
+        path = base_schematic().write(tmp_path, f"{vert}.dchxml")
+        path.write_text(path.read_text().replace('<RefDesMarking Show="Show" Align="Position" Horz="Center" '
+                                                 'Vert="Center"', f'<RefDesMarking Show="Show" Align="Position" '
+                                                 f'Horz="Center" Vert="{vert}"', 1))
+        part = next(p for p in read_schematic(path).parts.values() if p.refdes == "R1")
+        return next(t.box for t in part.texts if t.role == "refdes")
+
+    centre, top, bottom = box("Center"), box("Top"), box("Bottom")
+    lift = MARK_DESCENT_MM_PER_PT * DEFAULT_FONT_PT
+    assert top[1] == pytest.approx(centre[1] - lift) and bottom[1] == pytest.approx(centre[1] + lift)
+    assert centre[2] - centre[0] == pytest.approx(marking_size("R1", DEFAULT_FONT_PT)[0])
+
+
 @pytest.mark.parametrize(("marks", "on"), [
-    ({"RefDes": (4, 1.2), "Value": (0, -3)}, {"a pin stub", "a wire"}),
+    ({"RefDes": (4, 1.2), "Value": (0, -3)}, {"a pin stub", "a wire", "the outline of its own symbol"}),
     ({"RefDes": (0, 3), "Value": (0, 3)}, {"another text"}),
     ({"RefDes": (20, 1.2), "Value": (0, -3)}, {"a foreign symbol", "another text"}),
+    ({"RefDes": (0, 1.0), "Value": (0, -3)}, {"the outline of its own symbol"}),
 ])
 def test_text_on_something_fails_the_text_gate(tmp_path: Path, marks, on) -> None:
     path = base_schematic(r1_marks=marks).write(tmp_path)

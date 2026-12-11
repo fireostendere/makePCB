@@ -6,6 +6,7 @@ import json
 import math
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 from makepcb.synthetic import Pcb, base_board, board_schematic, native_board_run
@@ -76,13 +77,13 @@ def test_the_two_nets_of_a_declared_pair_keep_its_gap(tmp_path: Path) -> None:
     assert "LANE_P / LANE_N" in pairs.numbers["lengths_mm"]
 
 
-def _lanes_over(tmp_path: Path, boxes: list[tuple[float, float, float, float, int]]) -> GateResult:
+def _lanes_over(tmp_path: Path, boxes: list[tuple[float, float, float, float, int]], **pour: Any) -> GateResult:
     """A declared pair on Top, 0.5 mm apart, over a Bottom pour filled with these boxes."""
     pcb = Pcb()
     pcb.diff_pairs = [("LANE_P", "LANE_N")]
     pcb.trace("LANE_P", [(3, 10), (17, 10, 0, 0.2)])
     pcb.trace("LANE_N", [(3, 10.5), (17, 10.5, 0, 0.2)])
-    pcb.pour(1, net="GND", fill=(boxes, []))
+    pcb.pour(1, net="GND", fill=(boxes, []), **pour)
     return gate(pcb.write(tmp_path), "PCB-REFPLANE")
 
 
@@ -100,6 +101,15 @@ def test_a_pair_over_a_split_in_the_plane_fails(tmp_path: Path) -> None:
 def test_a_hole_narrower_than_the_lane_is_counted_not_failed(tmp_path: Path) -> None:
     found = _lanes_over(tmp_path, [(1, 1, 9.8, 19, 0), (10.05, 1, 19, 19, 1)])  # 0.15 mm
     assert found.status == "PASS" and found.numbers["centre_over_holes_mm"] > 0
+
+
+def test_the_line_round_an_island_is_plane_copper_too(tmp_path: Path) -> None:
+    """DipTrace ends the hatch lines short of a round clearance hole and draws the island's outline there:
+    a lane beside a via at the rule's clearance is over that line, not over a gap."""
+    boxes = [(1, 1, 9.8, 19, 0), (10.4, 1, 19, 19, 0)]
+    assert _lanes_over(tmp_path, boxes, line_width=0.2).status == "FAIL"
+    edge = [(((x, 9.0), (x, 11.5)), 0) for x in (10.0, 10.2)]
+    assert _lanes_over(tmp_path, boxes, outlines=edge, line_width=0.2).status == "PASS"
 
 
 def test_without_poured_copper_the_plane_is_not_judged(tmp_path: Path) -> None:
@@ -132,17 +142,25 @@ def test_clearances_are_read_as_diptrace_5_3_writes_them(tmp_path: Path) -> None
         assert board.clearances[0]["TraceToTrace"] == 0.09 and board.class_clearance == expected
 
 
-def test_pads_a_part_joins_inside_itself_are_one_piece(tmp_path: Path) -> None:
-    """A flow-through ESD array: the line enters on one pin and leaves on its partner; DipTrace
-    marks the two pads with one InternalConnection group."""
-    for internal, status in (({1: 0, 2: 0}, "PASS"), (None, "FAIL")):
+def test_pads_marked_as_joined_inside_a_part_still_need_copper(tmp_path: Path) -> None:
+    """A flow-through ESD array: the line enters on one pin and leaves on its partner. DipTrace marks
+    the two pads with one InternalConnection group; the data sheet may call the partner NC, so only
+    a trace between them makes the net whole."""
+    for strap, status in ((True, "PASS"), (False, "FAIL")):
         pcb = Pcb()
-        pcb.comp("U1", "Chip", (10, 10), {1: "SIG", 2: "SIG"}, internal=internal)
+        pcb.comp("U1", "Chip", (10, 10), {1: "SIG", 2: "SIG"}, internal={1: 0, 2: 0})
         pcb.comp("R1", "Chip", (5, 10), {1: "A", 2: "SIG"})
         pcb.comp("R2", "Chip", (15, 10), {1: "SIG", 2: "B"})
         pcb.trace("SIG", [(6, 10), (9, 10, 0, 0.25)])
         pcb.trace("SIG", [(11, 10), (14, 10, 0, 0.25)])
-        assert unrouted(Layout(read_board(pcb.write(tmp_path)))).status == status
+        if strap:
+            pcb.trace("SIG", [(9, 10), (11, 10, 0, 0.25)])
+        layout = Layout(read_board(pcb.write(tmp_path)))
+        gate = unrouted(layout)
+        assert gate.status == status
+        assert strap or "not copper" in gate.findings[0].message
+    (tmp_path / "rules.json").write_text('{"joined_inside": ["U1", "U9"]}')   # U1's data sheet joins them
+    assert [f.objects for f in unrouted(layout, tmp_path / "rules.json").findings] == [("U9",)]
 
 
 def test_a_via_mark_is_drilled_only_where_copper_changes_layer(tmp_path: Path) -> None:
@@ -325,6 +343,10 @@ def test_a_ratline_over_poured_copper_is_not_an_open(tmp_path: Path) -> None:
     result = as_saved(_poured(whole, line).write(tmp_path))
     assert result.status == "PASS"  # DipTrace leaves the ratline in the file after pouring
     assert (result.numbers["ratlines"], result.numbers["ratlines_between_joined_pads"]) == (1, 1)
+    # a hidden ratline keeps the X, Y it had before its part was moved: its ends are the pads it names
+    moved = '<Ratline X1="15.9" Y1="12.3" X2="4.27" Y2="5" Comp1="2" Pad1="2" Comp2="0" Pad2="2"/>'
+    result = as_saved(_poured(whole, moved).write(tmp_path))
+    assert result.status == "PASS" and result.numbers["ratlines_between_joined_pads"] == 1
     short = ([(1.0, 1.0, 13.0, 19.0, 0)], [])
     result = as_saved(_poured(short, line).write(tmp_path))
     assert result.status == "FAIL" and "the file holds ratlines" in messages(result)
@@ -569,6 +591,15 @@ def test_silk_height_follows_the_font_model_and_vertical_text_is_readable(tmp_pa
     assert failed(sideways.write(tmp_path, "sideways.dipxml")) == set()
 
 
+def test_a_marking_is_as_long_as_diptrace_draws_its_characters() -> None:
+    """Measured in DipTrace's PDF at 3 pt: SBU2_B_MCU's ink is 7.80 mm long, USB_POWER's 7.03, III's 0.59."""
+    from makepcb.text import marking_size
+    assert marking_size("SBU2_B_MCU", 3.0)[0] == pytest.approx(7.80 + 0.12, abs=0.02)
+    assert marking_size("USB_POWER", 3.0)[0] == pytest.approx(7.03 + 0.12, abs=0.02)
+    assert marking_size("III", 3.0)[0] < 0.75 and marking_size("R1", 3.0)[1] == pytest.approx(0.84)
+    assert marking_size("SBU2_A", 3.0)[1] == pytest.approx(1.14)   # "_" hangs 0.15 mm under the capitals
+
+
 def test_a_silk_line_drawn_over_a_pad_fails_the_silk_gate(tmp_path: Path) -> None:
     pcb = base_board()
     pcb.shapes.append('<Shape Id="0" Type="Line" Layer="Top Silk" LineWidth="0.15"><Points>'
@@ -610,6 +641,54 @@ def test_a_pair_that_differs_in_length_fails_the_pair_gate(tmp_path: Path) -> No
     finding = gate(path, "PCB-DIFFPAIR").findings[0]
     assert finding.objects == ("USB_DP", "USB_DM")
     assert (finding.measured, finding.limit) == (pytest.approx(1.4 + 2 ** 0.5 - 1.0, abs=1e-3), 1.5)
+
+
+def test_a_declared_pair_is_measured_along_each_path_not_by_its_copper(tmp_path: Path) -> None:
+    """Connector to mux: one line runs straight (10 mm) and carries a 2 mm branch, the other makes a detour (11.66 mm).
+    The copper of the two nets differs by 0.34 mm, the signal path by 1.66 mm."""
+    pcb = Pcb()
+    pcb.comp("J1", "Pair", (10, 10), {1: "LANE_P", 2: "LANE_N"}, silk=None)
+    pcb.comp("U1", "Pair", (10, 20), {1: "LANE_P", 2: "LANE_N"}, silk=None)
+    pcb.diff_pairs = [("LANE_P", "LANE_N")]
+    pcb.trace("LANE_P", [(9.75, 10), (9.75, 15, 0, 0.2), (9.75, 20, 0, 0.2)])
+    pcb.trace("LANE_P", [(9.75, 15), (7.75, 15, 0, 0.2)])
+    pcb.trace("LANE_N", [(10.25, 10), (10.25, 13, 0, 0.2), (12.25, 15, 0, 0.2), (10.25, 17, 0, 0.2), (10.25, 20, 0, 0.2)])
+    result = gate(pcb.write(tmp_path), "PCB-DIFFPAIR")
+    path, bump = sorted(result.findings, key=lambda f: "bump" in f.message)
+    assert result.status == "FAIL" and "path J1 pad 1 - U1 pad 1" in path.message
+    assert path.measured == pytest.approx(2 * 8 ** 0.5 - 4, abs=1e-3)
+    assert bump.objects[0] == "LANE_N" and "match without it" in bump.message   # the detour is all of the difference
+
+
+def _lane(n_bump_from: float) -> Pcb:
+    """Connector J1, ESD E1, mux U1 down one lane. P is 0.83 mm longer between E1 and U1 (it steps aside by 45
+    degree runs at both pads); N carries a 0.83 mm bump that starts at y = n_bump_from."""
+    pcb = Pcb()
+    for ref, y in (("J1", 10), ("E1", 20), ("U1", 30)):
+        pcb.comp(ref, "Pair", (10, y), {1: "LANE_P", 2: "LANE_N"}, silk=None)
+    pcb.diff_pairs = [("LANE_P", "LANE_N")]
+    pcb.trace("LANE_P", [(9.75, 10), (9.75, 20, 0, 0.2)])
+    pcb.trace("LANE_P", [(9.75, 20), (8.75, 21, 0, 0.2), (8.75, 29, 0, 0.2), (9.75, 30, 0, 0.2)])
+    y = n_bump_from
+    bump = [(10.25, y + 3, 0, 0.2), (11.25, y + 4, 0, 0.2), (11.25, y + 6, 0, 0.2), (10.25, y + 7, 0, 0.2)]
+    for top, bottom in ((10, 20), (20, 30)):
+        pcb.trace("LANE_N", [(10.25, top), *(bump if top == y else []), (10.25, bottom, 0, 0.2)])
+    return pcb
+
+
+def test_a_length_bump_where_the_lines_already_match_fails_the_pair_gate(tmp_path: Path) -> None:
+    """Owner 2026-12-08 on MON_RX1_N: the path J1 - U1 matches, but its N bump sits between J1 and E1, where the two
+    lines were equal, instead of between E1 and U1, where P is longer."""
+    result = gate(_lane(10).write(tmp_path), "PCB-DIFFPAIR")
+    assert result.status == "FAIL" and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.objects[0] == "LANE_N" and "between E1 and J1" in finding.message
+    assert finding.measured == pytest.approx(2 * 2 ** 0.5 - 2, abs=1e-3)
+
+
+def test_a_length_bump_on_the_stretch_it_matches_passes(tmp_path: Path) -> None:
+    result = gate(_lane(20).write(tmp_path), "PCB-DIFFPAIR")
+    assert result.status == "PASS", messages(result)
 
 
 def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:

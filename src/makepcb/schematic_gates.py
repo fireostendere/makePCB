@@ -491,9 +491,15 @@ def contact(scene: Scene) -> GateResult:
 # --------------------------------------------------------------------------- SCH-TEXT
 
 
+def _edge(shape: Shape) -> Shape:
+    """The line a filled symbol shape is drawn with."""
+    pts = shape.points
+    return Shape((*pts, pts[0])) if shape.filled and len(pts) > 2 else shape
+
+
 def text(scene: Scene) -> GateResult:
-    gate = GateResult("SCH-TEXT", "no visible text lies on another text, a wire, a pin stub "
-                      "or a foreign symbol", limits={"margin_mm": TEXT_MARGIN_MM})
+    gate = GateResult("SCH-TEXT", "no visible text lies on another text, a wire, a pin stub, "
+                      "a foreign symbol or the outline of its own", limits={"margin_mm": TEXT_MARGIN_MM})
     worst = _Worst()
     for sheet in scene.sheets():
         for a, b in scene.pairs(sheet, TEXT_MARGIN_MM, frozenset({"text"}),
@@ -503,12 +509,15 @@ def text(scene: Scene) -> GateResult:
                 continue  # two texts of one library symbol
             if b.kind == "pin" and mark.internal and a.part == b.part:
                 continue  # a pin name beside its own pins
-            if b.kind == "symbol" and a.part == b.part:
+            own = b.kind == "symbol" and a.part == b.part
+            if own and mark.internal:
                 continue  # a part's own symbol is not foreign
-            gap = distance(a.shape, b.shape)
+            # its own symbol: the label may stand inside the body, not on the body's line
+            gap = distance(a.shape, _edge(b.shape) if own else b.shape)
             if gap < TEXT_MARGIN_MM:
-                what = {"text": "another text", "wire": "a wire", "pin": "a pin stub",
-                        "symbol": "a foreign symbol", "line": "a documentary line"}[b.kind]
+                what = "the outline of its own symbol" if own else {
+                    "text": "another text", "wire": "a wire", "pin": "a pin stub",
+                    "symbol": "a foreign symbol", "line": "a documentary line"}[b.kind]
                 worst.add(Finding(_where(sheet), (a.label, b.label), f"text lies on {what}",
                                   at=nearest_point(a.shape, b.shape), measured=gap,
                                   limit=TEXT_MARGIN_MM))

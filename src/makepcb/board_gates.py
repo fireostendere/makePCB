@@ -63,6 +63,8 @@ SILK_UPSIDE_DOWN_TOLERANCE_DEG = 1.0
 # PCB-DIFFPAIR
 DIFFPAIR_LENGTH_MM = 1.5
 DIFFPAIR_SUFFIXES = (("_DP", "_DM"), ("D+", "D-"))
+DIFFPAIR_BUMP_SKEW_MM = 0.1   # house: a stretch whose lines differ by more, with a length bump that adds to it
+DIFFPAIR_BUMP_RUNS = 7        # a bump leaves its line and comes back within this many straight runs
 # PCB-CLEARANCE: which DRC value applies to a pair of copper kinds
 CLEARANCE_KEYS = {
     ("trace", "trace"): "TraceToTrace", ("trace", "via"): "TraceToVia",
@@ -183,8 +185,9 @@ class _Worst:
 # --------------------------------------------------------------------------- PCB-UNROUTED
 
 
-def _pieces(layout: Layout, with_pours: bool) -> list[int]:
-    """For every pad and segment (the nodes of the layout) the piece of copper it is part of."""
+def _pieces(layout: Layout, with_pours: bool, joined_inside: frozenset[str] = frozenset()) -> list[int]:
+    """For every pad and segment (the nodes of the layout) the piece of copper it is part of.
+    ``joined_inside``: RefDes of the parts whose InternalConnection pad groups are metal."""
     links = layout.pour_links() if with_pours else []
     parent = list(range(layout.node_count + layout.pour_nodes))
 
@@ -201,10 +204,12 @@ def _pieces(layout: Layout, with_pours: bool) -> list[int]:
                 parent[find(a.node)] = find(b.node)
     for copper_node, pour_node in links:
         parent[find(copper_node)] = find(pour_node)
-    # pads a part joins inside itself (a flow-through ESD array's two pins of one line)
+    # A footprint's InternalConnection groups join pads only for the parts the rules file names
+    # (a connector's shell). Believed for every part, the marking hid 24 lines cut under
+    # flow-through ESD arrays whose far pins the data sheet calls NC (kvm_modem, 2026-12-06).
     inside: dict[tuple[str, int], int] = {}
     for node, pad in enumerate(layout.board.pads):
-        if not pad.via and pad.internal >= 0:
+        if not pad.via and pad.internal >= 0 and pad.owner in joined_inside:
             first = inside.setdefault((pad.owner, pad.internal), node)
             parent[find(node)] = find(first)
     return [find(node) for node in range(layout.node_count)]
@@ -220,12 +225,15 @@ def _islands(layout: Layout, pieces: list[int]) -> dict[str, list[list[Pad]]]:
             for net, found in groups.items()}
 
 
-def unrouted(layout: Layout) -> GateResult:
+def unrouted(layout: Layout, rules: Path | None = None) -> GateResult:
     board = layout.board
+    trusted = frozenset(str(n) for n in _rules_data(rules).get("joined_inside") or [])
     gate = GateResult("PCB-UNROUTED", "every net is joined by copper, no ratlines",
                       limits={"contact_tolerance_mm": CONTACT_TOLERANCE_MM})
-    pieces = _pieces(layout, True)
-    bare, full = _islands(layout, _pieces(layout, False)), _islands(layout, pieces)
+    pieces = _pieces(layout, True, trusted)
+    bare, full = _islands(layout, _pieces(layout, False, trusted)), _islands(layout, pieces)
+    for name in sorted(trusted - {p.owner for p in board.pads if p.internal >= 0}):
+        gate.add(Finding("rules", (name,), "joined_inside names a part without InternalConnection pads"))
     # DipTrace does not take a ratline out of the file when a pour joins its two pads. With the
     # poured copper in the file those are told apart; without it every ratline counts.
     open_lines = board.ratlines
@@ -253,9 +261,14 @@ def unrouted(layout: Layout) -> GateResult:
         by_pour += len(groups) == 1 and len(bare[net]) > 1
         if len(groups) > 1:
             loose = [pad.label for group in groups[1:] for pad in group]
+            marked = any(pad.internal >= 0 and pad.owner not in trusted for group in groups for pad in group)
             gate.add(Finding("board", (net, *loose[:6]),
                              f"net is in {len(groups)} pieces: {len(loose)} pad(s) are not joined "
-                             "to the largest piece by traces, vias or a poured pour",
+                             "to the largest piece by traces, vias or a poured pour"
+                             + ("; the footprint marks pads as joined inside the part, which is "
+                                "not copper: lay a trace between them, or name the part under "
+                                "joined_inside in the rules file with the data sheet page that "
+                                "says so" if marked else ""),
                              at=groups[1][0].at, measured=float(len(groups)), limit=1.0))
     # A via or trace that joins none of its net's pads: DipTrace's Check Net Connectivity counts
     # it as an area of its own ("GND is broken (3 areas)" for two stitching vias in pockets the
@@ -818,8 +831,182 @@ def silk(layout: Layout) -> GateResult:
 
 def diffpair(layout: Layout) -> GateResult:
     board = layout.board
-    return track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name,
+    gate = track_pairs(board.segments, {p.net for p in board.pads if p.net}, board.layer_name,
                        [(pos, neg) for pos, neg, _ in board.diff_pairs])
+    worst: dict[str, float] = {}
+    for pos, neg in dict.fromkeys((pos, neg) for pos, neg, _ in board.diff_pairs):
+        found = max(pair_paths(board, pos, neg), default=None, key=lambda path: abs(path[2] - path[3]))
+        if found is None:
+            continue
+        a, b, one, other = found
+        worst[f"{pos} / {neg}"] = round(abs(one - other), 3)
+        if abs(one - other) > DIFFPAIR_LENGTH_MM:
+            gate.add(Finding("board", (pos, neg), f"path {a.label} - {b.label} is {one:.2f} mm, the other line's "
+                             f"{other:.2f} mm", at=a.at, measured=abs(one - other), limit=DIFFPAIR_LENGTH_MM))
+    bumps = _misplaced_bumps(board)
+    for finding in bumps:
+        gate.add(finding)
+    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps))
+    return gate.close()
+
+
+def _bumps(segs: list[Segment]) -> list[tuple[Point, Point, float, Segment]]:
+    """The length bumps of one trace: it leaves a straight line and comes back onto the same line, on one layer,
+    within DIFFPAIR_BUMP_RUNS straight runs. Each as (where it leaves, where it is back, the length it adds, a
+    segment of it); bumps are taken one after another, so a serpentine counts each of its loops once."""
+    runs: list[tuple[float, Segment, Point, Point, float]] = []   # (direction, first segment, from, to, length)
+    for s in segs:
+        if s.length <= 0.0 or s.arc:
+            continue
+        turn = math.degrees(math.atan2(s.b[1] - s.a[1], s.b[0] - s.a[0])) % 360.0
+        if runs and runs[-1][1].layer == s.layer and min(abs(turn - runs[-1][0]), 360.0 - abs(turn - runs[-1][0])) < 1.0:
+            d, first, a, _b, length = runs[-1]
+            runs[-1] = (d, first, a, s.b, length + s.length)
+        else:
+            runs.append((turn, s, s.a, s.b, s.length))
+    out: list[tuple[Point, Point, float, Segment]] = []
+    k = 0
+    while k < len(runs):
+        d, first, _a, leave, _ = runs[k]
+        ux, uy = math.cos(math.radians(d)), math.sin(math.radians(d))
+        found = None
+        for m in range(k + 2, min(len(runs), k + DIFFPAIR_BUMP_RUNS + 1)):
+            if any(r[1].layer != first.layer for r in runs[k:m + 1]):
+                break
+            dm, _s, back, _e, _len = runs[m]
+            ahead = (back[0] - leave[0]) * ux + (back[1] - leave[1]) * uy
+            if (min(abs(dm - d), 360.0 - abs(dm - d)) < 1.0 and ahead > 0.0
+                    and abs((back[0] - leave[0]) * uy - (back[1] - leave[1]) * ux) < LAYER_CHANGE_TOLERANCE_MM):
+                found = m, back, sum(r[4] for r in runs[k + 1:m]) - ahead
+                break
+        if found is None:
+            k += 1
+            continue
+        m, back, added = found
+        if added >= ANGLE_MIN_SEGMENT_MM:          # less is rounding, not a bump
+            out.append((leave, back, added, runs[k + 1][1]))
+        k = m
+    return out
+
+
+def _misplaced_bumps(board: Board) -> list[Finding]:
+    """A length bump on a line of a declared pair belongs where the two lines differ. One on a stretch between two of
+    the pair's parts (no part of the pair between them) whose lines would match within DIFFPAIR_BUMP_SKEW_MM without
+    it, and differ by more with it, fails: it was set there for a difference somewhere else (owner 2026-12-08: a
+    bump on MON_RX1_N where P and N were equal, set for the branch to the mux's other port). Once per bump."""
+    out: list[Finding] = []
+    by_trace: dict[int, list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        by_trace[s.trace].append(s)
+    for pos, neg in dict.fromkeys((pos, neg) for pos, neg, _ in board.diff_pairs):
+        ports, reach, starts = _pair_reach(board, pos, neg)
+        stretches = []
+        for i, (a, a_mate) in enumerate(ports):
+            for b, b_mate in ports[i + 1:]:
+                if a.owner == b.owner:
+                    continue
+                total = reach[id(a)].get(starts[id(b)])
+                if total is None or reach[id(a_mate)].get(starts[id(b_mate)]) is None:
+                    continue
+                if any(c.owner not in (a.owner, b.owner)
+                       and abs(reach[id(a)].get(starts[id(c)], math.inf) + reach[id(c)].get(starts[id(b)], math.inf)
+                               - total) < 1e-3 for c, _ in ports):
+                    continue                                   # another part of the pair lies on the way
+                stretches.append((a, b, a_mate, b_mate))
+        for segs in by_trace.values():
+            net = segs[0].net
+            if net not in (pos, neg):
+                continue
+            for leave, back, added, seg in _bumps(segs):
+                worst: Finding | None = None
+                for a, b, a_mate, b_mate in stretches:
+                    one, two = (a, b) if net == pos else (a_mate, b_mate)
+                    total = reach[id(one)][starts[id(two)]]
+                    ends = (_node(leave), _node(back))
+                    run = math.dist(leave, back) + added
+                    if not any(abs(reach[id(one)].get(p, math.inf) + run + reach[id(two)].get(q, math.inf) - total)
+                               < 1e-3 for p, q in (ends, ends[::-1])):
+                        continue
+                    skew = reach[id(a)][starts[id(b)]] - reach[id(a_mate)][starts[id(b_mate)]]
+                    without = skew - added if net == pos else skew + added
+                    if abs(without) <= DIFFPAIR_BUMP_SKEW_MM < abs(skew) and (worst is None
+                                                                               or abs(skew) > (worst.measured or 0.0)):
+                        worst = Finding(board.layer_name(seg.layer), (net, seg.label),
+                                        f"length bump of {added:.2f} mm between {a.owner} and {b.owner}, whose lines "
+                                        f"match without it ({abs(without):.2f} mm) and differ by {abs(skew):.2f} mm with "
+                                        f"it: match the length on the stretch where the lines differ",
+                                        at=((leave[0] + back[0]) / 2.0, (leave[1] + back[1]) / 2.0),
+                                        measured=abs(skew), limit=DIFFPAIR_BUMP_SKEW_MM)
+                if worst is not None:
+                    out.append(worst)
+    return out
+
+
+def pair_paths(board: Board, pos: str, neg: str) -> list[tuple[Pad, Pad, float, float]]:
+    """Every signal path of a pair between two of its parts (a connector pin and a mux port, an ESD array between
+    them): the two pads of `pos`, the trace length between them, and the length between the pads of `neg` beside
+    them. A net with two ports on one part (a mux both of whose inputs take the lane) has a path to each: the sum
+    of a net's copper says nothing about either. A pad pairs with the nearest pad of the other net on its part."""
+    ports, reach, starts = _pair_reach(board, pos, neg)
+    paths = []
+    for i, (a, a_mate) in enumerate(ports):
+        for b, b_mate in ports[i + 1:]:
+            if a.owner == b.owner:
+                continue
+            one, other = reach[id(a)].get(starts[id(b)]), reach[id(a_mate)].get(starts[id(b_mate)])
+            if one is not None and other is not None:
+                paths.append((a, b, one, other))
+    return paths
+
+
+def _node(at: Point) -> tuple[float, float]:
+    return round(at[0], 3), round(at[1], 3)   # shortcut: layers are not told apart, same-net traces that cross
+                                              # on two layers without a via would join; add the layer when one does
+
+
+def _pair_reach(board: Board, pos: str, neg: str) -> tuple[list[tuple[Pad, Pad]], dict[int, dict[tuple[float, float], float]],
+                                                           dict[int, tuple[float, float]]]:
+    """The pair's ports (a pad of `pos` with the nearest pad of `neg` on its part), and for each pad the trace length
+    from it to every point of its net, and the point its traces start from."""
+    node = _node
+    reach: dict[int, dict[tuple[float, float], float]] = {}   # by pad: trace length to every point of its net
+    starts: dict[int, tuple[float, float]] = {}
+    ends: dict[str, dict[str, list[Pad]]] = {}
+    for net in (pos, neg):
+        graph: dict[tuple[float, float], list[tuple[tuple[float, float], float]]] = defaultdict(list)
+        for seg in board.segments:
+            if seg.net == net:
+                graph[node(seg.a)].append((node(seg.b), seg.length))
+                graph[node(seg.b)].append((node(seg.a), seg.length))
+        ends[net] = defaultdict(list)
+        for pad in board.pads:
+            if pad.net != net or pad.via or not pad.part:
+                continue
+            x0, y0, x1, y1 = pad.shape.box
+            inside = [n for n in graph if x0 <= n[0] <= x1 and y0 <= n[1] <= y1]
+            if not inside:
+                continue
+            start = min(inside, key=lambda n: math.dist(n, pad.at))
+            far, heap = {start: 0.0}, [(0.0, start)]
+            while heap:
+                run, at = heapq.heappop(heap)
+                if run > far.get(at, math.inf):
+                    continue
+                for other, length in graph[at]:
+                    if run + length < far.get(other, math.inf):
+                        far[other] = run + length
+                        heapq.heappush(heap, (run + length, other))
+            ends[net][pad.owner].append(pad)
+            reach[id(pad)], starts[id(pad)] = far, start
+    ports: list[tuple[Pad, Pad]] = []
+    for part in sorted(ends[pos].keys() & ends[neg].keys()):
+        free = list(ends[neg][part])
+        for pad in ends[pos][part]:
+            if free:
+                mate = min(free, key=lambda other: math.dist(other.at, pad.at))
+                free.remove(mate)
+                ports.append((pad, mate))
+    return ports, reach, starts
 
 
 def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[int], str],
@@ -876,10 +1063,12 @@ def refplane(layout: Layout) -> GateResult:
         gate.numbers.update(pair_nets=len(nets))
         return gate.close()
     under = {board.layers[0]: board.layers[1], board.layers[-1]: board.layers[-2]}
-    fills: dict[int, list[Any]] = defaultdict(list)
+    fills: dict[int, list[Callable[[Point], bool]]] = defaultdict(list)
     for item in board.pours:
         if item.poured and item.fill is not None:
-            fills[item.layer].append(item.fill)
+            # hatch lines and island outlines: by the hatch lines alone the copper ends up to a line short of
+            # a round clearance hole, and a lane passing a via at the rule's clearance reads as over a gap
+            fills[item.layer].append(_poured_copper(item.fill))
     if not any(fills.get(layer) for layer in under.values()):
         return not_run(gate.id, gate.title, "the file holds no poured copper on the layers next "
                        "to the outer ones: refill the pours and save")
@@ -922,7 +1111,7 @@ def refplane(layout: Layout) -> GateResult:
                 run = []
                 continue
             def on_plane(q: Point, plane: int = plane) -> bool:
-                return any(f.island_at(q) is not None for f in fills[plane])
+                return any(f(q) for f in fills[plane])
 
             covered = on_plane(p)
             if covered and not (on_plane((p[0] - uy * half, p[1] + ux * half))
@@ -1903,13 +2092,6 @@ def appendix(layout: Layout) -> GateResult:
     first, last = len(board.pads), layout.node_count
     nets = {s.net for s in board.segments} | {p.net for p in board.pads if p.via and p.net}
     touch = _net_copper(layout, nets)
-    groups: dict[tuple[str, int], int] = {}
-    for node, pad in enumerate(board.pads):   # pads a part joins inside itself
-        if not pad.via and pad.internal >= 0 and pad.net in nets:
-            other = groups.setdefault((pad.owner, pad.internal), node)
-            if other != node:
-                touch[node].add(other)
-                touch[other].add(node)
 
     def is_pad(node: int) -> bool:
         return node < first and board.pads[node].part
@@ -3138,7 +3320,7 @@ def pair_fanout(layout: Layout) -> GateResult:
     two lines' within PAIR_SKEW_MM of each other, every bend in it a turn of PAIR_TURN_DEG at most, and
     one oblique run per side (one 45 degree jog toward the pad). Coupled: a segment parallel to one of
     the other line, at the pair's pitch (the spacing of the most of their parallel length) within
-    PAIR_COUPLED_TOL_MM. Pairs as PCB-DIFFPAIR finds them: declared, or named _DP/_DM, D+/D-."""
+    PAIR_COUPLED_TOL_MM, or closer than that down to a declared pair's own gap rule. Pairs as PCB-DIFFPAIR finds them: declared, or named _DP/_DM, D+/D-."""
     board = layout.board
     gate = GateResult("PCB-PAIRFANOUT", "a pair's fan-out at a part in it is short, symmetric and "
                       "gently bent", limits={"uncoupled_mm": PAIR_UNCOUPLED_MM, "skew_mm": PAIR_SKEW_MM,
@@ -3150,11 +3332,14 @@ def pair_fanout(layout: Layout) -> GateResult:
     first, last = len(board.pads), layout.node_count
     touch = _net_copper(layout, {n for pair in pairs for n in pair})
     judged = 0
+    declared = {(pos, neg): gap for pos, neg, gap in board.diff_pairs}
     for pos, neg in dict.fromkeys(pairs):
+        ruled = declared.get((pos, neg), 0.0)
         segs = {net: [(first + i, s) for i, s in enumerate(board.segments) if s.net == net] for net in (pos, neg)}
 
-        def parallel(a: Segment, b: Segment) -> tuple[float, float] | None:
-            """(centre-line distance, overlap along them) of two parallel segments on one layer."""
+        def parallel(a: Segment, b: Segment) -> tuple[float, float, float] | None:
+            """(centre-line distance, overlap along them, where on `a` from a.a the overlap begins) of two
+            parallel segments on one layer."""
             if a.layer != b.layer or a.length <= 0.0 or b.length <= 0.0:
                 return None
             ux, uy = (a.b[0] - a.a[0]) / a.length, (a.b[1] - a.a[1]) / a.length
@@ -3163,7 +3348,7 @@ def pair_fanout(layout: Layout) -> GateResult:
                 return None
             gap = abs((b.a[0] - a.a[0]) * uy - (b.a[1] - a.a[1]) * ux)
             t = sorted(((q[0] - a.a[0]) * ux + (q[1] - a.a[1]) * uy) for q in (b.a, b.b))
-            return gap, max(0.0, min(a.length, t[1]) - max(0.0, t[0]))
+            return gap, max(0.0, min(a.length, t[1]) - max(0.0, t[0])), max(0.0, t[0])
 
         spans: Counter[float] = Counter()
         for _n, a in segs[pos]:
@@ -3173,12 +3358,27 @@ def pair_fanout(layout: Layout) -> GateResult:
                     spans[round(found[0], 2)] += found[1]
         if not spans:
             continue
-        pitch = spans.most_common(1)[0][0]
+        # the widest spacing that holds a fifth of the parallel length: a pair necks down between the holes of a
+        # connector, sometimes for most of a short run, and never spreads for long
+        pitch = max(d for d, mm in spans.items() if mm >= 0.2 * sum(spans.values()))
 
-        def coupled(seg: Segment, net: str) -> float:
+        def closest(a: Segment, b: Segment) -> float:
+            """The least centre distance at which two lines still count as the pair's coupled run: the pitch less
+            the tolerance, or, for a declared pair, as close as its own gap rule lets them (between two
+            through-hole pads of a connector row a pair has to run closer than its pitch)."""
+            floor = pitch - PAIR_COUPLED_TOL_MM
+            return min(floor, (a.width + b.width) / 2.0 + ruled) if ruled > 0.0 else floor
+
+        def lead_in(seg: Segment, net: str, came: Point) -> float | None:
+            """How far `seg`, entered at its end nearer `came`, runs before the pair's other line is beside it at
+            the pitch; None when it never is. What the segment does past that run (the longer outer line of a
+            bend, a via set further on) is not this part's fan-out."""
             other = neg if net == pos else pos
-            return max([found[1] for _m, b in segs[other] if (found := parallel(seg, b))
-                        and abs(found[0] - pitch) <= PAIR_COUPLED_TOL_MM] + [0.0])
+            from_a = math.dist(seg.a, came) <= math.dist(seg.b, came)
+            leads = [found[2] if from_a else seg.length - found[2] - found[1] for _m, b in segs[other]
+                     if (found := parallel(seg, b)) and found[1] > 0.0
+                     and closest(seg, b) - 1e-6 <= found[0] <= pitch + PAIR_COUPLED_TOL_MM + 1e-6]
+            return max(0.0, min(leads)) if leads else None
 
         owners: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
         for node, pad in enumerate(board.pads):
@@ -3195,23 +3395,32 @@ def pair_fanout(layout: Layout) -> GateResult:
                                        pad.shape) <= 0.0]
                 if len(starts) < 2:
                     break                              # the pair ends at this part: its pads are its ends
-                length, faults, oblique, reached = 0.0, [], Counter(), set()
+                length, faults, reached = 0.0, [], set()
+                runs: dict[int, list[float]] = defaultdict(list)   # directions of each side's uncoupled segments
+                along: dict[int, float] = {}                       # direction of the pair where the side joins it
                 walked: set[int] = set()
-                queue = deque((start, side) for side, start in enumerate(starts))   # each side from its start
+                queue = deque((start, side, pad.at) for side, start in enumerate(starts))   # each side from its start
                 while queue:
-                        node, side = queue.popleft()
+                        node, side, came = queue.popleft()
                         if node in walked:
                             continue
                         walked.add(node)
+                        if node < first:               # a via: the line goes on from it on another layer
+                            queue.extend((m, side, board.pads[node].at) for m in touch.get(node, ())
+                                         if first <= m < last and m not in walked)
+                            continue
                         seg = board.segments[node - first]
-                        joined = coupled(seg, net)
-                        length += seg.length - joined
-                        if joined > 0.0:
+                        lead = lead_in(seg, net, came)
+                        heading = math.degrees(math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0]))
+                        if lead is not None:
+                            length += lead
                             reached.add(side)
+                            along.setdefault(side, heading)
                             continue                   # back in the pair
-                        if abs(math.degrees(math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0])) % 90.0 - 45.0) < 1.0:
-                            oblique[side] += 1
-                        queue.extend((m, side) for m in touch.get(node, ()) if m not in walked and
+                        length += seg.length
+                        runs[side].append(heading)
+                        far = seg.b if math.dist(seg.a, came) <= math.dist(seg.b, came) else seg.a
+                        queue.extend((m, side, far) for m in touch.get(node, ()) if m not in walked and
                                      (first <= m < last or board.pads[m].via) and m not in pad_nodes)
                         if any(m < first and board.pads[m].part and board.pads[m].owner != part
                                for m in touch.get(node, ())):
@@ -3227,8 +3436,11 @@ def pair_fanout(layout: Layout) -> GateResult:
                                     faults.append(f"a {turn:.0f} degree turn")
                 if len(reached) < 2:
                     break                              # one side leads nowhere: the pair ends here (a connector, an IC)
-                if any(n > 1 for n in oblique.values()):
-                    faults.append(f"{max(oblique.values())} oblique runs on one side")
+                # oblique to the pair as it runs there: a part set at 45 degrees has its pair, pads and straps at 45
+                oblique = [sum(abs((h - along.get(side, 0.0)) % 90.0 - 45.0) < 1.0 for h in found)
+                           for side, found in runs.items()]
+                if any(n > 1 for n in oblique):
+                    faults.append(f"{max(oblique)} oblique runs on one side")
                 stretch[net] = (length, faults)
             if len(stretch) < 2:
                 continue
@@ -3264,7 +3476,7 @@ def run_board_gates(
     board = refill_pours(saved) if why else saved
     board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
-    return [unrouted(layout), angles(layout), width(layout, rules), vias(layout), pour(layout, stale),
+    return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale),
             stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
