@@ -129,6 +129,34 @@ def test_readback_guards_against_unrelated_edits_and_stale_source(tmp_path):
         verify(good)
 
 
+def test_stdio_uses_private_workspace_and_state_but_keeps_policy(tmp_path, monkeypatch):
+    stdio = pytest.importorskip("mcp.client.stdio")
+    from contextlib import asynccontextmanager
+
+    source = _open_mid(tmp_path)
+    for key in ("WORKSPACE", "STATE_DIR", "ALLOWED_ROOTS"):
+        monkeypatch.setenv("DIPTRACE_MCP_" + key, str(tmp_path / "external"))
+    monkeypatch.setenv("DIPTRACE_MCP_POLICY", "read_only")
+    captured = []
+
+    @asynccontextmanager
+    async def inspect(params):
+        directory = Path(params.cwd)
+        captured.append(directory)
+        assert (directory / "drawing.dchxml").read_bytes() == source.read_bytes()
+        assert params.env["DIPTRACE_MCP_WORKSPACE"] == str(directory)
+        assert params.env["DIPTRACE_MCP_STATE_DIR"] == str(directory / "state")
+        assert params.env["DIPTRACE_MCP_POLICY"] == "read_only"
+        assert "DIPTRACE_MCP_ALLOWED_ROOTS" not in params.env
+        raise ValueError("end of launch probe")
+        yield
+
+    monkeypatch.setattr(stdio, "stdio_client", inspect)
+    with pytest.raises(ValueError, match="end of launch probe"):
+        asyncio.run(wire._run(source, wire.plan_schematic(source), ["diptrace-mcp"], None))
+    assert not captured[0].exists() and not (tmp_path / "external").exists()
+
+
 @pytest.mark.skipif(not os.getenv("MAKEPCB_TEST_DIPTRACE_MCP"), reason="needs DipTrace MCP stdio")
 def test_real_diptrace_mcp_restores_one_wire_and_defers_an_obstructed_route(tmp_path):
     tree = ET.parse(ATTINY)

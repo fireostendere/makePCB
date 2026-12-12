@@ -2,7 +2,11 @@
 
 import json
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
+from xml.etree import ElementTree as ET
+
+import pytest
 
 from makepcb import board_gates as gates, cleanup, iteration, router
 from makepcb.board_reader import read_board
@@ -35,6 +39,7 @@ def test_cleanup_preview_reuses_the_two_copper_revisions(tmp_path, monkeypatch):
     preview = plan.preview()
     assert json.loads(out.read_text()) == preview["plan"]
     assert preview["after"]["PCB-ANGLES"][1] < preview["before"]["PCB-ANGLES"][1]
+    assert not (set(gates.via_joint(plan.after.layout).findings) - set(gates.via_joint(plan.before.layout).findings))
     assert calls == {"refill": 2, "unrouted": 2, "stub": 2, "clearance": 2, "fab_limits": 2}
 
 
@@ -46,11 +51,11 @@ def test_rollback_checks_the_smaller_plan_and_stops_at_its_budget(tmp_path, monk
 
     def apply(_board, proposal):
         trials.append([e["net"] for e in proposal])
-        return trials[-1]
+        return replace(_board, stats={"proposed": trials[-1]})
 
     def blockers(snapshot):
         defect = ("PCB-VIAS", Finding("board", ("AA",), "disconnected"))
-        return Counter({defect: 1 if snapshot.board is board or "AA" not in snapshot.board else 2})
+        return Counter({defect: 2 if "AA" in snapshot.board.stats.get("proposed", []) else 1})
 
     monkeypatch.setattr(cleanup, "apply", apply)
     monkeypatch.setattr(iteration.Snapshot, "blockers", property(blockers))
@@ -79,7 +84,105 @@ def test_route_cli_discovers_only_open_nets_and_reuses_final_connectivity(tmp_pa
     out = tmp_path / "route.json"
     assert router.main([str(board), "--out", str(out), "--box", "0,0,20,20", "--rules", str(rules)]) == 0
     assert calls == [["SIG"]]
-    assert json.loads(out.read_text())["edits"][0]["net"] == "SIG"
+    edit = json.loads(out.read_text())["edits"][0]
+    assert (edit["net"], edit["width"]) == ("SIG", 0.15)  # MinTrace exceeds the default grid policy
     # The rules warning still appears in both counts. It was never routed.
     line = next(line for line in capsys.readouterr().out.splitlines() if "PCB-UNROUTED" in line)
     assert line.split() == ["PCB-UNROUTED", "FAIL", "2", "->", "FAIL", "1"]
+
+def test_pattern_library_sibling_and_missing_geometry(tmp_path):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)
+    path = pcb.write(tmp_path)
+    original = read_board(path)
+    root = ET.parse(path).getroot()
+    lib = root.find("Library")
+    patterns = lib.find("Library")
+    lib.remove(patterns)
+    root.append(patterns)
+    path.write_bytes(ET.tostring(root))
+    assert len(original.pads) == 2 and read_board(path).pads == original.pads
+    root.remove(patterns)
+    path.write_bytes(ET.tostring(root))
+    with pytest.raises(ValueError, match="component without pattern"):
+        cleanup.plan_cleanup(read_board(path))
+
+
+def test_undrilled_via_is_still_a_run_boundary(tmp_path):
+    pcb = Pcb()
+    pcb.trace("C", [(1, 8), (2, 8, 0, 0.25, "via"), (5, 8, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    assert not board.pads[0].drilled
+    assert len(cleanup.runs(board)[0]) == 2
+
+def test_plane_copper_stays_in_model_but_is_not_a_trace_target(tmp_path):
+    pcb = Pcb()
+    pcb.layer_names = ["Top", "Inner", "Bottom"]
+    pcb.trace("GND", [(1, 8), (2, 8, 1, 0.25), (5, 8, 1, 0.25)])
+    path = pcb.write(tmp_path)
+    xml = ET.parse(path)
+    xml.findall("Board/CopperLayers/Lay")[1].set("Type", "Plane")
+    xml.write(path)
+    board = read_board(path)
+    assert board.plane_layers == {1} and len(board.segments) == 2
+    assert cleanup.clean(board) == [] and router.rip(board, (0, 0, 20, 20)) == []
+
+
+def test_candidate_noop_stale_board_and_exclusive_output(tmp_path):
+    from makepcb.diptrace import candidate
+
+    path = Pcb().write(tmp_path)
+    original = path.read_bytes()
+    plan = cleanup.plan_cleanup(read_board(path))
+    output = tmp_path / "candidate.dipxml"
+    assert not plan.edits
+    assert candidate(plan, output) == plan.before.board.source_sha256
+    assert output.read_bytes() == original
+    with pytest.raises(FileExistsError):
+        candidate(plan, output)
+    path.write_bytes(original + b"\n")
+    with pytest.raises(ValueError, match="changed after planning"):
+        candidate(plan, tmp_path / "stale.dipxml")
+    assert not (tmp_path / "stale.dipxml").exists()
+
+
+def test_unconfirmed_or_mismatched_candidate_is_not_published(tmp_path, monkeypatch):
+    from makepcb import diptrace
+
+    async def refused(*args):
+        raise ValueError("rejected")
+
+    async def mismatch(plan, *args):
+        return plan.before.board.source_sha256  # old file rather than proposed geometry
+
+    pcb = Pcb()
+    pcb.trace("C", [(1, 8), (2, 8, 0, 0.25), (2, 10, 0, 0.25)])
+    path = pcb.write(tmp_path)
+    original = path.read_bytes()
+    plan = cleanup.plan_cleanup(read_board(path))
+    assert plan.edits
+    out = tmp_path / "no.dipxml"
+    for adapter, reason in [(refused, "rejected"), (mismatch, "readback")]:
+        monkeypatch.setattr(diptrace, "_apply", adapter)
+        with pytest.raises(ValueError, match=reason):
+            diptrace.candidate(plan, out)
+        assert not out.exists() and path.read_bytes() == original
+
+
+def test_diptrace_mcp_round_trip_on_real_export(tmp_path):
+    import os
+    import shutil
+
+    command = os.environ.get("MAKEPCB_TEST_DIPTRACE_MCP")
+    if not command:
+        pytest.skip("set MAKEPCB_TEST_DIPTRACE_MCP to an absolute diptrace-mcp executable with geometry")
+    path = tmp_path / "input.dipxml"
+    shutil.copyfile(Path(__file__).parent / "fixtures" / "attiny85-arduino-clone-pcb.dipxml", path)
+    original = path.read_bytes()
+    out = tmp_path / "edits.json"
+    revised = tmp_path / "revised.dipxml"
+    args = [str(path), "--out", str(out), "--candidate", str(revised), "--diptrace-stdio", command]
+    assert cleanup.main(args) == 0 and path.read_bytes() == original
+    assert json.loads(out.read_text())["edits"] and revised.read_bytes() != original
+    assert cleanup.main(args) == 2  # a second call does not overwrite the candidate
+    assert cleanup.plan_cleanup(read_board(revised)).edits == []  # no neutral follow-up

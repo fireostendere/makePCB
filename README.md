@@ -14,10 +14,38 @@ uv run --extra route makepcb-route board.dipxml --box 0,0,20,20 --nets SIG --out
 Each command produces a `makepcb.edits.v1` proposal without changing the source. An empty
 `edits` array means no change: do not send it to CAD. The route command lists nets still
 open in the window; omit `--nets` to discover disconnected nets using the board rules.
+Without `--width` the router uses the largest of 0.127 mm, the signal layers’ MinTrace
+and the fab trace minimum. Specify a wider trace explicitly for high-current nets.
 Cleanup compares nine copper checks on freshly poured revisions. It retries only when
 it has removed a suspect edit, at most six times. A rejected remainder is not emitted.
-The nine before/after counts are diagnostics, **not approval**. Neither command needs
-a handoff document, native evidence, or a full audit.
+Cleanup also requires a strict decrease in the total number of findings in the nine
+before/after rows. Individual rows may worsen; inspect the trade-off. Neither planner
+repeats automatically. These counts are diagnostics, **not approval**. No handoff
+document, native evidence or full audit is needed to iterate.
+
+### Produce an editable DipTrace candidate
+
+Install [DipTrace MCP](https://github.com/fireostendere/mcp_diptrace) with its
+`geometry` extra and a version that provides `apply_trace_edits` (tested at
+`25daf06`). Put `diptrace-mcp` on PATH, or append `--diptrace-stdio /absolute/path/to/diptrace-mcp`
+as the last option. For example:
+
+```sh
+uv run --extra mcp makepcb-cleanup tests/fixtures/attiny85-arduino-clone-pcb.dipxml --out cleanup.json --candidate cleaned.dipxml
+uv run --extra mcp --extra route makepcb-route board.dipxml --box 0,0,20,20 --out route.json --candidate routed.dipxml
+```
+
+`--candidate` applies the whole plan once to a private copy with the source SHA-256.
+It checks the commit receipt and re-reads tracks, vias and pad positions before publishing
+a **new** file. A refusal leaves the source alone and no candidate; the JSON proposal
+can still be inspected. A no-op copies the original byte for byte without calling CAD.
+The adapter must permit local file transactions and the destination filesystem must
+support hard links. Re-export inch/mil designs in mm. Missing patterns or unsupported
+pad shapes stop planning rather than silently routing through a part.
+
+To run the real stdio round-trip test, set `MAKEPCB_TEST_DIPTRACE_MCP` to that absolute
+executable and run `uv run --extra mcp --extra route pytest -q`. This verifies file
+editing, not native refill, DRC or production acceptance.
 
 For an MCP host, start `uv run --extra mcp --extra route makepcb-mcp`. Call
 `plan_cleanup(path, box?, frozen?, rules?)` or `plan_route(path, box, nets?, width?, rules?)`.
@@ -64,8 +92,7 @@ is a REMARK, counted but never a reason to stop.
 The harness accepts DipTrace XML, native KiCad projects, imported boards and portable netlists.
 Use it from the CLI, the Python API or an MCP host.
 
-It depends on no CAD tool and no CAD tool depends on it: it reads exported files, or asks a
-CAD's own MCP server when one is given (`makepcb-live`).
+The core reads exported files without a CAD program, or asks a CAD's own MCP server when one is given (`makepcb-live`).
 
 ```
 uv run makepcb-handoff <project-dir> [--stage board|schematic] [--offline]   # PCB_BUILD.md: gate order, SHAs, design gates

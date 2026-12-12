@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from collections import Counter
@@ -31,6 +32,11 @@ class Snapshot:
     """One board revision. Refill once, sharing results only within this revision."""
     board: Board
     rules: Path | None = None
+
+    def __post_init__(self) -> None:
+        unknown = self.board.stats.get("pad_shapes_as_rectangle", {})
+        if unknown:
+            raise ValueError(f"cannot plan edits with incomplete pad geometry: {unknown}")
 
     @cached_property
     def layout(self) -> gates.Layout:
@@ -62,6 +68,10 @@ class Snapshot:
                   gates.via_joint(layout), gates.appendix(layout), *self._common)
         return {g.id: (g.status, len(g.findings)) for g in checks}
 
+    @property
+    def score(self) -> int:
+        return sum(count for _, count in self.workmanship.values())
+
 
 @dataclass
 class Plan:
@@ -85,3 +95,23 @@ class Plan:
         for gate, (status, count) in self.before.workmanship.items():
             new_status, new_count = self.after.workmanship[gate]
             print(f"  {gate:15s} {status:6s} {count:4d} -> {new_status:6s} {new_count:4d}")
+
+def output_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", type=Path, required=True, help=f"the edits, JSON ({SCHEMA})")
+    parser.add_argument("--candidate", type=Path, help="also create a new DipTrace .dipxml on a private copy")
+    parser.add_argument("--diptrace-stdio", nargs=argparse.REMAINDER,
+                        help="DipTrace MCP command and arguments, last option (default diptrace-mcp)")
+
+
+def emit(plan: Plan, args: argparse.Namespace, description: str) -> None:
+    if args.diptrace_stdio is not None and (not args.diptrace_stdio or not args.candidate):
+        raise ValueError("--diptrace-stdio requires --candidate and a command")
+    if args.candidate and (args.candidate.exists() or args.candidate.resolve() == args.out.resolve()):
+        raise ValueError("--candidate must be a new file separate from --out")
+    if args.out.exists() and any(p and args.out.samefile(p) for p in (args.rules, getattr(args, "frozen", None))):
+        raise ValueError("--out must not overwrite an input")
+    plan.write(args.out, description)
+    if args.candidate:
+        from .diptrace import candidate
+        digest = candidate(plan, args.candidate, args.diptrace_stdio)
+        print(f"Candidate (not acceptance): {args.candidate} SHA-256 {digest}")

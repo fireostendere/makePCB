@@ -35,7 +35,7 @@ from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board, Pad, read_board
 from .pour_fill import refill
 from .cleanup import FabSpace, Run, _key, apply, clean_run, drc_space, entries
-from .iteration import Box, Plan, Snapshot, parse_box
+from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
 from .geom import Point, Shape, distance
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
@@ -610,7 +610,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         for k, s in enumerate(current.segments):
             if s.net == net:
                 nodes_of[pieces[len(current.pads) + k]].append(len(current.pads) + k)
-        allowed = [m.li[x] for x in (pol.layers or m.layers) if x in m.li]
+        allowed = [m.li[x] for x in (pol.layers or m.layers) if x in m.li and x not in board.plane_layers]
         names_all = [m.layers[L] for L in allowed]
         # a piece with no copper in the window is not this run's to join; the largest of the others is the tree
         groups = [g for g in nodes_of.values() if _terminal_cells(m, current, g, pad_of, pol.width, names_all)[0]]
@@ -815,6 +815,8 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
         if pad.via or pad.net not in nets or pad.layers is None or not inside(pad.at) or not pours[pad.net]:
             continue
         layer = next(iter(pad.layers))
+        if layer in board.plane_layers:
+            continue
         if any(s.net == pad.net and s.layer == layer and distance(Shape((s.a, s.b)), pad.shape) <= 0.0
                for s in board.segments):
             continue                   # it has a trace: its way out is laid already
@@ -1085,8 +1087,16 @@ def _edit(r: Route, pol: Policy, board: Board | None = None) -> dict[str, Any]:
 
 
 def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
-               rules: Path | None = None, width: float = 0.127) -> tuple[Plan, list[str], list[str]]:
+               rules: Path | None = None, width: float | None = None) -> tuple[Plan, list[str], list[str]]:
     """Return the edit plan, requested nets and nets left in pieces in the window."""
+    if width is None:
+        spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
+        fab_min = _fab_value(spec, "trace_mm", len(board.layers) > 2) if isinstance(spec, dict) else None
+        # This policy has one width across all signal layers. Never default below
+        # their MinTrace, even when the board asks for more than the fab.
+        minimum = max((limits.get("MinTrace", 0.0) for layer, limits in board.sizes.items()
+                       if layer not in board.plane_layers), default=0.0)
+        width = max(Policy().width, minimum, fab_min or 0.0)
     if not math.isfinite(width) or width <= 0:
         raise ValueError("trace width must be positive and finite")
     before = Snapshot(board, rules)
@@ -1105,16 +1115,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb.router", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("board", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
+    output_options(parser)
     parser.add_argument("--box", required=True, type=parse_box, help="x0,y0,x1,y1: the routing window")
     parser.add_argument("--nets", help="comma-separated nets to route; default every net in pieces in the window")
     parser.add_argument("--rules", type=Path)
-    parser.add_argument("--width", type=float, default=0.127)
+    parser.add_argument("--width", type=float, help="trace width in mm (default respects board and fab minima)")
     args = parser.parse_args(argv)
-    board = read_board(args.board)
-    nets = args.nets.split(",") if args.nets else None
-    plan, requested, left = plan_route(board, args.box, nets=nets, rules=args.rules, width=args.width)
-    plan.write(args.out, f"{len(plan.edits)} routes for {len(requested)} nets; left in pieces: {left}")
+    try:
+        board = read_board(args.board)
+        nets = args.nets.split(",") if args.nets else None
+        plan, requested, left = plan_route(board, args.box, nets=nets, rules=args.rules, width=args.width)
+        emit(plan, args, f"{len(plan.edits)} routes for {len(requested)} nets; left in pieces: {left}")
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

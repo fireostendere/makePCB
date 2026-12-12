@@ -51,7 +51,7 @@ def main() -> None:
                        rules=Path(rules) if rules else None).preview()
 
     @server.tool()
-    def plan_route(path: str, box: str, nets: list[str] | None = None, width: float = 0.127,
+    def plan_route(path: str, box: str, nets: list[str] | None = None, width: float | None = None,
                    rules: str | None = None) -> dict:
         """Propose new tracks for a DipTrace board XML in x0,y0,x1,y1 mm. Omit nets to find
         open nets. Returns the edit plan and unfinished nets, never writes or signs off."""

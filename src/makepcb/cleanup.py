@@ -28,10 +28,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data
+from .board_gates import JLCPCB_LIMITS, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data
 from .board_reader import Board, Pad, Segment, Turn, read_board
-from .geom import Grid, Point, Shape, distance
-from .iteration import Box, Plan, SCHEMA, Snapshot, parse_box
+from .geom import Grid, Point, Shape, distance, point_segment_distance
+from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
 
 BEND = 0.4           # mm of length one bend is worth avoiding
 BEND90 = 0.2         # a right-angle bend costs this much more than a 45 degree one
@@ -173,6 +173,14 @@ class FabSpace:
         for j in self.grid[layer].near(seg.box, 0.5):
             shape, n, kind = self.items[layer][j]
             if n == net:
+                if kind == "via" and len(seg.points) == 2:
+                    # A shortcut may be clear of other nets yet turn *inside* its own
+                    # via ring. Keep bends outside and crossings on the centre line.
+                    centre = shape.points[0]
+                    if any(VIA_JOINT_MM < math.dist(p, centre) <= shape.radius for p in seg.points):
+                        return False
+                    if VIA_JOINT_MM < point_segment_distance(centre, *seg.points) <= seg.radius:
+                        return False
                 continue
             need = self.pad_trace if kind in ("smd", "pth") else self.space
             if distance(seg, shape) < need + MARGIN:
@@ -209,7 +217,7 @@ def runs(board: Board) -> tuple[list[Run], set[tuple[str, int, tuple[float, floa
     for k, s in enumerate(board.segments):
         anywhere[(s.net, _key(s.a))] += 1
         anywhere[(s.net, _key(s.b))] += 1
-        if s.arc or math.dist(s.a, s.b) < 1e-6:
+        if s.arc or s.layer in board.plane_layers or math.dist(s.a, s.b) < 1e-6:
             continue
         ends[(s.net, s.layer, _key(s.a))].append(k)
         ends[(s.net, s.layer, _key(s.b))].append(k)
@@ -380,6 +388,7 @@ def clean(board: Board, *, frozen: Board | None = None, box: tuple[float, float,
 def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None = None,
                  rules: Path | None = None, rounds: int = 6) -> Plan:
     """Propose trace replacements and roll back regressions before exposing the plan."""
+    before = Snapshot(board, rules)
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     space = FabSpace(board, spec if isinstance(spec, dict) else {})
@@ -418,7 +427,12 @@ def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None =
             space.add(r.layer, Shape((a, b), r.width / 2), r.net, "trace")
         edits.append({"net": r.net, "layer": board.layer_name(r.layer), "width": r.width,
                       "old": [list(p) for p in r.points], "new": [list(p) for p in new]})
-    return _verify(Snapshot(board, rules), edits, rounds)
+    plan = _verify(before, edits, rounds)
+    # Reusing the preview makes the objective strictly decreasing: never offer
+    # a second pass that merely trades one drawing defect for another.
+    if plan.edits and plan.after.score >= before.score:
+        return Plan(before, before, [])
+    return plan
 
 
 def verified(board: Board, edits: list[dict[str, Any]], rules: Path | None, rounds: int = 6) -> list[dict[str, Any]]:
@@ -528,15 +542,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb.cleanup", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("board", type=Path)
-    parser.add_argument("--out", type=Path, required=True, help="the edits, JSON (" + SCHEMA + ")")
+    output_options(parser)
     parser.add_argument("--frozen", type=Path, help="a board whose copper is not to be moved")
     parser.add_argument("--box", type=parse_box, help="x0,y0,x1,y1: only runs wholly inside")
     parser.add_argument("--rules", type=Path, help="rules file; its 'fab' names the fab's limits")
     args = parser.parse_args(argv)
-    board = read_board(args.board)
-    frozen = read_board(args.frozen) if args.frozen else None
-    plan = plan_cleanup(board, frozen=frozen, box=args.box, rules=args.rules)
-    plan.write(args.out, f"{len(plan.edits)} runs laid again")
+    try:
+        board = read_board(args.board)
+        frozen = read_board(args.frozen) if args.frozen else None
+        plan = plan_cleanup(board, frozen=frozen, box=args.box, rules=args.rules)
+        emit(plan, args, f"{len(plan.edits)} runs laid again")
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

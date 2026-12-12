@@ -218,7 +218,14 @@ async def _run(source: Path, plan: dict, command: list[str], candidate: Path | N
         if sha256(data).hexdigest() != plan["source_sha256"]:
             raise ValueError("source changed before planning")
         work.write_bytes(data)
-        env = {k: v for k, v in os.environ.items() if k.startswith("DIPTRACE_MCP_")}
+        # Keep policy and resource limits, never the user's workspace, extra
+        # allowed roots, external programs, or persistent transaction store.
+        env = {"DIPTRACE_MCP_WORKSPACE": str(work.parent),
+               "DIPTRACE_MCP_STATE_DIR": str(work.parent / "state")}
+        for key in ("DIPTRACE_MCP_POLICY", "DIPTRACE_MCP_MAX_DOCUMENT_BYTES",
+                    "DIPTRACE_MCP_MAX_SCAN_FILES", "DIPTRACE_MCP_MODEL_CACHE_MAX_BYTES"):
+            if key in os.environ:
+                env[key] = os.environ[key]
         executable = Path(command[0])
         params = StdioServerParameters(
             command=str(executable.absolute()) if executable.is_file() else command[0],
