@@ -16,6 +16,16 @@ from .iteration import Plan
 from .xml_load import read_bytes
 
 
+def private_environment(work: Path) -> dict[str, str]:
+    """Keep the caller's policy and limits, never extra roots, secrets or persistent state."""
+    env = {"DIPTRACE_MCP_WORKSPACE": str(work), "DIPTRACE_MCP_STATE_DIR": str(work / "state")}
+    for key in ("DIPTRACE_MCP_POLICY", "DIPTRACE_MCP_MAX_DOCUMENT_BYTES",
+                "DIPTRACE_MCP_MAX_SCAN_FILES", "DIPTRACE_MCP_MODEL_CACHE_MAX_BYTES"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 def _copper(board: Board) -> tuple[Counter, ...]:
     """Compare physical copper, not CAD-specific IDs or the direction in which a trace is stored."""
     def key(point):
@@ -35,8 +45,8 @@ async def _apply(plan: Plan, work: Path, board: Path, command: list[str]) -> str
 
     edits = work / "edits.json"
     edits.write_text(json.dumps(plan.document()), encoding="utf-8")
-    params = StdioServerParameters(command=command[0], args=command[1:], cwd=work, env={
-        "DIPTRACE_MCP_WORKSPACE": str(work), "DIPTRACE_MCP_STATE_DIR": str(work / "state")})
+    params = StdioServerParameters(command=command[0], args=command[1:], cwd=work,
+                                   env=private_environment(work))
     sha = plan.before.board.source_sha256
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()

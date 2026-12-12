@@ -39,8 +39,9 @@ uv run --extra mcp --extra route makepcb-route board.dipxml --box 0,0,20,20 --ou
 It checks the commit receipt and re-reads tracks, vias and pad positions before publishing
 a **new** file. A refusal leaves the source alone and no candidate; the JSON proposal
 can still be inspected. A no-op copies the original byte for byte without calling CAD.
-The adapter must permit local file transactions and the destination filesystem must
-support hard links. Re-export inch/mil designs in mm. Missing patterns or unsupported
+Board and schematic candidates use a temporary MCP workspace and state directory.
+They respect `DIPTRACE_MCP_POLICY`; with `read_only`, CAD refuses edits. The destination
+filesystem must support hard links. Re-export inch/mil designs in mm. Missing patterns or unsupported
 pad shapes stop planning rather than silently routing through a part.
 
 To run the real stdio round-trip test, set `MAKEPCB_TEST_DIPTRACE_MCP` to that absolute

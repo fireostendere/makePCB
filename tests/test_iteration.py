@@ -169,7 +169,23 @@ def test_unconfirmed_or_mismatched_candidate_is_not_published(tmp_path, monkeypa
         assert not out.exists() and path.read_bytes() == original
 
 
-def test_diptrace_mcp_round_trip_on_real_export(tmp_path):
+def test_candidate_launch_limits_the_environment(tmp_path, monkeypatch):
+    from makepcb.diptrace import private_environment
+
+    for name in ("WORKSPACE", "ALLOWED_ROOTS", "STATE_DIR", "JAVA", "TOKEN"):
+        monkeypatch.setenv("DIPTRACE_MCP_" + name, "external")
+    monkeypatch.setenv("DIPTRACE_MCP_POLICY", "review")
+    monkeypatch.setenv("DIPTRACE_MCP_MAX_DOCUMENT_BYTES", "65536")
+    env = private_environment(tmp_path)
+    assert env["DIPTRACE_MCP_POLICY"] == "review"
+    assert env["DIPTRACE_MCP_MAX_DOCUMENT_BYTES"] == "65536"
+    assert env["DIPTRACE_MCP_WORKSPACE"] == str(tmp_path)
+    assert env["DIPTRACE_MCP_STATE_DIR"] == str(tmp_path / "state")
+    assert "external" not in env.values()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_diptrace_mcp_round_trip_on_real_export(tmp_path, read_only):
     import os
     import shutil
 
@@ -182,6 +198,18 @@ def test_diptrace_mcp_round_trip_on_real_export(tmp_path):
     out = tmp_path / "edits.json"
     revised = tmp_path / "revised.dipxml"
     args = [str(path), "--out", str(out), "--candidate", str(revised), "--diptrace-stdio", command]
+    if read_only:
+        import subprocess
+        import sys
+
+        result = subprocess.run([sys.executable, "-m", "makepcb.cleanup", *args],
+                                env={**os.environ, "DIPTRACE_MCP_POLICY": "read_only"},
+                                text=True, capture_output=True, timeout=90)
+        assert result.returncode == 2
+        assert "read_only" in result.stderr and "SAFETY_GATE" in result.stderr
+        assert json.loads(out.read_text())["edits"]  # the plan ran; CAD refused the write
+        assert path.read_bytes() == original and not revised.exists()
+        return
     assert cleanup.main(args) == 0 and path.read_bytes() == original
     assert json.loads(out.read_text())["edits"] and revised.read_bytes() != original
     assert cleanup.main(args) == 2  # a second call does not overwrite the candidate

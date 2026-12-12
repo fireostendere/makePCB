@@ -211,6 +211,7 @@ def _verify(source: Path, work: Path, plan: dict, sha: str) -> None:
 async def _run(source: Path, plan: dict, command: list[str], candidate: Path | None) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
+    from .diptrace import private_environment
 
     with tempfile.TemporaryDirectory(dir=candidate.parent if candidate else None) as tmp:
         work = Path(tmp).resolve() / "drawing.dchxml"
@@ -218,18 +219,10 @@ async def _run(source: Path, plan: dict, command: list[str], candidate: Path | N
         if sha256(data).hexdigest() != plan["source_sha256"]:
             raise ValueError("source changed before planning")
         work.write_bytes(data)
-        # Keep policy and resource limits, never the user's workspace, extra
-        # allowed roots, external programs, or persistent transaction store.
-        env = {"DIPTRACE_MCP_WORKSPACE": str(work.parent),
-               "DIPTRACE_MCP_STATE_DIR": str(work.parent / "state")}
-        for key in ("DIPTRACE_MCP_POLICY", "DIPTRACE_MCP_MAX_DOCUMENT_BYTES",
-                    "DIPTRACE_MCP_MAX_SCAN_FILES", "DIPTRACE_MCP_MODEL_CACHE_MAX_BYTES"):
-            if key in os.environ:
-                env[key] = os.environ[key]
         executable = Path(command[0])
         params = StdioServerParameters(
             command=str(executable.absolute()) if executable.is_file() else command[0],
-            args=command[1:], env=env, cwd=str(work.parent))
+            args=command[1:], env=private_environment(work.parent), cwd=str(work.parent))
         async with asyncio.timeout(180), stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
             sha = await _draw(session, work, plan, candidate is not None)
