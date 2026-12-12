@@ -4,8 +4,9 @@ import argparse
 from pathlib import Path
 
 from . import routing
+from .board_reader import read_board
+from .iteration import parse_box
 from .live import PROFILES, run_live
-
 from .interchange import check, from_json
 from .run import report, run_gates
 
@@ -31,6 +32,31 @@ def main() -> None:
             """Run checks against the active editor on the CAD connection configured at startup."""
             gates = await run_live(args.profile, Path(rules) if rules else None, args.cad_url, args.cad_stdio)
             return report(gates, "active CAD editor", offline)
+
+    @server.tool()
+    def plan_cleanup(path: str, box: str | None = None, frozen: str | None = None,
+                     rules: str | None = None) -> dict:
+        """Propose trace edits for a DipTrace board XML, optionally inside x0,y0,x1,y1 mm.
+        Frozen board copper stays fixed. Returns edits and counts, never writes or signs off."""
+        from .cleanup import plan_cleanup as propose
+        return propose(read_board(Path(path)), box=parse_box(box) if box else None,
+                       frozen=read_board(Path(frozen)) if frozen else None,
+                       rules=Path(rules) if rules else None).preview()
+
+    @server.tool()
+    def plan_route(path: str, box: str, nets: list[str] | None = None, width: float = 0.127,
+                   rules: str | None = None) -> dict:
+        """Propose new tracks for a DipTrace board XML in x0,y0,x1,y1 mm. Omit nets to find
+        open nets. Returns the edit plan and unfinished nets, never writes or signs off."""
+        try:
+            from .router import plan_route as propose
+        except ModuleNotFoundError as exc:
+            if exc.name != "numpy":
+                raise
+            raise ValueError("Install makepcb[route] for routing") from exc
+        plan, requested, left = propose(read_board(Path(path)), parse_box(box), nets=nets,
+                                        width=width, rules=Path(rules) if rules else None)
+        return {**plan.preview(), "nets": requested, "left": left}
 
     @server.tool()
     def check_routing(tracks: list[dict], nets: list[str], rules: str | None = None,

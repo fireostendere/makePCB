@@ -1,6 +1,34 @@
 # makePCB
 
-Quality gates for PCB designs, separate from any CAD driver.
+Plan routing and cleanup on a board model. Review the saved design separately.
+
+## Make an edit first
+
+From the checkout, run one of these on a DipTrace board XML in **mm**:
+
+```sh
+uv run makepcb-cleanup tests/fixtures/attiny85-arduino-clone-pcb.dipxml --out cleanup.json
+uv run --extra route makepcb-route board.dipxml --box 0,0,20,20 --nets SIG --out route.json
+```
+
+Each command produces a `makepcb.edits.v1` proposal without changing the source. An empty
+`edits` array means no change: do not send it to CAD. The route command lists nets still
+open in the window; omit `--nets` to discover disconnected nets using the board rules.
+Cleanup compares nine copper checks on freshly poured revisions. It retries only when
+it has removed a suspect edit, at most six times. A rejected remainder is not emitted.
+The nine before/after counts are diagnostics, **not approval**. Neither command needs
+a handoff document, native evidence, or a full audit.
+
+For an MCP host, start `uv run --extra mcp --extra route makepcb-mcp`. Call
+`plan_cleanup(path, box?, frozen?, rules?)` or `plan_route(path, box, nets?, width?, rules?)`.
+Use a string like `"0,0,20,20"` for the box. Both return the proposal under `plan`,
+the source SHA-256 and the counts. Neither tool writes files. For DipTrace MCP with the `geometry` extra and
+`apply_trace_edits`, save just `plan` as JSON inside its workspace. Preview it against a
+copy using `edits_path`, `path`, `expected_sha256=source_sha256` and `dry_run=true`.
+If rejected, no subset is applied. After applying to a copy, reopen that XML and review
+the result. A file transaction is **not** native DipTrace DRC or manufacturing sign-off.
+
+## Review the saved design
 
 A blocking gate looks for what can stop the circuit or the board from working or being
 made; its finding is a FAIL. A remarking gate looks at how the drawing reads; its finding
@@ -31,10 +59,10 @@ How a schematic is made (sources, circuits, symbols, drawing): [docs/DESIGN_RULE
 
 ## Run checks from any CAD or MCP host
 
-Install Python 3.11+ and clone the integration branch. The core CLI has no runtime dependencies.
+Install Python 3.11+ and clone the repository. The core CLI has no runtime dependencies.
 
 ```sh
-git clone -b astra https://github.com/fireostendere/makePCB.git
+git clone https://github.com/fireostendere/makePCB.git
 cd makePCB
 uv sync --extra mcp
 uv run --extra mcp makepcb-mcp
@@ -125,7 +153,7 @@ lays each run of trace again as 0/45/90 degree segments with few bends: square i
 centres, into vias at their centres, every segment within the fab's limits (`fab` in the rules file, JLCPCB's by
 default). It reads the board through makePCB's board model and writes CAD-neutral edits; a CAD adapter applies them
 to its own file (for DipTrace, the DipTrace MCP server). Before it writes, it applies them to the model, runs the
-gates and drops every edit that makes a blocking finding the board did not have; it prints the workmanship gates
+cleanup invariants and rejects proposals that introduce new findings in them; it prints the workmanship gates
 before and after. `--frozen` names a board whose copper is not to be moved (someone else's routing).
 
 ```json

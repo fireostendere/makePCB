@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import heapq
-import json
 import math
 import sys
 from collections import Counter, defaultdict, deque
@@ -32,10 +31,11 @@ from typing import Any
 
 import numpy as np
 
-from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data, run_board_gates
+from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board, Pad, read_board
 from .pour_fill import refill
-from .cleanup import SCHEMA, WORKMANSHIP, FabSpace, Run, _counts, _key, apply, clean_run, drc_space, entries
+from .cleanup import FabSpace, Run, _key, apply, clean_run, drc_space, entries
+from .iteration import Box, Plan, Snapshot, parse_box
 from .geom import Point, Shape, distance
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
@@ -126,7 +126,8 @@ class Map:
             if p.via and not p.drilled:
                 continue
             k = self.nid(p.net)
-            grown = Shape(p.shape.points, p.shape.radius + (0.0 if p.via else pad_grow), p.shape.filled)
+            obstacle = p.routing_envelope or p.shape
+            grown = Shape(obstacle.points, obstacle.radius + (0.0 if p.via else pad_grow), obstacle.filled)
             for L in (everywhere if p.layers is None else [self.li[x] for x in p.layers if x in self.li]):
                 self._add(grown, k, L)
             if p.hole > 0:
@@ -135,7 +136,7 @@ class Map:
                     self._add(Shape((p.at,), p.hole / 2 + max(0.0, grow[kind])), k, L)
                 self._field(self.holes, Shape((p.at,), p.hole / 2))
             if not p.via:
-                self._field(self.pads, p.shape)
+                self._field(self.pads, obstacle)
         plated = {(round(p.at[0], 3), round(p.at[1], 3)) for p in board.pads if p.hole > 0}
         for at, dia, _owner in board.holes:
             if (round(at[0], 3), round(at[1], 3)) in plated:
@@ -571,9 +572,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
             # goes back in the queue
-            queue.extend(n for n in _in_pieces(board, routed, nets, box, base, policies, spec) if tries[n] < max_tries)
-            if not queue:
-                break
+            left = _in_pieces(board, routed, nets, box, base, policies, spec)
+            queue.extend(n for n in left if tries[n] < max_tries)
+            if not queue:  # nothing changed since the refill above
+                return [r for rs in routed.values() for r in rs], sorted(set(left))
             if log is not None:
                 log(f"pours cut: {list(queue)} back in")
         if len(queue) < best[0]:
@@ -1082,32 +1084,37 @@ def _edit(r: Route, pol: Policy, board: Board | None = None) -> dict[str, Any]:
             "points": [list(p) for p in pts], "layers": layers, "vias": [list(p) for p in r.vias]}
 
 
+def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
+               rules: Path | None = None, width: float = 0.127) -> tuple[Plan, list[str], list[str]]:
+    """Return the edit plan, requested nets and nets left in pieces in the window."""
+    if not math.isfinite(width) or width <= 0:
+        raise ValueError("trace width must be positive and finite")
+    before = Snapshot(board, rules)
+    if nets is None:
+        nets = sorted({f.objects[0] for f in before.connectivity.findings if f.where == "board" and f.objects})
+    if not nets:
+        return Plan(before, before, []), [], []
+    policy = Policy(width=width)
+    routes, left = route(board, nets, box, rules=rules, policy=policy)
+    edits = [_edit(r, policy, board) for r in routes]
+    after = Snapshot(apply(board, edits), rules) if edits else before
+    return Plan(before, after, edits), nets, left
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb.router", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("board", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--box", required=True, help="x0,y0,x1,y1: the routing window")
+    parser.add_argument("--box", required=True, type=parse_box, help="x0,y0,x1,y1: the routing window")
     parser.add_argument("--nets", help="comma-separated nets to route; default every net in pieces in the window")
     parser.add_argument("--rules", type=Path)
     parser.add_argument("--width", type=float, default=0.127)
     args = parser.parse_args(argv)
     board = read_board(args.board)
-    box = tuple(map(float, args.box.split(",")))
-    nets = args.nets.split(",") if args.nets else sorted({f.objects[0] for g in run_board_gates(board, refill=True)
-                                                          if g.id == "PCB-UNROUTED" for f in g.findings
-                                                          if f.objects})
-    routes, left = route(board, nets, box, rules=args.rules, policy=Policy(width=args.width))  # type: ignore[arg-type]
-    pol = Policy(width=args.width)
-    edits = [_edit(r, pol, board) for r in routes]
-    args.out.write_text(json.dumps({"schema": SCHEMA, "board": str(args.board), "edits": edits}, indent=1))
-    after = apply(board, edits)
-    before_c = _counts(run_board_gates(board, rules=args.rules, refill=True))
-    after_c = _counts(run_board_gates(after, rules=args.rules, refill=True))
-    print(f"{len(routes)} routes for {len(nets)} nets; left in pieces: {left} -> {args.out}")
-    for gate in WORKMANSHIP:
-        if gate in before_c:
-            print(f"  {gate:15s} {before_c[gate][0]:6s} {before_c[gate][1]:4d} -> {after_c[gate][0]:6s} {after_c[gate][1]:4d}")
+    nets = args.nets.split(",") if args.nets else None
+    plan, requested, left = plan_route(board, args.box, nets=nets, rules=args.rules, width=args.width)
+    plan.write(args.out, f"{len(plan.edits)} routes for {len(requested)} nets; left in pieces: {left}")
     return 0
 
 

@@ -115,6 +115,10 @@ class Pad:
     angle: float = 0.0  # radians from the board's X axis to the pad's own (thermal spokes follow it)
     copper: bool = False  # a copper shape drawn on a copper layer (Layer="Signal/Plane"), no part's pad
 
+    # DipTrace MCP uses a conservative sharp-corner envelope for rounded rectangles.
+    # Only routing uses that envelope; pours and acceptance see the real pad.
+    routing_envelope: Shape | None = None
+
     @property
     def part(self) -> bool:
         """A pad of a part: not a via, not a drawn copper shape."""
@@ -530,6 +534,11 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                              filled=True)
 
             shape = board_shape(local)
+            stack = style.find("MainStack") if style is not None else None
+            envelope = None
+            if (stack is not None and stack.get("Shape") == "Rectangle" and _f(stack, "Corner") > 0
+                    and isinstance(local, list)):
+                envelope = board_shape(list(rectangle(box_of(local)).points))
             through = style is not None and style.get("Type") == "Through"
             on_bottom = under != (pad.get("Side") == "Bottom")
             side = layers[-1] if on_bottom and layers else layers[0] if layers else 0
@@ -542,7 +551,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                             pad_nets.get(pad.get("Id") or ""),
                             None if through else frozenset({side}), shape, centre, hole,
                             paste=paste, internal=internal.get(pad.get("Id") or "", -1),
-                            angle=angle - turn if under else angle + turn))
+                            angle=angle - turn if under else angle + turn, routing_envelope=envelope))
             pad_at[comp.get("Id") or "", pad.get("Id") or ""] = centre
             if hole:
                 holes.append((centre, hole, refdes))
