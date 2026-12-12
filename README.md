@@ -1,6 +1,6 @@
 # makePCB
 
-Plan routing and cleanup on a board model. Review the saved design separately.
+Draw missing schematic wires, route boards and clean up traces. Review the saved design separately.
 
 ## Make an edit first
 
@@ -27,6 +27,33 @@ the source SHA-256 and the counts. Neither tool writes files. For DipTrace MCP w
 copy using `edits_path`, `path`, `expected_sha256=source_sha256` and `dry_run=true`.
 If rejected, no subset is applied. After applying to a copy, reopen that XML and review
 the result. A file transaction is **not** native DipTrace DRC or manufacturing sign-off.
+
+## Draw a missing schematic wire
+
+A connection already assigned in the netlist may have no drawing. Start with a
+DipTrace schematic XML in mm. Use new output names; the original stays untouched.
+
+```sh
+uv run makepcb-wire design.dchxml --out requests.json
+uv run --extra mcp makepcb-wire design.dchxml --nets SIG --out plan.json \
+  --candidate wired.dchxml --diptrace-stdio /path/to/diptrace-mcp
+```
+
+The first command and the read-only MCP tool `plan_schematic(path, nets?)` return
+`makepcb.wiring.v1`: the source SHA-256, up to 32 `plan_add_wire` requests, and
+`left_count` with up to 12 actions under `left`. The points are **seeds, not routes**.
+Only two distinct, unwired parts on one sheet qualify. The pin list and both part
+assignments must agree. No net creation, reconnects, placement or branch removal.
+Omit `--nets` to discover eligible nets; select exact names to focus on a subset.
+
+With `--diptrace-stdio` (last), DipTrace MCP plans each seed once against a temporary
+copy. A refused route gives placement feedback rather than another attempt. Without
+`--candidate`, the proposed `operations` stay in JSON. With it, one SHA-guarded
+transaction previews and commits the accepted routes together. If the batch fails,
+nothing is published. On readback makePCB checks endpoints and geometry, rejects
+changes outside the new wires and new wire-form, contact or crossing issues. No
+approved routes means no candidate. This is file editing, **not** ERC: run
+`makepcb wired.dchxml --rules rules.json --native evidence/` separately.
 
 ## Review the saved design
 

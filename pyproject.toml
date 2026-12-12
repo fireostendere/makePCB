@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 makepcb = "makepcb.run:main"
+makepcb-wire = "makepcb.wire:main"
 makepcb-cleanup = "makepcb.cleanup:main"
 makepcb-route = "makepcb.router:main"
 makepcb-handoff = "makepcb.handoff:main"

@@ -34,6 +34,13 @@ def main() -> None:
             return report(gates, "active CAD editor", offline)
 
     @server.tool()
+    def plan_schematic(path: str, nets: list[str] | None = None) -> dict:
+        """Find missing drawings on declared, two-pin DipTrace nets. Returns plan_add_wire
+        requests (not routes) and issues requiring a decision. Never writes or signs off."""
+        from .wire import plan_schematic as propose
+        return propose(Path(path), nets)
+
+    @server.tool()
     def plan_cleanup(path: str, box: str | None = None, frozen: str | None = None,
                      rules: str | None = None) -> dict:
         """Propose trace edits for a DipTrace board XML, optionally inside x0,y0,x1,y1 mm.

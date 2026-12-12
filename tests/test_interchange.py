@@ -70,12 +70,21 @@ def test_mcp_client_checks_and_plans(tmp_path):
         async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
             await client.initialize()
             assert {t.name for t in (await client.list_tools()).tools} == {
-                "check_design", "check_netlist", "check_routing", "plan_cleanup", "plan_route"}
+                "check_design", "check_netlist", "check_routing", "plan_cleanup", "plan_route", "plan_schematic"}
             for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
                 result = await client.call_tool(name, {**args, "offline": True})
                 assert not result.isError
                 assert json.loads(result.content[0].text)["verdict"] == "PASS"
-            from makepcb.synthetic import Pcb
+            from makepcb.synthetic import Pcb, Sch
+            sch = Sch()
+            sch.part("R1", "TwoPin", (0, 0), [None, "SIG"])
+            sch.part("R2", "TwoPin", (20, 0), ["SIG", None])
+            design = sch.write(tmp_path)
+            result = await client.call_tool("plan_schematic", {"path": str(design)})
+            assert not result.isError
+            preview = json.loads(result.content[0].text)
+            assert preview["acceptance"] is False and preview["requests"][0]["net"] == "SIG"
+            assert design.read_bytes() == sch.xml()
             pcb = Pcb()
             pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)
             pcb.comp("R2", "Chip", (13, 12), {1: "SIG", 2: "B"}, silk=None)
