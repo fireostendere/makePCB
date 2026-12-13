@@ -112,7 +112,7 @@ def test_routes_keep_the_guard_round_a_differential_pair(tmp_path: Path) -> None
 
 
 def test_a_wide_net_narrows_into_a_fine_pitch_lead(tmp_path: Path) -> None:
-    """A 0.3 mm supply cannot enter a 0.22 mm lead end square: that piece goes in at 0.2, the rest stays wide."""
+    """A 0.3 mm supply cannot enter a 0.22 mm lead end square: that piece goes in as wide as the lead's end."""
     pcb = Pcb()
     pcb.clearance = 0.09          # a 0.4 mm pitch row: the leads themselves are 0.18 mm apart
     pcb.comp("U1", "Row3", (6, 10), {1: "A", 2: "VCC", 3: "B"}, silk=None)
@@ -120,7 +120,7 @@ def test_a_wide_net_narrows_into_a_fine_pitch_lead(tmp_path: Path) -> None:
     board = read_board(pcb.write(tmp_path))
     routes, left = route(board, ["VCC"], (0.5, 0.5, 19.5, 19.5), policy=Policy(width=0.1),
                          policies={"VCC": Policy(width=0.3, via_pad=0.45, via_drill=0.2)})
-    assert left == [] and routes and {r.width for r in routes} == {0.2}   # 0.2 fits the lead's 0.22 mm end
+    assert left == [] and routes and {r.width for r in routes} == {0.22}   # the lead's end is 0.22 mm wide
     after = _gates(apply(board, [_edit(r, Policy(width=0.3)) for r in routes]))
     for gate in ("PCB-UNROUTED", "PCB-PADENTRY", "PCB-CLEARANCE"):
         assert after[gate][0] == "PASS", (gate, after[gate])
@@ -190,3 +190,89 @@ def test_a_free_way_is_laid_with_few_bends_and_no_via(tmp_path: Path) -> None:
     routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
     assert left == [] and len(routes) == 1
     assert not routes[0].vias and len(routes[0].points) <= 4, routes[0].points
+
+
+def test_a_differential_pair_runs_coupled_between_its_two_parts(tmp_path: Path) -> None:
+    """The two nets of a pair named as one get a common way: two lines a pitch apart, each pad joined to its own."""
+    import math
+    pcb = Pcb()
+    pcb.comp("J1", "Chip", (4, 4), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    pcb.comp("U1", "Chip", (14, 15), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    pcb.comp("R3", "Chip", (9, 9), {1: "X", 2: "Y"}, silk=None)      # in the straight way between them
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.2, via_pad=0.6, via_drill=0.3)
+    lines: list[str] = []
+    routes, left = route(board, ["USB_DM", "USB_DP"], (0.5, 0.5, 19.5, 19.5), policy=pol, log=lines.append, pairs=True)
+    assert left == [] and "coupled on Top, pitch 0.45 mm" in lines[0]
+    trunk = {r.net: r for r in routes[:2]}
+    assert set(trunk) == {"USB_DP", "USB_DM"} and not any(r.vias for r in routes)
+    # the middle of every run of one line has the other line a pitch away
+    from makepcb.geom import point_segment_distance
+    runs = [(a, b) for a, b in zip(trunk["USB_DP"].points, trunk["USB_DP"].points[1:]) if math.dist(a, b) > 1.0]
+    assert len(runs) >= 3
+    for q in [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in runs]:
+        near = min(point_segment_distance(q, a, b) for a, b in zip(trunk["USB_DM"].points, trunk["USB_DM"].points[1:]))
+        assert math.isclose(near, 0.45, abs_tol=0.001), near
+    after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+    for gate in ("PCB-UNROUTED", "PCB-DIFFPAIR", "PCB-PAIRFANOUT", "PCB-CLEARANCE", "PCB-ANGLES", "PCB-APPENDIX",
+                 "PCB-PADENTRY", "PCB-JOGS", "PCB-STUB"):
+        assert after[gate][0] == "PASS", (gate, after[gate])
+    # without the pair's way the two nets are routed as before, each on its own
+    apart, left = route(board, ["USB_DM", "USB_DP"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == [] and len(apart) == 2
+
+
+def test_widths_follow_the_impedance_the_rules_ask(tmp_path: Path) -> None:
+    """50 ohm on 1.6 mm FR-4 is the textbook 2.9 mm; a 90 ohm pair over 0.21 mm of prepreg gets its width and gap."""
+    import json
+    import math
+    from makepcb.router import microstrip_width, pair_geometry
+    w = microstrip_width(50.0, 1.6, 4.5)
+    assert math.isclose(w, 2.91, abs_tol=0.01)
+    assert math.isclose(87 / math.sqrt(4.5 + 1.41) * math.log(5.98 * 1.6 / (0.8 * w + 0.035)), 50.0, abs_tol=1e-6)
+    width, gap = pair_geometry(90.0, 0.21, 4.4, 0.035, 0.127, 0.09)
+    z0 = 87 / math.sqrt(4.4 + 1.41) * math.log(5.98 * 0.21 / (0.8 * width + 0.035))
+    assert gap == 0.127 and math.isclose(2 * z0 * (1 - 0.48 * math.exp(-0.96 * gap / 0.21)), 90.0, abs_tol=1e-6)
+    pcb = Pcb()
+    pcb.comp("J1", "Chip", (4, 4), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    pcb.comp("U1", "Chip", (14, 15), {1: "USB_DP", 2: "USB_DM"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"impedance": {"height_mm": 0.21, "er": 4.4, "nets": {"USB_D?": 90}}}))
+    lines: list[str] = []
+    routes, left = route(board, ["USB_DM", "USB_DP"], (0.5, 0.5, 19.5, 19.5), rules=rules, policies={}, log=lines.append,
+                         pairs=True)
+    assert left == [] and "coupled on Top" in lines[0]
+    # the board's own clearance is 0.2 mm: the pair's gap, and the lines as wide as that gap asks
+    assert {r.width for r in routes[:2]} == {round(pair_geometry(90.0, 0.21, 4.4, 0.035, 0.2, 0.1)[0], 3)} == {0.292}
+
+
+def test_two_pins_of_one_net_side_by_side_are_joined_straight(tmp_path: Path) -> None:
+    """Pins 1 and 2 of the row carry one net and share the entry point between them: the route of the second starts
+    at its own pad, not at the first's (the net was called joined with the pin left open)."""
+    pcb = Pcb()
+    pcb.comp("U1", "Row3", (6, 10), {1: "SIG", 2: "SIG", 3: "B"}, silk=None)
+    pcb.comp("R1", "Chip", (14, 10), {1: "SIG", 2: "C"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.127, via_pad=0.45, via_drill=0.2)
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == []
+    assert [(6.0, 10.0), (6.0, 10.4)] in [sorted(r.points) for r in routes]
+    after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+    for gate in ("PCB-UNROUTED", "PCB-CLEARANCE", "PCB-FABLIMITS", "PCB-ANGLES"):
+        assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_a_long_way_over_a_free_board_is_found_when_the_budget_runs_out(tmp_path: Path) -> None:
+    """Cells of equal promise fill a free board, and opening them all spends the budget before a long route's end is
+    reached: the search is then made once more leaning to the goal, and the route is laid."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 4), {1: "SIG", 2: "A"}, silk=None)
+    pcb.comp("R2", "Chip", (17, 12), {1: "B", 2: "SIG"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.127, via_pad=0.45, via_drill=0.2)
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol, budget=4000)
+    assert left == [] and len(routes) == 1
+    after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+    for gate in ("PCB-UNROUTED", "PCB-CLEARANCE", "PCB-ANGLES"):
+        assert after[gate][0] == "PASS", (gate, after[gate])

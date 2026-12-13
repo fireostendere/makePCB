@@ -36,7 +36,10 @@ from .geom import Grid, Point, Shape, distance
 
 SCHEMA = "makepcb.edits.v1"
 BEND = 0.4           # mm of length one bend is worth avoiding
-BEND90 = 0.2         # a right-angle bend costs this much more than a 45 degree one
+BEND90 = 3.0         # a right-angle bend costs this much more than a 45 degree one: PCB-ANGLES fails a corner
+OUT = (0.0, 0.2, 0.4, 0.8)   # mm past a pad's entry point a trace may run straight on before its first bend
+HAIR = 0.1           # mm: a segment shorter than this between two bends is a jog, priced as a right angle
+SLIDE = 0.5          # mm an end that joins a trace of its net may slide along that trace
 OLD = 5.0            # an old segment off the 0/45/90 directions, kept only when nothing else fits
 REACH = 14           # a new connection skips at most this many old points
 MARGIN = 0.003       # over each limit: CAD files round coordinates to 0.1 um or coarser
@@ -95,8 +98,12 @@ def entries(pad: Pad, width: float) -> list[tuple[Point, int]]:
         # not rounded: the centre is not either, and a rounded entry would leave the 0/45/90 directions
         e = (c[0] + ux * reach, c[1] + uy * reach)
         d = direction(e, c)
-        if d is not None:
-            found.append((e, d))
+        if d is None:
+            # a pad turned off the 0/45/90 directions is still entered square to its edge, along its own axis:
+            # the stub runs with the pad, the direction given is the nearest of the eight (the bend at E is judged
+            # against it, one step at most: see clean_run)
+            d = round(math.atan2(-uy, -ux) / (math.pi / 4)) % 8
+        found.append((e, d))
 
     if shape.filled and len(pts) > 2:
         # the pad's own rectangle (a rounded one's ends count whole, as PCB-PADENTRY counts them): its four sides
@@ -142,9 +149,10 @@ class FabSpace:
                            "pth": value("pth_hole_to_trace_mm", self.space),
                            "npth": value("npth_hole_to_trace_mm", self.space)}
         self.edge = value("copper_to_edge_mm", 0.2)
+        self.hole_hole = value("via_hole_to_hole_mm", 0.2)
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
-        layers = list(board.layers) or sorted({s.layer for s in board.segments})
+        layers = self.layers = list(board.layers) or sorted({s.layer for s in board.segments})
         # copper and holes only near the window, when one is given (a route never leaves it)
         near = (lambda b: True) if window is None else (  # noqa: E731
             lambda b: b[2] >= window[0] - 1 and b[0] <= window[2] + 1 and b[3] >= window[1] - 1 and b[1] <= window[3] + 1)
@@ -171,6 +179,28 @@ class FabSpace:
     def add(self, layer: int, shape: Shape, net: str | None, kind: str) -> None:
         self.items[layer].append((shape, net, kind))
         self.grid[layer].add(shape.box)
+
+    def add_via(self, at: Point, drill: float, net: str) -> None:
+        """A via laid since: its drill, for the hole-to-hole gap of the vias that follow."""
+        self.holes.append((at, drill / 2, "via", net))
+        self.hole_grid.add((at[0] - drill / 2, at[1] - drill / 2, at[0] + drill / 2, at[1] + drill / 2))
+
+    def via_ok(self, at: Point, pad: float, drill: float, net: str) -> bool:
+        """A via of the net may stand here: its pad keeps the gaps a trace keeps on every layer, its drill the
+        hole-to-hole gap, and the pad the solder mask web (0.1 mm) to every pad of any net."""
+        spot = Shape((at,), pad / 2)
+        if not all(self.segment_ok(spot, layer, net) for layer in self.layers):
+            return False
+        for j in self.hole_grid.near(spot.box, 0.5):
+            q, r, _kind, _n = self.holes[j]
+            if math.dist(at, q) - r - drill / 2 < self.hole_hole + MARGIN:
+                return False
+        for layer in self.layers:
+            for j in self.grid[layer].near(spot.box, 0.5):
+                shape, _n, kind = self.items[layer][j]
+                if kind in ("smd", "pth") and distance(spot, shape) < 0.1 + MARGIN:
+                    return False
+        return True
 
     def segment_ok(self, seg: Shape, layer: int, net: str) -> bool:
         for j in self.grid[layer].near(seg.box, 0.5):
@@ -201,6 +231,8 @@ class Run:
     trace: int
     start_free: bool   # no other copper of the net shares this end: a trace end
     end_free: bool
+    start_on: tuple[Point, Point] | None = None   # the segment of the net's own copper this end joins: the end
+    end_on: tuple[Point, Point] | None = None     # may slide along it to where a straight run meets it
 
 
 def runs(board: Board) -> tuple[list[Run], set[tuple[str, int, tuple[float, float]]]]:
@@ -269,15 +301,90 @@ def _terminal(p: Point, free: bool, run: Run, pads: list[Pad]) -> Pad | None:
     return None
 
 
+def _meets(nodes: list[Point], on: tuple[Point, Point], end: Point, limit: float = SLIDE) -> list[Point]:
+    """Points of the segment `on`, within `limit` of `end`, where a 0/45/90 ray from one of the nodes meets it."""
+    (ax, ay), (bx, by) = on
+    ex, ey = bx - ax, by - ay
+    found: dict[tuple[float, float], Point] = {}
+    for px, py in nodes:
+        for ux, uy in DIRS:
+            den = ux * ey - uy * ex
+            if abs(den) < 1e-9:
+                continue
+            r = ((ax - px) * ey - (ay - py) * ex) / den          # along the ray, in the direction's own units
+            t = ((ax - px) * uy - (ay - py) * ux) / den          # along the segment, 0..1
+            if r <= 1e-6 or not 0.0 <= t <= 1.0:
+                continue
+            q = (ax + t * ex, ay + t * ey)
+            if 1e-6 < math.dist(q, end) <= limit:
+                found.setdefault(_key(q), q)
+    return list(found.values())
+
+
 def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
     """The run's new points, first and last included, or None to keep it as it is."""
     w, layer, pts = run.width, run.layer, run.points
     ts, tz = _terminal(pts[0], run.start_free, run, pads), _terminal(pts[-1], run.end_free, run, pads)
+
+    def outs(pad: Pad, others: list[Point]) -> list[tuple[Point, int]]:
+        """The pad's entry points, and points straight on past each while the way there is clear: the steps of
+        OUT, and where a 0/45/90 ray from one of the run's nearest points meets that way. A trace that has no
+        room to bend 45 degrees at the entry itself bends further out, not at a right angle, and a run that
+        comes along a line a hair off the entry point meets the stub where it is, with no jog."""
+        found = []
+        for e, d in entries(pad, w):
+            found.append((e, d))
+            if direction(e, pad.at) is None:       # a turned pad's stub ends at its edge
+                continue
+            n = math.dist(e, pad.at)
+            ux, uy = (e[0] - pad.at[0]) / n, (e[1] - pad.at[1]) / n
+            far = e
+            for k in OUT[1:]:
+                q = (e[0] + ux * k, e[1] + uy * k)
+                if not space.segment_ok(Shape((e, q), w / 2), layer, run.net):
+                    break
+                found.append((q, d))
+                far = q
+            if far is not e:
+                found += [(q, d) for q in _meets(others, (e, far), e, OUT[-1])]
+        return found
+
+    if ts is not None and tz is not None and not ts.via and not tz.via:
+        # two pads that face each other, their middles all but on one line (0.05 mm): one straight trace from the
+        # first pad's middle into the second, square through the facing edges; no room and no need for more
+        into = {d for _e, d in entries(tz, w)}
+        for e, d in entries(ts, w):
+            if (d + 4) % 8 not in into or direction(ts.at, e) is None:
+                continue
+            n = math.dist(e, ts.at)
+            ux, uy = (e[0] - ts.at[0]) / n, (e[1] - ts.at[1]) / n
+            along = (tz.at[0] - ts.at[0]) * ux + (tz.at[1] - ts.at[1]) * uy
+            x = (ts.at[0] + ux * along, ts.at[1] + uy * along)
+            if along > n and math.dist(x, tz.at) <= 0.05 and distance(Shape((x,), 0.0), tz.shape) <= 0.0 \
+                    and space.segment_ok(Shape((ts.at, x), w / 2), layer, run.net):
+                return [ts.at, x]
+    inner_pts = pts[1:-1]
     starts = [([pts[0]], pts[0], None)] if ts is None else \
-        [([ts.at, e], e, direction(ts.at, e)) for e, _d in entries(ts, w)]
-    stops = [([pts[-1]], pts[-1], None)] if tz is None else [([e, tz.at], e, d) for e, d in entries(tz, w)]
+        [([ts.at, e], e, (d + 4) % 8) for e, d in outs(ts, inner_pts[:3] or [pts[-1]])]
+    stops = [([pts[-1]], pts[-1], None)] if tz is None else \
+        [([e, tz.at], e, d) for e, d in outs(tz, inner_pts[-3:] or [pts[0]])]
     if not starts or not stops:
         return None
+    def joint(q: Point) -> bool:
+        """A place for a joint on a trace: off the net's pads and vias, which a trace goes into by their entries."""
+        return all(distance(Shape((q,), w / 2), pad.shape) > 0.0 for pad in pads
+                   if pad.on(layer) and (pad.drilled or not pad.via))
+
+    if tz is None and run.end_on is not None:
+        stops += [([q], q, None) for q in _meets([e for _p, e, _d in starts] + pts[1:-1], run.end_on, pts[-1])
+                  if joint(q)]
+    if ts is None and run.start_on is not None:
+        starts += [([q], q, None) for q in _meets([e for _p, e, _d in stops[:1 if tz is None else None]] + pts[1:-1],
+                                                  run.start_on, pts[0]) if joint(q)]
+    # the stub of a turned pad lies up to 22.5 degrees off the direction given for it: the bend at its end is
+    # 45 degrees at most by that direction, so the real corner stays under a right angle
+    tight_s = [ts is not None and direction(ts.at, e) is None for _p, e, _d in starts]
+    tight_z = [tz is not None and direction(e, tz.at) is None for _p, e, _d in stops]
     ends_shapes = [q.shape for q in (ts, tz) if q is not None]
     cache: dict[tuple[Point, Point], bool] = {}
 
@@ -288,8 +395,27 @@ def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
             cache[(a, c)] = ok and all(distance(Shape((a, c)), s) > 1e-4 for s in ends_shapes)
         return cache[(a, c)]
 
-    inner = pts[1:-1]
-    last = len(inner) + 1
+    # where a 0/45/90 ray from an entry point meets one of the run's nearest segments, a point is added on that
+    # segment: the trace runs on the pad's own line to there, with no jog from that line onto the grid's
+    inner: list[Point] = []
+    rank: list[float] = []
+    n_seg = len(pts) - 1
+    near_s = set(range(1 if ts is not None else 0, min(5, n_seg)))
+    near_z = set(range(max(0, n_seg - 5), n_seg - (1 if tz is not None else 0)))
+    from_s = [e for _p, e, _d in starts if ts is not None][:8]
+    from_z = [e for _p, e, _d in stops if tz is not None][:8]
+    for j in range(n_seg):
+        a, b = pts[j], pts[j + 1]
+        rays = (from_s if j in near_s else []) + (from_z if j in near_z else [])
+        if rays and math.dist(a, b) > 1e-6:
+            on = sorted((q for q in _meets(rays, (a, b), a, math.inf) if math.dist(q, b) > 1e-4),
+                        key=lambda q: math.dist(q, a))
+            inner += on[:6]
+            rank += [j + 0.5] * len(on[:6])      # between the run's own points: REACH counts those
+        if j + 1 < n_seg:
+            inner.append(b)
+            rank.append(j + 1.0)
+    last = n_seg
     nodes = [("s", k) for k in range(len(starts))] + [("i", k) for k in range(len(inner))] + \
         [("z", k) for k in range(len(stops))]
 
@@ -297,9 +423,9 @@ def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
         kind, k = n
         return starts[k][1] if kind == "s" else inner[k] if kind == "i" else stops[k][1]
 
-    def order(n: tuple[str, int]) -> int:
+    def order(n: tuple[str, int]) -> float:
         kind, k = n
-        return 0 if kind == "s" else k + 1 if kind == "i" else last
+        return 0 if kind == "s" else rank[k] if kind == "i" else last
 
     best: dict[Any, tuple[float, Any, list[Point]]] = {}
     heap: list[tuple[float, int, Any]] = []
@@ -334,10 +460,16 @@ def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
                     bends.append(turn(dirs[-1], stops[nxt[1]][2]))
                 if straight and any(t > 2 for t in bends):
                     continue                      # no acute angle
+                if (node[0] == "s" and tight_s[node[1]] and bends[0] > 1) or \
+                        (nxt[0] == "z" and tight_z[nxt[1]] and bends[-1] > 1):
+                    continue
                 if not all(clear(p, q) for p, q in zip(way, way[1:])):
                     continue
+                # a bend with a segment of a hair's length beside it reads as one corner of both turns together
+                hair = len(way) > 2 and min(math.dist(p, q) for p, q in zip(way, way[1:])) < HAIR
                 ncost = cost + sum(math.dist(p, q) for p, q in zip(way, way[1:])) + \
-                    sum(BEND + (BEND90 if t == 2 else 0.0) for t in bends if t) + (0.0 if straight else OLD)
+                    sum(BEND + (BEND90 if t == 2 else 0.0) for t in bends if t) + (0.0 if straight else OLD) + \
+                    (BEND90 if hair else 0.0)
                 nstate = (nxt, dirs[-1] if straight else None)
                 if ncost < best.get(nstate, (math.inf,))[0] - 1e-9:
                     best[nstate] = (ncost, state, way)
