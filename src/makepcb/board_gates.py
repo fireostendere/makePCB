@@ -340,7 +340,7 @@ def track_angles(segments: list[Segment], layer_name: Callable[[int], str],
                              f"corner of {180.0 - turn:.0f} degrees: bend the trace in 45 degree steps",
                              at=one.b, measured=turn, limit=CORNER_MAX_TURN_DEG))
     gate.numbers.update(corners=corners)
-    measured = 0
+    measured = stubs = 0
     total = odd = 0.0
     for seg in segments:
         if seg.arc or seg.length < ANGLE_MIN_SEGMENT_MM:
@@ -349,6 +349,9 @@ def track_angles(segments: list[Segment], layer_name: Callable[[int], str],
         total += seg.length
         turn = math.degrees(math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0])) % 45.0
         off = min(turn, 45.0 - turn)
+        if off > ANGLE_TOLERANCE_DEG and _entry_stub(seg, pads):
+            stubs += 1
+            continue
         if off > ANGLE_TOLERANCE_DEG:
             odd += seg.length
             gate.add(Finding(layer_name(seg.layer), (seg.label,),
@@ -356,8 +359,26 @@ def track_angles(segments: list[Segment], layer_name: Callable[[int], str],
                              at=_mid(seg), measured=off, limit=ANGLE_TOLERANCE_DEG))
     gate.numbers.update(segments=measured, off_grid_mm=round(odd, 1),
                         off_grid_percent=round(100.0 * odd / total, 1) if total else 0.0,
-                        arc_segments_skipped=sum(seg.arc for seg in segments))
+                        arc_segments_skipped=sum(seg.arc for seg in segments), turned_pad_stubs=stubs)
     return gate.close()
+
+
+def _entry_stub(seg: Segment, pads: Sequence[Pad]) -> bool:
+    """The way into a pad turned off the 0/45/90 directions: a segment from the centre of a pad of its net, along
+    one of the pad's own axes (square to the edge it leaves by, as PCB-PADENTRY asks), that ends no further out
+    than the trace's width past the pad. It runs with the pad, not with the board's directions."""
+    heading = math.atan2(seg.b[1] - seg.a[1], seg.b[0] - seg.a[0])
+    for pad in pads:
+        if pad.via or pad.net != seg.net or not (pad.layers is None or seg.layer in pad.layers):
+            continue
+        for at, far in ((seg.a, seg.b), (seg.b, seg.a)):
+            if math.dist(at, pad.at) > 1e-3:
+                continue
+            along = math.degrees(heading - pad.angle) % 90.0
+            if min(along, 90.0 - along) <= ANGLE_TOLERANCE_DEG \
+                    and distance(Shape((far,), 0.0), pad.shape) <= seg.width + 1e-6:
+                return True
+    return False
 
 
 # --------------------------------------------------------------------------- PCB-WIDTH
@@ -3173,6 +3194,8 @@ def _hooks(board: Board, pairs: set[str]) -> list[Finding]:
                         y = s.a[1] + (s.b[1] - s.a[1]) * k / steps
                         if math.hypot(x - cx, y - cy) <= reach:
                             angles.append(math.degrees(math.atan2(y - cy, x - cx)) % 360.0)
+                if not angles:       # the chain passes the rim of the reach between two sampled points
+                    continue
                 angles.sort()
                 arc = 360.0 - max(b - a for a, b in zip(angles, [*angles[1:], angles[0] + 360.0], strict=True))
                 if arc > HOOK_ARC_DEG:
