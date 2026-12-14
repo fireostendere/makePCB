@@ -17,6 +17,7 @@ The handoff names the stage and its inputs on plain lines (CLI flags override th
 of the native acceptance run) and ``Design rules:`` (JSON of the project:
 contract for SCH-RULES, currents for PCB-WIDTH). Optional ``Original drawing:`` and
 ``Original drawing SHA-256:`` protect the schematic against graphical regressions.
+``Firmware pin contract:`` and its SHA-256 lock a static firmware-to-pin review.
 
 Exit code: 0 = consistent (pending handoff gates are reported, not fatal),
 1 = BLOCKED (reasons listed). docs/QUALITY_GATES.md describes every design gate.
@@ -45,7 +46,7 @@ GATE_ROW = re.compile(r"^\|\s*(\d+)\.\s*(.+?)\s*\|\s*(?:\*\*)?([^|]*?)(?:\*\*)?\
 SHA_LINE = re.compile(r"^(.*?) SHA-256:\s*`([0-9a-f]{64})`", re.MULTILINE)
 # Plain "Label: value" lines naming what this handoff gates; CLI flags override them.
 FIELD_LINE = re.compile(
-    r"^(Gate stage|Input schematic|Current board|Native evidence|Design rules|Original drawing):"
+    r"^(Gate stage|Input schematic|Current board|Native evidence|Design rules|Original drawing|Firmware pin contract):"
     r"[ \t]*`?([^`\n]*?)`?[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
@@ -129,13 +130,15 @@ def gate_report(
     schematic: Path | None = None,
     native: Path | None = None,
     preserve_drawing: Path | None = None,
+    pin_contract: Path | None = None,
     rules: Path | None = None,
     offline: bool = False,
 ) -> dict[str, Any]:
     """The same report the CLI prints with ``--json``."""
     argv = [str(project), "--json"] + (["--offline"] if offline else [])
     for flag, value in (("--stage", stage), ("--board", board), ("--schematic", schematic),
-                        ("--native", native), ("--rules", rules), ("--preserve-drawing", preserve_drawing)):
+                        ("--native", native), ("--rules", rules), ("--preserve-drawing", preserve_drawing),
+                        ("--pin-contract", pin_contract)):
         if value:
             argv += [flag, str(value)]
     output = io.StringIO()
@@ -181,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         help="schematic: no board required, gate the schematic with the SCH-* gates "
         "(default: the handoff's 'Gate stage:' line, else board)",
     )
+    parser.add_argument("--pin-contract", type=Path,
+                        help="firmware pin contract; requires its SHA-256 in PCB_BUILD.md")
     parser.add_argument("--preserve-drawing", type=Path,
                         help="original schematic; requires its SHA-256 in PCB_BUILD.md")
     parser.add_argument("--native", type=Path, default=None,
@@ -246,6 +251,20 @@ def main(argv: list[str] | None = None) -> int:
                           "*.dchxml", blocked)
     elif "original drawing" in shas:
         blocked.append("Original drawing SHA-256 recorded without an Original drawing path")
+    label = "firmware pin contract"
+    contract = declared(args.pin_contract, label)
+    if contract is not None:
+        if (not contract.resolve().is_relative_to(project) or not contract.is_file()
+                or contract.stat().st_size > 1024 * 1024 or contract.is_symlink()):
+            blocked.append("firmware pin contract missing, indirect, too large or outside project")
+            contract = None
+        elif (sum(k.strip().casefold() == label for k, _ in SHA_LINE.findall(text)) != 1
+              or sum(k.casefold() == label for k, _ in FIELD_LINE.findall(text)) > 1
+              or sha256_of(contract) != shas.get(label)):
+            blocked.append("firmware pin contract SHA stale, missing or ambiguous")
+            contract = None
+    elif label in shas:
+        blocked.append("firmware pin contract SHA recorded without a path")
     target = board if stage == "board" else schematic
     results: list[GateResult] = []
     pending_gates: list[str] = []
@@ -256,7 +275,8 @@ def main(argv: list[str] | None = None) -> int:
             results = run_gates(target, native=declared(args.native, "native evidence"),
                                 rules=declared(args.rules, "design rules"),
                                 schematic=schematic if stage == "board" else None,
-                                preserve_drawing=original if stage == "schematic" else None)
+                                preserve_drawing=original if stage == "schematic" else None,
+                                pin_contract=contract)
             if original and schematic and stage == "board":
                 results.append(preserve(load_export(schematic), original))
         except (OSError, ValueError) as error:
@@ -272,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         artifacts = {role: {"path": str(path), "sha256": sha256_of(path)}
                      for role, path in (("board", board), ("schematic", schematic),
-                                        ("original drawing", original))
+                                        ("original drawing", original), ("firmware pin contract", contract))
                      if path is not None}
         print(json.dumps({
             "schema": "diptrace-engineering-memory/v1",

@@ -8,8 +8,13 @@ limit). Code: `src/makepcb/`. Every limit is a constant at the top of
 
 ```bash
 makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
-        [--schematic <file.dchxml>] [--preserve-drawing <original.dchxml>] [--refill] [--json] [--offline]
+        [--schematic <file.dchxml>] [--preserve-drawing <original.dchxml>]
+        [--pin-contract <pins.json>] [--refill] [--json] [--offline]
 ```
+
+For [firmware pin contracts](PIN_CONTRACT.md), `--pin-contract` adds FW-PINS
+(static GPIO declarations, source references and physical peers) and FW-HIL
+(always NOT_RUN). These are independent of all CAD checks.
 
 ## Two classes of gate
 

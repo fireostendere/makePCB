@@ -30,3 +30,15 @@ Read the [design rules](../../../docs/DESIGN_RULES.md#drawing) before changing g
 4. Exit 0 means no blocking result under the chosen mode; offline still permits NOT_RUN and is **not** acceptance. Exit 1 means a gate blocked; inspect the full report even when a delta passes. Exit 2 means an input/format error, not a report. Do not advance on an unexplained failure. Compare inherited failures to the frozen baseline and identify them explicitly.
 5. SCH-DRAWING protects existing symbol strokes, placement, paths and joints. Add frames, titles, annotations and a documentary overview without moving the circuit. Never replace a wire with ports to clear a frame. New elements may be added; only use an independently reviewed electrical revision as `approved.dchxml` after checking the intended change. A deliberate relocation or replacement needs separate, explicit review of that exact delta; there is no automatic exemption. Never bless the current candidate as its own baseline.
 6. Inspect each rendered page and enlarged details even on PASS. Confirm actual symbol artwork, port labels, pin numbers, line junctions and alignment. Keep the native ERC and reopen evidence separate from file-only checks.
+
+## Firmware-backed interfaces
+
+When a driver relies on a GPIO, review the actual symbol terminal and **all**
+peers across child sheets. Freeze the [pin contract](../../../docs/PIN_CONTRACT.md)
+and its SHA in PCB_BUILD.md. Run
+`makepcb control.dchxml --pin-contract pins.json --offline --json` and, once
+the board is staged,
+`makepcb control-pcb.dipxml --schematic control.dchxml --pin-contract board-pins.json --offline --json`.
+Exit 0 offline is static evidence only; 1 blocks, 2 is an input error.
+Report FW-PINS separately from FW-HIL (NOT_RUN). Never infer pin direction,
+real firmware behaviour or pad binding from a label or a matching GPIO number.

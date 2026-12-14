@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Check a SHA-pinned firmware pin contract at schematic and PCB stages via
+  CLI, MCP and project handoff. Keep static FW-PINS evidence separate from
+  unmeasured FW-HIL status.
+
 - Preserve explicitly linked DipTrace child sheets, connector assignments, bus
   declarations, physical taps, bound labels, classes and differential-pair
   polarity in SCH-DRAWING. Report unlisted taps and collapsed paths in

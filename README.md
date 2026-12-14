@@ -113,6 +113,11 @@ This protects supported graphics and links, not electrical hierarchy or bus conn
 Neither a graph match nor a matching drawing replaces native ERC. Run both on supported
 presentation-only edits; for a deliberate circuit change review the electrical delta separately.
 
+Check firmware GPIO declarations against schematic terminals with
+`makepcb control.dchxml --pin-contract pins.json --offline --json`.
+The [pin contract](docs/PIN_CONTRACT.md) also supports exact PCB pad groups.
+It does not attest a compiled image or a live board.
+
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
 
 The gates that read poured copper judge a DipTrace board's own fill when the file holds a fresh one. When a
