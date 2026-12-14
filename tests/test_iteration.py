@@ -43,6 +43,21 @@ def test_cleanup_preview_reuses_the_two_copper_revisions(tmp_path, monkeypatch):
     assert calls == {"refill": 2, "unrouted": 2, "stub": 2, "clearance": 2, "fab_limits": 2}
 
 
+def test_cleanup_rejects_a_safe_but_neutral_simplification(tmp_path):
+    # One redundant point, no change to either the copper checks or the score.
+    pcb = Pcb()
+    pcb.trace("C", [(1, 8), (2, 8, 0, 0.25), (5, 8, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    run, = cleanup.runs(board)[0]
+    new = cleanup.clean_run(cleanup.FabSpace(board, {}), run, [])
+    assert new == [(1, 8), (5, 8)]
+    edits = [{"net": run.net, "layer": board.layer_name(run.layer), "width": run.width,
+              "old": run.points, "new": new}]
+    assert cleanup.verified(board, edits, None) == edits
+    assert iteration.Snapshot(cleanup.apply(board, edits)).score == iteration.Snapshot(board).score
+    assert cleanup.plan_cleanup(board).edits == []
+
+
 def test_rollback_checks_the_smaller_plan_and_stops_at_its_budget(tmp_path, monkeypatch):
     board = read_board(Pcb().write(tmp_path))
     # 'A' must not match 'AA' by substring, and duplicate findings must not collapse.
@@ -213,4 +228,22 @@ def test_diptrace_mcp_round_trip_on_real_export(tmp_path, read_only):
     assert cleanup.main(args) == 0 and path.read_bytes() == original
     assert json.loads(out.read_text())["edits"] and revised.read_bytes() != original
     assert cleanup.main(args) == 2  # a second call does not overwrite the candidate
-    assert cleanup.plan_cleanup(read_board(revised)).edits == []  # no neutral follow-up
+    # The new waypoints on this export can let the next pass remove a zigzag.
+    # A neutral follow-up is forbidden; an improving one must survive CAD readback.
+    before = iteration.Snapshot(read_board(path))
+    follow = cleanup.plan_cleanup(read_board(revised))
+    assert follow.before.score < before.score
+    assert not (follow.before.blockers - before.blockers)
+    if follow.edits:
+        from makepcb.diptrace import candidate
+
+        saved = revised.read_bytes()
+        second = tmp_path / "second.dipxml"
+        assert follow.after.score < follow.before.score
+        assert not (follow.after.blockers - follow.before.blockers)
+        candidate(follow, second, [command])
+        final = cleanup.plan_cleanup(read_board(second))
+        assert final.before.workmanship == follow.after.workmanship
+        assert final.before.blockers == follow.after.blockers
+        assert final.edits == []  # fixed point on this fixture
+        assert revised.read_bytes() == saved and path.read_bytes() == original
