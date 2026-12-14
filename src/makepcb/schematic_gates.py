@@ -29,6 +29,7 @@ from .geom import (
     rectangle,
     segments_cross,
 )
+from .identity import identity
 from .model import Finding, GateResult, not_run
 from .schematic_reader import Net, Part, Pin, Schematic, Text, Wire, read_schematic
 from .text import GROUND_NAME
@@ -805,12 +806,16 @@ def native(sch: Schematic, folder: Path | None) -> GateResult:
 
 
 def run_schematic_gates(
-    path: Path | Schematic, native_folder: Path | None = None, rules_file: Path | None = None
+    path: Path | Schematic, native_folder: Path | None = None, rules_file: Path | None = None,
+    reference: Path | None = None,
 ) -> list[GateResult]:
     """First the gates that can stop the circuit, then the remarks on the drawing."""
     sch = path if isinstance(path, Schematic) else read_schematic(path)
     scene = Scene(sch)
-    return [*run_electrical_gates(sch, rules_file), contact(scene), wire_form(scene),
+    electrical = run_electrical_gates(sch, rules_file)
+    if reference is not None:
+        electrical.append(identity(sch, read_schematic(reference)))
+    return [*electrical, contact(scene), wire_form(scene),
             native(sch, native_folder),
             crossing(scene), clearance(scene), text(scene), label_owner(scene),
             power_up(scene), local(scene), page(scene)]

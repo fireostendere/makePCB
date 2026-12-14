@@ -253,6 +253,7 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
     stats: dict[str, Any] = {}
     boxed: Counter[str] = Counter()
     no_symbol: list[str] = []
+    ambiguous: list[str] = []
     estimated = unverified = hidden_numbers = 0
     parts: dict[str, Part] = {}
     for element in sch.findall("Components/Part"):
@@ -276,6 +277,8 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
                 lib.get("PartType") or "", "") if lib is not None else "",
             subsheet=(lib.get("Int1") or "") if lib is not None else "",
         )
+        if not part.id or part.id in parts:
+            ambiguous.append(f"missing or duplicate part Id {part.id!r}")
         parts[part.id] = part
         if lib is None:
             no_symbol.append(part.refdes)
@@ -287,9 +290,14 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
             return transform(p, at=at, angle=angle)
 
         placed = element.findall("Pins/Pin")
+        symbol_pins = lib.findall("Pins/Pin")
+        if len(placed) != len(symbol_pins):
+            ambiguous.append(f"{part.refdes}: placed pin count differs from the symbol")
         show_numbers = numbers_on and element.get("ShowNumbers") != "Hide"
-        for index, pin in enumerate(lib.findall("Pins/Pin")):
+        for index, pin in enumerate(symbol_pins):
             net_id = placed[index].get("NetId") if index < len(placed) else None
+            if net_id not in (None, "", "-1") and net_id not in net_names:
+                ambiguous.append(f"{part.refdes} pin index {index}: unknown net Id {net_id}")
             turn = math.radians(_f(pin, "Orientation"))
             away = (-math.cos(turn), math.sin(turn))
             base, length = (_f(pin, "X"), _f(pin, "Y")), _f(pin, "Length")
@@ -391,7 +399,7 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
         sheets=len(sheets), parts=len(parts), nets=len(nets),
         wires=sum(len(n.wires) for n in nets), default_font_pt=default_pt,
         shapes_as_bounding_box=dict(sorted(boxed.items())),
-        parts_without_symbol=sorted(no_symbol),
+        parts_without_symbol=sorted(no_symbol), ambiguous_records=sorted(ambiguous),
         markings_placed_by_diptrace=estimated,
         parts_flipped_and_rotated=unverified,
         pin_numbers_not_modelled=hidden_numbers,

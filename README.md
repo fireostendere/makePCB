@@ -103,6 +103,11 @@ uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json
 uv run pytest
 ```
 
+For a presentation-only redraw, compare two flat DipTrace schematic exports:
+`makepcb redrawn.dchxml --schematic original.dchxml --offline --json`.
+This adds the blocking `SCH-IDENTITY` check without requiring identical sheets or wire geometry.
+It does not replace native ERC or the other gates.
+
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
 
 The gates that read poured copper judge a DipTrace board's own fill when the file holds a fresh one. When a

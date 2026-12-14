@@ -39,7 +39,8 @@ behaviour seen on its own output), **file** (a value the document itself holds),
 ## Schematic gates
 
 Every gate looks at every sheet; the gates on the drawing report the count per sheet.
-The first seven block, the rest remark.
+SCH-NET through SCH-WIRE-FORM and SCH-NATIVE block; the drawing checks below them remark.
+SCH-IDENTITY is an additional blocking gate only when a reference is supplied.
 
 | Gate | What it measures | Limit | Source |
 |---|---|---|---|
@@ -49,6 +50,8 @@ The first seven block, the rest remark.
 | SCH-RULES | The project's electrical contract, the `schematic` list of the rules file: what the data sheets demand of this design, checked on every run. Without a rules file the gate is NOT_RUN, which blocks. | | the project's contract |
 | SCH-CONTACT | Wires and pin stubs of different nets do not touch: no pin near a foreign pin or wire, no end or corner of a wire on a foreign wire, no wire along a foreign wire. A plain crossing of two wires is not a contact. Symbol glyphs are not conductors and are left to SCH-CLEARANCE. | 0.25 mm | measured: DipTrace reported a pin 0.07 mm from a foreign pin as superimposed and saves a wire of about 0.25 mm as a point |
 | SCH-WIRE-FORM | Every wire starts on a pin and has no `Free` end. An end on another wire names a wire of the same net and sheet by its position in the net's wire list and a point `k` of it, and lies on the segment that ends in point `k`. A pin end sits on the pin tip. Every pin listed in a net has a wire end on its tip. No drawn tree reaches fewer than two pins. | end within 0.001 mm; wire at least 0.5 mm long | measured: DipTrace redraws, on open, every wire whose first end is on a wire or that has a free end, straight through parts; it saves a mid-run joint without a point of its own; it saves a wire of about 0.25 mm as a point, 0.5 mm survives. 0.001 mm is the size of its coordinate rounding. |
+| SCH-IDENTITY | Across two flat schematic exports: same physical RefDes and section, part name, value, footprint name and pad numbers. Each zero-based pin index retains its name, electrical type, declared number, resolved footprint pad number, net name and NC flag. Net declarations and both directions of pin membership must agree. | exact | file; only with `--schematic` |
+| SCH-NATIVE | The folder of a native acceptance run: `result.json` is complete and names this file's SHA-256, `result.json` and `erc.json` say `no_errors_found`, and DipTrace's saved copies (`open-save.dchxml`, `reexport.dchxml`) hold the same pin records (RefDes, section, pin, pad, name, net, NC) and draw the same lines per net and sheet. | lines equal within 0.001 mm | measured. `review_required` fails: the gate cannot read the dialog picture. |
 | SCH-CROSSING | No wire crosses, touches or runs along a wire of another net; no wire lies on a pin stub of another net; no wire runs through a symbol (a port of the wire's own net excepted; the last 0.05 mm of a wire on a part's own pin is not "through"). Documentary lines of the overview sheet are checked among themselves: they may share an end, not cross or overlap. | contact is anything nearer than 0.01 mm | house |
 | SCH-CLEARANCE | Distance between a symbol or pin stub and a wire, pin stub or symbol of a different net. A normal part's body belongs to no net. Not foreign: the same net, the pins and glyph of one part, a wire that reaches a pin tip of that part, and two ports of one style whose pin tips are 2.54 mm apart. | at least 1.0 mm | house. DipTrace reports "Pin superimposing" at 0.07 mm and nothing at 0.19 mm, so its ERC cannot stand in for this. |
 | SCH-TEXT | No visible text box (RefDes, value, port name, pin name, text of a symbol, sheet note) within the margin of another text, a wire, a pin stub, a documentary line or a symbol of another part; a RefDes, value or name not on the lines of its own part's symbol (inside the body is allowed). | 0.3 mm margin | house; text size is measured, see below |
@@ -56,7 +59,17 @@ The first seven block, the rest remark.
 | SCH-POWER-UP | A supply flag's pin points down and a ground symbol's pin up; the flag is not below, and the ground symbol not above, the far end of the wire on its pin. Flags and ground symbols are ports with a `Power` pin; the net is ground when its name is in the file's `GNDTemplate` or looks like `GND`, `AGND`, `VSS`. | pin within 1 degree of vertical | house |
 | SCH-LOCAL | A two-pin part with RefDes prefix R, C, L, FB, D or F whose both pins reach only net ports, while a pin of another part on one of those nets is near on the same sheet. Such a part has to be wired, not labelled. | 40 mm between pin tips | house |
 | SCH-PAGE | Symbols, pins, wires, texts and sheet shapes are inside the sheet's margins. The page is `SheetWidth` x `SheetHeight` around the origin. | 0 mm outside | file |
-| SCH-NATIVE | The folder of a native acceptance run: `result.json` is complete and names this file's SHA-256, `result.json` and `erc.json` say `no_errors_found`, and DipTrace's saved copies (`open-save.dchxml`, `reexport.dchxml`) hold the same pin records (RefDes, section, pin, pad, name, net, NC) and draw the same lines per net and sheet. | lines equal within 0.001 mm | measured. `review_required` fails: the gate cannot read the dialog picture. |
+
+For a presentation-only change, use
+`makepcb redrawn.dchxml --schematic original.dchxml --offline --json`.
+The report includes both SHA-256 digests and counts in SCH-IDENTITY. Net ports are
+not physical parts. Renumbering local IDs, moving symbols between sheets, adding an
+overview and rerouting wires are allowed; renaming nets or swapping even passive pins
+is not. Hierarchy links, ambiguous pin membership and empty comparisons fail closed.
+The check compares declarations, not electrical correctness, footprint geometry or
+drawing quality. Missing footprints on both sides are still for SCH-PADS to judge.
+Run the other gates, including SCH-NATIVE on the reopened candidate, separately from
+any claim that the two exports match.
 
 Text size: DipTrace's vector font advances about 0.235 mm per character per point and is
 about 0.28 mm high per point, so a 9 pt label of 8 characters is about 17 mm wide and

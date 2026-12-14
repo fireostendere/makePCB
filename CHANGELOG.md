@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- Compare a redrawn flat DipTrace schematic against the original with `--schematic`.
+  The optional SCH-IDENTITY gate reports part, footprint, pin and named-net changes.
+
 ## 0.1.0
 
 First release candidate for the makePCB design quality harness. Python 3.11 or later is required.

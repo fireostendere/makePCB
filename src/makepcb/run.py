@@ -35,7 +35,8 @@ def run_gates(
     schematic: Path | None = None, adapter: str = "auto", refill: bool = False,
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
-    ``schematic`` is the board's own schematic, for PCB-NETLIST. ``refill``: judge freshly
+    ``schematic`` is the board's own schematic for PCB-NETLIST, or a reference schematic
+    for a presentation-only edit (SCH-IDENTITY). ``refill``: judge freshly
     poured copper, not the fill saved in the file (a DipTrace board's pours computed by
     makePCB, a KiCad board's zones refilled by KiCad's DRC)."""
     options = dict(native=native, rules=rules, schematic=schematic)
@@ -84,7 +85,7 @@ def run_gates(
     export = diptrace_export(path, data, root)
     kind = root.get("Type", "")
     if kind == "DipTrace-Schematic":
-        return run_schematic_gates(read_schematic(path, export=export), native, rules)
+        return run_schematic_gates(read_schematic(path, export=export), native, rules, schematic)
     if kind == "DipTrace-PCB":
         return run_board_gates(read_board(path, export=export), native, rules, schematic, refill)
     raise ValueError(f"{path} is a {kind!r} export; the gates read schematics and boards")
@@ -112,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="JSON of the project: the 'schematic' contract for SCH-RULES, "
                         "the 'nets' currents for PCB-WIDTH")
     parser.add_argument("--schematic", type=Path,
-                        help="the board's schematic or a reference netlist for connectivity comparison")
+                        help="board's schematic, original DipTrace schematic for SCH-IDENTITY, "
+                        "or reference netlist")
     parser.add_argument("--refill", action="store_true",
                         help="judge freshly poured copper, not the fill saved in the file "
                         "(computed anyway for a DipTrace board whose saved fill is missing or stale)")
