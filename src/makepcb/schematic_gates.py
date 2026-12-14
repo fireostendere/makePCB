@@ -245,7 +245,9 @@ def _joint_end(net: Net, wire: Wire, side: int) -> Iterator[Finding]:
     elif off > END_TOLERANCE_MM:
         yield Finding(where, objects, f"end {n} is not on the segment that ends in point "
                       f"{end.sub} of its target", at=at, measured=off, limit=END_TOLERANCE_MM)
-    if end.bus is not None and end.bus != net.id:
+    # Schematic XML §15.1 writes -1 for a non-bus endpoint. Some exports
+    # repeat the enclosing net Id at a wire joint instead.
+    if end.bus not in (None, "-1", net.id):
         yield Finding(where, objects, f"end {n} names net {end.bus}, the wire is in net {net.id}",
                       at=at)
 

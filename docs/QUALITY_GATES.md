@@ -8,7 +8,7 @@ limit). Code: `src/makepcb/`. Every limit is a constant at the top of
 
 ```bash
 makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
-        [--schematic <file.dchxml>] [--refill] [--json] [--offline]
+        [--schematic <file.dchxml>] [--preserve-drawing <original.dchxml>] [--refill] [--json] [--offline]
 ```
 
 ## Two classes of gate
@@ -40,7 +40,7 @@ behaviour seen on its own output), **file** (a value the document itself holds),
 
 Every gate looks at every sheet; the gates on the drawing report the count per sheet.
 SCH-NET through SCH-WIRE-FORM and SCH-NATIVE block; the drawing checks below them remark.
-SCH-IDENTITY is an additional blocking gate only when a reference is supplied.
+SCH-IDENTITY and SCH-DRAWING are independent blocking gates only when requested.
 
 | Gate | What it measures | Limit | Source |
 |---|---|---|---|
@@ -51,6 +51,7 @@ SCH-IDENTITY is an additional blocking gate only when a reference is supplied.
 | SCH-CONTACT | Wires and pin stubs of different nets do not touch: no pin near a foreign pin or wire, no end or corner of a wire on a foreign wire, no wire along a foreign wire. A plain crossing of two wires is not a contact. Symbol glyphs are not conductors and are left to SCH-CLEARANCE. | 0.25 mm | measured: DipTrace reported a pin 0.07 mm from a foreign pin as superimposed and saves a wire of about 0.25 mm as a point |
 | SCH-WIRE-FORM | Every wire starts on a pin and has no `Free` end. An end on another wire names a wire of the same net and sheet by its position in the net's wire list and a point `k` of it, and lies on the segment that ends in point `k`. A pin end sits on the pin tip. Every pin listed in a net has a wire end on its tip. No drawn tree reaches fewer than two pins. | end within 0.001 mm; wire at least 0.5 mm long | measured: DipTrace redraws, on open, every wire whose first end is on a wire or that has a free end, straight through parts; it saves a mid-run joint without a point of its own; it saves a wire of about 0.25 mm as a point, 0.5 mm survives. 0.001 mm is the size of its coordinate rounding. |
 | SCH-IDENTITY | Across two flat schematic exports: same physical RefDes and section, part name, value, footprint name and pad numbers. Each zero-based pin index retains its name, electrical type, declared number, resolved footprint pad number, net name and NC flag. Net declarations and both directions of pin membership must agree. | exact | file; only with `--schematic` |
+| SCH-DRAWING | Original placed symbol graphics and pin geometry, net ports, wires, segments and wire junctions survive. Documentary additions are allowed. See [scope](#protect-an-original-drawing). | exact records with multiplicity | file; only with `--preserve-drawing` |
 | SCH-NATIVE | The folder of a native acceptance run: `result.json` is complete and names this file's SHA-256, `result.json` and `erc.json` say `no_errors_found`, and DipTrace's saved copies (`open-save.dchxml`, `reexport.dchxml`) hold the same pin records (RefDes, section, pin, pad, name, net, NC) and draw the same lines per net and sheet. | lines equal within 0.001 mm | measured. `review_required` fails: the gate cannot read the dialog picture. |
 | SCH-CROSSING | No wire crosses, touches or runs along a wire of another net; no wire lies on a pin stub of another net; no wire runs through a symbol (a port of the wire's own net excepted; the last 0.05 mm of a wire on a part's own pin is not "through"). Documentary lines of the overview sheet are checked among themselves: they may share an end, not cross or overlap. | contact is anything nearer than 0.01 mm | house |
 | SCH-CLEARANCE | Distance between a symbol or pin stub and a wire, pin stub or symbol of a different net. A normal part's body belongs to no net. Not foreign: the same net, the pins and glyph of one part, a wire that reaches a pin tip of that part, and two ports of one style whose pin tips are 2.54 mm apart. | at least 1.0 mm | house. DipTrace reports "Pin superimposing" at 0.07 mm and nothing at 0.19 mm, so its ERC cannot stand in for this. |
@@ -60,7 +61,7 @@ SCH-IDENTITY is an additional blocking gate only when a reference is supplied.
 | SCH-LOCAL | A two-pin part with RefDes prefix R, C, L, FB, D or F whose both pins reach only net ports, while a pin of another part on one of those nets is near on the same sheet. Such a part has to be wired, not labelled. | 40 mm between pin tips | house |
 | SCH-PAGE | Symbols, pins, wires, texts and sheet shapes are inside the sheet's margins. The page is `SheetWidth` x `SheetHeight` around the origin. | 0 mm outside | file |
 
-For a presentation-only change, use
+To compare electrical declarations alone, use
 `makepcb redrawn.dchxml --schematic original.dchxml --offline --json`.
 The report includes both SHA-256 digests and counts in SCH-IDENTITY. Net ports are
 not physical parts. Renumbering local IDs, moving symbols between sheets, adding an
@@ -81,6 +82,51 @@ most capitals and digits 0.24..0.27 mm per point; "_" and "Q" hang 0.05 mm per p
 A schematic marking (RefDes, value, name of a part) uses the same table and the same alignment: DipTrace's PDF
 of a schematic sheet drew a 6 pt value 26.8 mm long as the table says, and put the middle of the letters
 0.243 mm per point under a `Vert="Top"` anchor and over a `Vert="Bottom"` one.
+
+### Protect an original drawing
+
+```sh
+makepcb candidate.dchxml --preserve-drawing original.dchxml --offline --json
+makepcb framed.dchxml --preserve-drawing approved.dchxml --schematic approved.dchxml --offline --json
+```
+
+Start from a frozen **real export**, not a reconstructed drawing. SCH-DRAWING is a
+one-way loss check. In the first command it permits additions but no implicit
+exception for a replacement, reroute, segment split, changed net name, or moved
+symbol. The second command also guards electrical identity against the reviewed
+revision. A deliberate replacement requires an independently reviewed change
+and new baseline; no wildcard or per-object waiver is implemented.
+
+- File profile: explicit mm DipTrace schematic XML, flat sheets with unique names,
+  embedded normal, power and net-port sections, and explicit vector geometry.
+  A new overview may change page indices but not electrical page names. Unsupported
+  or ambiguous profiles (including hierarchy, buses and picture glyphs) fail closed.
+  Unsupported input is never a successful comparison. Binary `.dch` is not XML.
+- Compare placed section and local pin/shape records, including arc vertices,
+  stroke, text, angle and flip, rather than bounding boxes. Global PinNumbers and
+  LineWidth settings are protected. Repeated port references are distinguished by
+  sheet and position. Preserve directed conductor point sequences and endpoint
+  targets including wire-to-wire attachments; compare segments per net and page,
+  not just totals. Internal part IDs are resolved to their placed references.
+  Numeric spellings inside symbol XML and serialization order can matter; this is
+  a conservative edit guard, not a general equivalence test.
+- Documentary sheet graphics such as frames, notes and overview arrows are not
+  pinned. The gate does not judge final appearance or all marking settings. A netlist
+  represented only by labels cannot serve as an unwired baseline. A pre-existing
+  free end is counted as such: retaining it can pass SCH-DRAWING while SCH-WIRE-FORM
+  still fails. Nonpositional part IDs are counted; a delta cannot attest native
+  binding. With `--native`, available saved copies are also checked against the
+  *candidate*, including its new circuitry. SCH-NATIVE still owns actual acceptance.
+- In `PCB_BUILD.md` declare `Input schematic:` explicitly, and add `Original drawing:`
+  with a project-relative path and `Original drawing SHA-256:` with the frozen
+  lowercase digest in backticks. `makepcb-handoff` checks the digest and protects
+  the input schematic at schematic and board stages. The MCP `check_design`
+  argument is `preserve_drawing`.
+
+Format references: [DipTrace Component Editor XML §14](https://diptrace.com/support/tutorials/xml_specs_CompEdit_html/)
+and [Schematic Capture XML §§5, 14–18](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/).
+For a non-bus wire joint, SCH-WIRE-FORM accepts the documented `Bus2="-1"`
+as well as the enclosing net ID used by legacy exports, not an unrelated ID.
 
 ## Board gates
 

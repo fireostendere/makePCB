@@ -103,10 +103,12 @@ uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json
 uv run pytest
 ```
 
-For a presentation-only redraw, compare two flat DipTrace schematic exports:
-`makepcb redrawn.dchxml --schematic original.dchxml --offline --json`.
-This adds the blocking `SCH-IDENTITY` check without requiring identical sheets or wire geometry.
-It does not replace native ERC or the other gates.
+For frames or annotations on a flat DipTrace schematic, keep the actual exported drawing:
+`makepcb framed.dchxml --preserve-drawing original.dchxml --schematic original.dchxml --offline --json`.
+[**SCH-DRAWING**](docs/QUALITY_GATES.md#protect-an-original-drawing) checks retained symbols,
+paths and joints; **SCH-IDENTITY** compares electrical declarations independently.
+Neither a graph match nor a matching drawing replaces native ERC. Run both on supported
+presentation-only edits; for a deliberate circuit change review the electrical delta separately.
 
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
 

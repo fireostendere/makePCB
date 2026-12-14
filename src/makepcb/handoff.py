@@ -15,7 +15,8 @@ Verifies what the prose handoff only claims:
 The handoff names the stage and its inputs on plain lines (CLI flags override them):
 ``Gate stage:``, ``Input schematic:``, ``Current board:``, ``Native evidence:`` (folder
 of the native acceptance run) and ``Design rules:`` (JSON of the project:
-contract for SCH-RULES, currents for PCB-WIDTH).
+contract for SCH-RULES, currents for PCB-WIDTH). Optional ``Original drawing:`` and
+``Original drawing SHA-256:`` protect the schematic against graphical regressions.
 
 Exit code: 0 = consistent (pending handoff gates are reported, not fatal),
 1 = BLOCKED (reasons listed). docs/QUALITY_GATES.md describes every design gate.
@@ -32,7 +33,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .drawing import preserve
 from .model import GateResult
+from .xml_load import load_export
 from .run import run_gates
 
 OK_STATUSES = {"PASS"}
@@ -42,7 +45,7 @@ GATE_ROW = re.compile(r"^\|\s*(\d+)\.\s*(.+?)\s*\|\s*(?:\*\*)?([^|]*?)(?:\*\*)?\
 SHA_LINE = re.compile(r"^(.*?) SHA-256:\s*`([0-9a-f]{64})`", re.MULTILINE)
 # Plain "Label: value" lines naming what this handoff gates; CLI flags override them.
 FIELD_LINE = re.compile(
-    r"^(Gate stage|Input schematic|Current board|Native evidence|Design rules):"
+    r"^(Gate stage|Input schematic|Current board|Native evidence|Design rules|Original drawing):"
     r"[ \t]*`?([^`\n]*?)`?[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
@@ -125,13 +128,14 @@ def gate_report(
     board: Path | None = None,
     schematic: Path | None = None,
     native: Path | None = None,
+    preserve_drawing: Path | None = None,
     rules: Path | None = None,
     offline: bool = False,
 ) -> dict[str, Any]:
     """The same report the CLI prints with ``--json``."""
     argv = [str(project), "--json"] + (["--offline"] if offline else [])
     for flag, value in (("--stage", stage), ("--board", board), ("--schematic", schematic),
-                        ("--native", native), ("--rules", rules)):
+                        ("--native", native), ("--rules", rules), ("--preserve-drawing", preserve_drawing)):
         if value:
             argv += [flag, str(value)]
     output = io.StringIO()
@@ -177,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         help="schematic: no board required, gate the schematic with the SCH-* gates "
         "(default: the handoff's 'Gate stage:' line, else board)",
     )
+    parser.add_argument("--preserve-drawing", type=Path,
+                        help="original schematic; requires its SHA-256 in PCB_BUILD.md")
     parser.add_argument("--native", type=Path, default=None,
                         help="folder of the native acceptance run of the stage's file "
                         "(default: the handoff's 'Native evidence:' line)")
@@ -234,6 +240,12 @@ def main(argv: list[str] | None = None) -> int:
     schematic = _input(project, shas, declared(args.schematic, "input schematic"), "schematic",
                        "input schematic", "*.dchxml", blocked)
 
+    original = declared(args.preserve_drawing, "original drawing")
+    if original is not None:
+        original = _input(project, shas, original, "original drawing", "original drawing",
+                          "*.dchxml", blocked)
+    elif "original drawing" in shas:
+        blocked.append("Original drawing SHA-256 recorded without an Original drawing path")
     target = board if stage == "board" else schematic
     results: list[GateResult] = []
     pending_gates: list[str] = []
@@ -243,7 +255,10 @@ def main(argv: list[str] | None = None) -> int:
             # A board is judged against the stage's schematic as well (PCB-NETLIST).
             results = run_gates(target, native=declared(args.native, "native evidence"),
                                 rules=declared(args.rules, "design rules"),
-                                schematic=schematic if stage == "board" else None)
+                                schematic=schematic if stage == "board" else None,
+                                preserve_drawing=original if stage == "schematic" else None)
+            if original and schematic and stage == "board":
+                results.append(preserve(load_export(schematic), original))
         except (OSError, ValueError) as error:
             blocked.append(f"design gates cannot read {target.name}: {error}")
         found, pending_gates, remarks = gate_reasons(results, offline=args.offline)
@@ -256,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
     ] + pending_gates
     if args.json:
         artifacts = {role: {"path": str(path), "sha256": sha256_of(path)}
-                     for role, path in (("board", board), ("schematic", schematic))
+                     for role, path in (("board", board), ("schematic", schematic),
+                                        ("original drawing", original))
                      if path is not None}
         print(json.dumps({
             "schema": "diptrace-engineering-memory/v1",

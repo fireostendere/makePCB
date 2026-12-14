@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Protect the original DipTrace symbol graphics, wire paths and junctions across
+  edit stages with `--preserve-drawing` (SCH-DRAWING). Support the documented
+  non-bus wire sentinel and identify native schematic binaries by signature.
+
 - Compare a redrawn flat DipTrace schematic against the original with `--schematic`.
   The optional SCH-IDENTITY gate reports part, footprint, pin and named-net changes.
 

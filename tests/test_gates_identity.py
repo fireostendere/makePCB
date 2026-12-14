@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -126,3 +127,36 @@ def test_consistent_extra_port_does_not_masquerade_as_a_new_component(tmp_path: 
     s.part("R3", "TwoPin", (70, 40), ["MID", "GND"])
     result = compare(tmp_path, original, s.xml())
     assert any(f.objects[0] == "R3" and f.message == "added in candidate" for f in result.findings)
+
+
+def test_native_port_memberships_are_not_physical_pins(tmp_path: Path) -> None:
+    source = Path(__file__).parent / "fixtures" / "attiny85-arduino-clone.dchxml"
+    original = source.read_bytes()
+    untouched = compare(tmp_path, original, original)
+    # The fixture also has six dangling part references, distinct from
+    # valid port references. Do not silently accept those, even on no-op.
+    assert untouched.status == "FAIL"
+    assert {f.objects[0] for f in untouched.findings} == {
+        f"part Id {i}" for i in range(63, 69)}
+    tree = ET.fromstring(original)
+    port = next(p for p in tree.findall("Schematic/Components/Part")
+                if p.findtext("RefDes") == "NPI1")
+    pid = port.attrib["Id"]
+    first = tree.find(f"Schematic/Nets/Net/Pins/Item[@Part='{pid}']")
+    assert first is not None
+    first.set("Pin", "123")
+    changed = compare(tmp_path, original, ET.tostring(tree))
+    assert changed.status == "FAIL"
+    assert [(f.objects[0], f.message) for f in changed.findings if f.objects[0] == "NPI1"] == [
+        ("NPI1", "net port pin index is out of range")]
+
+
+def test_port_listed_without_pin_net_id_does_not_change_physical_pin_parity(tmp_path: Path) -> None:
+    sch = complete_schematic()
+    sch.part("NP1", "Arrow", (60, 40), ["MID"], value="MID")
+    original = sch.xml()
+    tree = ET.fromstring(original)
+    part = next(p for p in tree.findall("Schematic/Components/Part")
+                if p.findtext("RefDes") == "NP1")
+    part.find("Pins/Pin").set("NetId", "-1")
+    assert compare(tmp_path, original, ET.tostring(tree)).status == "PASS"

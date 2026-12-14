@@ -20,8 +20,10 @@ def _records(sch: Schematic, side: str, gate: GateResult) -> dict[tuple[str, ...
     for ref in sch.stats["parts_without_symbol"]:
         invalid("missing library symbol", ref)
 
-    # DipTrace records membership in both directions. Do not let a bad reference
-    # (or a duplicate net list entry) silently become the comparison baseline.
+    # Physical pins must agree in both directions. Native DipTrace 5.3 also
+    # emits net-port memberships with no matching placed-pin NetId (including
+    # repeated and multi-net entries). Keep checking their references, but do
+    # not treat these graphical ports as physical pins in the comparison.
     named: set[str] = set()
     ids: set[str] = set()
     listed = Counter()
@@ -30,9 +32,15 @@ def _records(sch: Schematic, side: str, gate: GateResult) -> dict[tuple[str, ...
             invalid("missing or duplicate net name or Id", net.name, net.id)
         ids.add(net.id)
         named.add(net.name)
-        listed.update((p, i, net.name) for p, i in net.pins)
+        for pid, index in net.pins:
+            part = sch.parts.get(pid)
+            if part is not None and part.port:
+                if not 0 <= index < len(part.pins):
+                    invalid("net port pin index is out of range", part.refdes, str(index), net.name)
+                continue
+            listed[pid, index, net.name] += 1
     assigned = Counter((part.id, pin.index, pin.net) for part in sch.parts.values()
-                       for pin in part.pins if pin.net)
+                       if not part.port for pin in part.pins if pin.net)
     for key in sorted((listed - assigned) + (assigned - listed)):
         pid, index, net_name = key
         ref = sch.parts[pid].refdes if pid in sch.parts else f"part Id {pid}"
