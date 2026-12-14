@@ -107,6 +107,9 @@ For frames or annotations on a flat DipTrace schematic, keep the actual exported
 `makepcb framed.dchxml --preserve-drawing original.dchxml --schematic original.dchxml --offline --json`.
 [**SCH-DRAWING**](docs/QUALITY_GATES.md#protect-an-original-drawing) checks retained symbols,
 paths and joints; **SCH-IDENTITY** compares electrical declarations independently.
+For explicitly linked child sheets or buses, run the drawing check alone with
+`makepcb framed.dchxml --preserve-drawing original.dchxml --offline --json`.
+This protects supported graphics and links, not electrical hierarchy or bus connectivity.
 Neither a graph match nor a matching drawing replaces native ERC. Run both on supported
 presentation-only edits; for a deliberate circuit change review the electrical delta separately.
 

@@ -157,6 +157,14 @@ class Net:
 
 
 @dataclass
+class BusTable:
+    """Declared membership and paths, independent of the taps observed on the nets."""
+    id: str
+    members: list[tuple[str, int | None]]
+    paths: list[tuple[str, tuple[Point, ...]]]
+
+
+@dataclass
 class Sheet:
     id: str
     name: str
@@ -180,6 +188,7 @@ class Schematic:
     patterns: dict[str, tuple[str, dict[str, str]]] = field(default_factory=dict)
     # footprint style -> {pad number: (x, y)} in the footprint's own frame, Y up
     pad_places: dict[str, dict[str, Point]] = field(default_factory=dict)
+    bus_tables: list[BusTable] = field(default_factory=list)
 
     def sheet_ids(self) -> list[str]:
         return sorted(self.sheets, key=lambda s: (len(s), s))
@@ -409,6 +418,14 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
         frames=frames,
         supply_names=_template(erc, "VCCTemplate"), ground_names=_template(erc, "GNDTemplate"),
         stats=stats,
+        bus_tables=[
+            BusTable(bus.get("Id") or "",
+                     [(row.get("NetId") or "", _int(row.get("ConnectionNumber")))
+                      for row in bus.findall("Nets/Net")],
+                     [(wire.get("Sheet") or "0", tuple(_points(wire)))
+                      for wire in bus.findall("Wires/Wire")])
+            for bus in sch.findall("Buses/Bus")
+        ],
         patterns={
             pattern.get("PatternStyle") or "": (
                 pattern.findtext("Name") or "",

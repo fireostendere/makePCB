@@ -49,9 +49,9 @@ SCH-IDENTITY and SCH-DRAWING are independent blocking gates only when requested.
 | SCH-PADS | Every part has a footprint with pads. Every pin points at a pad the footprint has. No pad of a part carries pins of different nets. Every pad has a pin, so that it can be connected (all sections of a multi-section component counted). No footprint is a mirror image: the pads with whole numbers, taken in order, run counter-clockwise with Y up. A row of pads or a zigzag header encloses no area and is not judged. | ring covers 20 % of the pads' bounding box | measured: all 17 footprints with three or more pads in DipTrace 5.3's own "IC Logic Comparators" library run counter-clockwise |
 | SCH-RULES | The project's electrical contract, the `schematic` list of the rules file: what the data sheets demand of this design, checked on every run. Without a rules file the gate is NOT_RUN, which blocks. | | the project's contract |
 | SCH-CONTACT | Wires and pin stubs of different nets do not touch: no pin near a foreign pin or wire, no end or corner of a wire on a foreign wire, no wire along a foreign wire. A plain crossing of two wires is not a contact. Symbol glyphs are not conductors and are left to SCH-CLEARANCE. | 0.25 mm | measured: DipTrace reported a pin 0.07 mm from a foreign pin as superimposed and saves a wire of about 0.25 mm as a point |
-| SCH-WIRE-FORM | Every wire starts on a pin and has no `Free` end. An end on another wire names a wire of the same net and sheet by its position in the net's wire list and a point `k` of it, and lies on the segment that ends in point `k`. A pin end sits on the pin tip. Every pin listed in a net has a wire end on its tip. No drawn tree reaches fewer than two pins. | end within 0.001 mm; wire at least 0.5 mm long | measured: DipTrace redraws, on open, every wire whose first end is on a wire or that has a free end, straight through parts; it saves a mid-run joint without a point of its own; it saves a wire of about 0.25 mm as a point, 0.5 mm survives. 0.001 mm is the size of its coordinate rounding. |
+| SCH-WIRE-FORM | Every wire starts on a pin and has no `Free` end. An end on another wire names a wire of the same net and sheet by its position in the net's wire list and a point `k` of it, and lies on the segment that ends in point `k`. A pin end sits on the pin tip. Every pin listed in a net has a wire end on its tip. No drawn tree reaches fewer than two pins. Bus taps remain blocking: the report distinguishes missing buses, unlisted taps and declared but electrically unverified taps. Empty or malformed member tables and collapsed bus paths also block. | end within 0.001 mm; wire at least 0.5 mm long | measured: DipTrace redraws, on open, every wire whose first end is on a wire or that has a free end, straight through parts; it saves a mid-run joint without a point of its own; it saves a wire of about 0.25 mm as a point, 0.5 mm survives. 0.001 mm is the size of its coordinate rounding. |
 | SCH-IDENTITY | Across two flat schematic exports: same physical RefDes and section, part name, value, footprint name and pad numbers. Each zero-based pin index retains its name, electrical type, declared number, resolved footprint pad number, net name and NC flag. Net declarations and both directions of pin membership must agree. | exact | file; only with `--schematic` |
-| SCH-DRAWING | Original placed symbol graphics and pin geometry, net ports, wires, segments and wire junctions survive. Documentary additions are allowed. See [scope](#protect-an-original-drawing). | exact records with multiplicity | file; only with `--preserve-drawing` |
+| SCH-DRAWING | Original placed symbol graphics, pins, ports, physical wires, junctions, explicit hierarchy and supported bus records survive. Documentary additions are allowed. See [scope](#protect-an-original-drawing). | exact records with multiplicity | file; only with `--preserve-drawing` |
 | SCH-NATIVE | The folder of a native acceptance run: `result.json` is complete and names this file's SHA-256, `result.json` and `erc.json` say `no_errors_found`, and DipTrace's saved copies (`open-save.dchxml`, `reexport.dchxml`) hold the same pin records (RefDes, section, pin, pad, name, net, NC) and draw the same lines per net and sheet. | lines equal within 0.001 mm | measured. `review_required` fails: the gate cannot read the dialog picture. |
 | SCH-CROSSING | No wire crosses, touches or runs along a wire of another net; no wire lies on a pin stub of another net; no wire runs through a symbol (a port of the wire's own net excepted; the last 0.05 mm of a wire on a part's own pin is not "through"). Documentary lines of the overview sheet are checked among themselves: they may share an end, not cross or overlap. | contact is anything nearer than 0.01 mm | house |
 | SCH-CLEARANCE | Distance between a symbol or pin stub and a wire, pin stub or symbol of a different net. A normal part's body belongs to no net. Not foreign: the same net, the pins and glyph of one part, a wire that reaches a pin tip of that part, and two ports of one style whose pin tips are 2.54 mm apart. | at least 1.0 mm | house. DipTrace reports "Pin superimposing" at 0.07 mm and nothing at 0.19 mm, so its ERC cannot stand in for this. |
@@ -94,24 +94,24 @@ Start from a frozen **real export**, not a reconstructed drawing. SCH-DRAWING is
 one-way loss check. In the first command it permits additions but no implicit
 exception for a replacement, reroute, segment split, changed net name, or moved
 symbol. The second command also guards electrical identity against the reviewed
-revision. A deliberate replacement requires an independently reviewed change
+revision on **flat** designs. A deliberate replacement requires an independently reviewed change
 and new baseline; no wildcard or per-object waiver is implemented.
 
-- File profile: explicit mm DipTrace schematic XML, flat sheets with unique names,
-  embedded normal, power and net-port sections, and explicit vector geometry.
-  A new overview may change page indices but not electrical page names. Unsupported
-  or ambiguous profiles (including hierarchy, buses and picture glyphs) fail closed.
+- File profile: explicit mm DipTrace schematic XML with unique sheet names, embedded
+  symbols and explicit vector geometry. A new overview may change page indices
+  but not electrical page names. See the linked-sheet and bus limits below.
+  Unsupported or ambiguous profiles, including picture glyphs, fail closed.
   Unsupported input is never a successful comparison. Binary `.dch` is not XML.
 - Compare placed section and local pin/shape records, including arc vertices,
-  stroke, text, angle and flip, rather than bounding boxes. Global PinNumbers and
-  LineWidth settings are protected. Repeated port references are distinguished by
+  stroke, text, angle and flip, rather than bounding boxes. Global PinNumbers,
+  LineWidth and BusConnections settings are protected. Repeated port references are distinguished by
   sheet and position. Preserve directed conductor point sequences and endpoint
   targets including wire-to-wire attachments; compare segments per net and page,
   not just totals. Internal part IDs are resolved to their placed references.
   Numeric spellings inside symbol XML and serialization order can matter; this is
   a conservative edit guard, not a general equivalence test.
-- Documentary sheet graphics such as frames, notes and overview arrows are not
-  pinned. The gate does not judge final appearance or all marking settings. A netlist
+- Unbound sheet graphics such as frames, notes and overview arrows are not
+  pinned. Net- and bus-bound text labels are protected. The gate does not judge final appearance or all marking settings. A netlist
   represented only by labels cannot serve as an unwired baseline. A pre-existing
   free end is counted as such: retaining it can pass SCH-DRAWING while SCH-WIRE-FORM
   still fails. Nonpositional part IDs are counted; a delta cannot attest native
@@ -125,6 +125,41 @@ and new baseline; no wildcard or per-object waiver is implemented.
 
 Format references: [DipTrace Component Editor XML §14](https://diptrace.com/support/tutorials/xml_specs_CompEdit_html/)
 and [Schematic Capture XML §§5, 14–18](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/).
+
+### Linked sheets and buses: drawing delta, not electrical acceptance
+
+Use the first command above for a hierarchical drawing. SCH-IDENTITY still
+rejects hierarchy: do not flatten, rename or replace symbols to get a green
+report. Never use a delta against an interchange reconstruction to claim the
+original binary or a native round trip was verified.
+
+- [DipTrace schematic XML §§9.1, 14–17](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/):
+  each placed hierarchy block must identify a unique child sheet by `BlockId`,
+  **not** by page index or a name guess. The supported subset requires one
+  instance per child and each block pin's `PadId` (or `PadIndex`) to resolve to
+  a different single-pin child connector. Orphans, cycles and ambiguous links
+  fail. The report counts `blocks` and `hierarchy_links` as well as all placed
+  `pins`, symbol `primitives` and `sheets` used by the comparison.
+- A bus needs a unique name and ID, a nonempty list of distinct net IDs and
+  nonnegative unique connection ordinals, and at least one noncollapsed path.
+  Bus branches may end on a bus wire or be free. Bus connectors, missing targets,
+  repeated identical paths on one sheet within a net or bus, and off-segment
+  junctions are unsupported. A tap or joint may land **inside** the target
+  segment ending at the specified point. The geometry check allows less than
+  0.0000001 mm of numerical error for incidence; comparison does not snap points.
+- Count `wire_points` and `bus_points` including repeated vertices, and `segments`
+  only for nonzero net segments. Preserve directed paths and stored point
+  directions. A two-point collapsed Pin→Pin (distinct pins), Pin→Wire or bus
+  Free→Bus Wire record can be preserved as evidence, not as a visible stroke or
+  a junction target. See `collapsed_wires` and `collapsed_bus_wires`.
+- Count `bus_members` independently of `bus_taps`, `bus_wires` and
+  `bus_junctions`. If a tap lands on a known bus but its net is absent from the
+  declared table, SCH-DRAWING retains that discrepancy as `unlisted_bus_taps`.
+  It never invents membership. SCH-WIRE-FORM reports the affected taps and
+  distinct `unlisted_bus_nets`; even a correctly listed tap still blocks because
+  this harness does not attest electrical bus connectivity. Compare all inherited
+  findings to the baseline and verify them in CAD. A drawing PASS never waives them.
+
 For a non-bus wire joint, SCH-WIRE-FORM accepts the documented `Bus2="-1"`
 as well as the enclosing net ID used by legacy exports, not an unrelated ID.
 

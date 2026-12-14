@@ -182,3 +182,141 @@ def test_locked_baseline_is_checked_by_handoff(tmp_path):
     assert result["status"] == "BLOCKED" and "SCH-DRAWING" in str(result["blocked"])
     original.write_bytes(candidate.read_bytes())
     assert "original drawing SHA stale" in str(handoff.gate_report(tmp_path, offline=True)["blocked"])
+
+
+def linked_drawing():
+    """An explicit child, a branched bus and an in-segment tap. Not an ERC fixture."""
+    s = complete_schematic()
+    block = s.part("B1", "Block", (12.54, 4), ["MID"], value="Child")
+    child = s.part("HC1", "HConn", (0, 0), ["LOCAL"], sheet=1, value="X")
+    s.wire("MID", [(10, 4), (10, 8)], ("Pin", block, 0), ("Bus", 0, 1))
+    root = ET.fromstring(s.xml())
+    sch = root.find("Schematic")
+    sch.find("SheetSettings/Sheets").append(ET.fromstring("""
+        <Sheet><Id>1</Id><Name>Child</Name><Type>Hierarchy Block</Type><BlockId>59</BlockId>
+        <SheetWidth>297</SheetWidth><SheetHeight>210</SheetHeight></Sheet>"""))
+    sch.find("Components")[block].set("BlockId", "59")
+    pin = root.find("Library/Components/Component[@ComponentStyle='Block']/Part/Pins/Pin")
+    pin.set("PadId", str(child))
+    pin.find("PadNumber").text = "HC1"
+    sch.find("Nets/Net/Wires/Wire[@Connected2='Bus']").set("Bus2", "7")
+    sch.append(ET.fromstring("""
+        <Buses><Bus Id="7"><Name>DATA</Name><Nets>
+          <Net NetId="1" ConnectionNumber="1"/><Net NetId="2" ConnectionNumber="2"/>
+        </Nets><Wires>
+          <Wire Id="0" Sheet="0" Connected1="Free" Connected2="Free">
+           <Points><Point X="3" Y="8"/><Point X="21" Y="8"/></Points></Wire>
+          <Wire Id="1" Sheet="0" Connected1="Free" Connected2="Bus Wire"
+            Bus2="7" Object2="0" SubObject2="1">
+           <Points><Point X="14" Y="14"/><Point X="14" Y="8"/></Points></Wire>
+        </Wires></Bus></Buses>"""))
+    sch.find("Shapes").append(ET.fromstring("""
+        <Shape Type="Text" Sheet="0" BusId="7">
+          <Points><Point X="16" Y="8"/></Points><TextLines><TextLine>DATA</TextLine></TextLines>
+        </Shape>"""))
+    return root
+
+
+def test_linked_sheet_and_bus_tap_survive_documentary_additions(tmp_path, capsys):
+    drawing = linked_drawing()
+    original = tmp_path / "reference.xml"
+    original.write_bytes(ET.tostring(drawing))
+    drawing.find("Schematic/Shapes").append(ET.fromstring("""
+        <Shape Type="Rectangle" Sheet="1"><Points>
+          <Point X="-50" Y="-45"/><Point X="50" Y="45"/></Points></Shape>"""))
+    candidate = tmp_path / "annotated.xml"
+    candidate.write_bytes(ET.tostring(drawing))
+    # No electrical flattening or waiver: the other gates are still independent.
+    assert main([str(candidate), "--preserve-drawing", str(original),
+                 "--schematic", str(original), "--offline", "--json"]) == 1
+    gates = {r["id"]: r for r in json.loads(capsys.readouterr().out)["gates"]}
+    assert gates["SCH-IDENTITY"]["status"] == gates["SCH-WIRE-FORM"]["status"] == "FAIL"
+    assert gates["SCH-DRAWING"]["status"] == "PASS"
+    metrics = gates["SCH-DRAWING"]["numbers"]["candidate"]
+    assert metrics["blocks"] == metrics["hierarchy_links"] == metrics["bound_labels"] == 1
+    assert metrics["bus_members"] == metrics["bus_wires"] == 2
+    assert metrics["buses"] == metrics["bus_junctions"] == metrics["bus_taps"] == 1
+
+
+@pytest.mark.parametrize(("old", "new", "category"), [
+    (b'Connected2="Bus"', b'Connected2="Free"', "bus_taps"),
+    (b'Connected2="Bus Wire"', b'Connected2="Free"', "bus_junctions"),
+    (b'X="21" Y="8"', b'X="22" Y="8"', "bus_wires"),
+    (b'ConnectionNumber="1"', b'ConnectionNumber="3"', "bus_members"),
+    (b'<TextLine>DATA', b'<TextLine>Other', "bound_labels"),
+    (b'<Name>X</Name><RefDesMarking', b'<Name>Z</Name><RefDesMarking', "hierarchy_links"),
+])
+def test_hierarchy_and_bus_deltas_are_not_decorations(tmp_path, old, new, category):
+    source = ET.tostring(linked_drawing())
+    assert source.count(old) == 1
+    guard = checked(tmp_path, source.replace(old, new), source)["SCH-DRAWING"]
+    assert guard.status == "FAIL" and any(category in f.message for f in guard.findings)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b'BlockId="59"', b'BlockId="1"'),  # page index is not the content link
+    (b'PadId="6"', b'PadId="5"'),
+    (b'Bus2="7"', b'Bus2="8"'),
+    (b'Y="8"', b'Y="8.01"'),  # first tap no longer lies on the segment
+    (b'ConnectionNumber="1"', b'ConnectionNumber="2"'),
+    (b'NetId="1" ConnectionNumber=', b'NetId="29" ConnectionNumber='),
+    (b'<Buses>', b'<BusConnectors><BusConnector/></BusConnectors><Buses>'),
+    (b'ComponentStyle="Block" ComponentPart="0" Sheet="0"',
+     b'ComponentStyle="Block" ComponentPart="0" Sheet="1"'),
+])
+def test_broken_links_reject_even_the_same_file(tmp_path, old, new):
+    source = ET.tostring(linked_drawing())
+    assert old in source
+    broken = source.replace(old, new, 1)
+    guard = checked(tmp_path, broken, broken)["SCH-DRAWING"]
+    assert guard.status == "FAIL" and "cannot attest" in guard.findings[0].message
+
+
+def test_unlisted_taps_are_preserved_but_not_electrically_accepted(tmp_path):
+    source = ET.tostring(linked_drawing())
+    unlisted = source.replace(b'<Net NetId="1" ConnectionNumber="1" />', b'')
+    assert unlisted != source
+    report = checked(tmp_path, unlisted, unlisted)
+    guard, form = report["SCH-DRAWING"], report["SCH-WIRE-FORM"]
+    assert guard.status == "PASS" and guard.numbers["original"]["unlisted_bus_taps"] == 1
+    assert form.status == "FAIL"
+    assert form.numbers["unlisted_bus_taps"] == form.numbers["unlisted_bus_nets"] == 1
+    assert any("taps bus 7 but net 1 is not listed" in f.message for f in form.findings)
+    # Even an ostensibly beneficial change to the source discrepancy needs review.
+    assert checked(tmp_path, source, unlisted)["SCH-DRAWING"].status == "FAIL"
+    assert checked(tmp_path, unlisted, source)["SCH-DRAWING"].status == "FAIL"
+
+
+@pytest.mark.parametrize("field", ["Nets", "Wires"])
+def test_empty_bus_fails_both_checks(tmp_path, field):
+    root = linked_drawing()
+    root.find("Schematic/Buses/Bus/" + field).clear()
+    raw = ET.tostring(root)
+    report = checked(tmp_path, raw, raw)
+    assert report["SCH-DRAWING"].status == report["SCH-WIRE-FORM"].status == "FAIL"
+    assert any("empty bus" in f.message for f in report["SCH-WIRE-FORM"].findings)
+
+
+def test_attached_zero_length_records_keep_both_points_but_do_not_count_as_segments(tmp_path):
+    root = linked_drawing()
+    sch = root.find("Schematic")
+    # Exact repeated vertices are file evidence, not a rendered stroke.
+    branch = sch.find("Buses/Bus/Wires/Wire[@Id='1']/Points")
+    branch[0].set("Y", "8")
+    branch[0].set("Dir", "1")
+    short = sch.find("Nets/Net[@Id='1']/Wires/Wire[@Id='0']/Points")
+    short[1].set("X", short[0].get("X"))
+    raw = ET.tostring(root)
+    report = checked(tmp_path, raw, raw)
+    guard, form = report["SCH-DRAWING"], report["SCH-WIRE-FORM"]
+    assert guard.status == "PASS" and form.status == "FAIL"
+    for key in ("collapsed_wires", "collapsed_bus_wires"):
+        assert guard.numbers["original"][key] == form.numbers[key] == 1
+    assert any("collapsed or missing bus path" in f.message for f in form.findings)
+    assert guard.numbers["original"]["segments"] == 9
+    branch[0].set("Dir", "0")
+    assert checked(tmp_path, ET.tostring(root), raw)["SCH-DRAWING"].status == "FAIL"
+    branch[0].set("Dir", "1")
+    sch.find("Buses/Bus/Wires/Wire[@Id='1']").set("Connected2", "Free")
+    unanchored = ET.tostring(root)
+    assert checked(tmp_path, unanchored, unanchored)["SCH-DRAWING"].status == "FAIL"
