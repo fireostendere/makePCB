@@ -29,6 +29,7 @@ from .geom import (
     rectangle,
     segments_cross,
 )
+from .identity import identity
 from .model import Finding, GateResult, not_run
 from .schematic_reader import Net, Part, Pin, Schematic, Text, Wire, read_schematic
 from .text import GROUND_NAME
@@ -244,7 +245,9 @@ def _joint_end(net: Net, wire: Wire, side: int) -> Iterator[Finding]:
     elif off > END_TOLERANCE_MM:
         yield Finding(where, objects, f"end {n} is not on the segment that ends in point "
                       f"{end.sub} of its target", at=at, measured=off, limit=END_TOLERANCE_MM)
-    if end.bus is not None and end.bus != net.id:
+    # Schematic XML §15.1 writes -1 for a non-bus endpoint. Some exports
+    # repeat the enclosing net Id at a wire joint instead.
+    if end.bus not in (None, "-1", net.id):
         yield Finding(where, objects, f"end {n} names net {end.bus}, the wire is in net {net.id}",
                       at=at)
 
@@ -254,6 +257,25 @@ def wire_form(scene: Scene) -> GateResult:
     gate = GateResult("SCH-WIRE-FORM", "wires start on a pin and end on a pin or a wire point",
                       limits={"end_tolerance_mm": END_TOLERANCE_MM, "min_wire_mm": MIN_WIRE_MM})
     wires = starts_off_pin = free = 0
+    net_ids = {net.id for net in sch.nets}
+    buses = {}
+    collapsed_buses = 0
+    for bus in sch.bus_tables:
+        bid, rows, paths = bus.id, bus.members, bus.paths
+        for i, (sheet, path) in enumerate(paths):
+            if len(set(path)) < 2:
+                collapsed_buses += 1
+                gate.add(Finding(_where(sheet), (f"bus {bid} wire #{i}",),
+                                 "collapsed or missing bus path", at=path[0] if path else None))
+        members = {nid for nid, _ in rows}
+        numbers = {number for _, number in rows}
+        if (not bid.isdecimal() or bid in buses or not rows or not paths or
+                len(members) != len(rows) or len(numbers) != len(rows) or
+                not members <= net_ids or any(n is None or n < 0 for n in numbers)):
+            gate.add(Finding("schematic", (f"bus {bid}",), "invalid or empty bus table or no paths"))
+        buses[bid] = members
+    taps = unlisted = collapsed = 0
+    unlisted_nets = set()
     for net in sch.nets:
         wired: set[tuple[str, int]] = set()
         for wire in net.wires:
@@ -277,9 +299,21 @@ def wire_form(scene: Scene) -> GateResult:
                     gate.findings.extend(_pin_end(sch, net, wire, side))
                 elif end.kind == "Wire":
                     gate.findings.extend(_joint_end(net, wire, side))
+                elif end.kind == "Bus":
+                    taps += 1
+                    if end.bus not in buses or net.id not in buses[end.bus]:
+                        unlisted += 1
+                        unlisted_nets.add(net.id)
+                        message = (f"end {side + 1} taps missing bus {end.bus}" if end.bus not in buses
+                                   else f"end {side + 1} taps bus {end.bus} but net {net.id} is not listed")
+                    else:
+                        message = f"end {side + 1} is on bus {end.bus}; bus connectivity not verified"
+                    gate.add(Finding(where, objects, message, at=wire.points[-side]))
                 elif side == 1:
                     gate.add(Finding(where, objects, f"ends on {end.kind}, not on a pin or a wire",
                                      at=wire.points[-1]))
+            if wire.length == 0:
+                collapsed += 1
             if wire.length < MIN_WIRE_MM:
                 gate.add(Finding(where, objects, "wire is too short, DipTrace may save it as a "
                                  "point", at=wire.points[0], measured=wire.length,
@@ -301,6 +335,12 @@ def wire_form(scene: Scene) -> GateResult:
                                  f"reaches {len(pins)} pin(s), a connection needs two",
                                  at=tree[0].points[0]))
     gate.numbers.update(wires=wires, starts_off_pin=starts_off_pin, free_ends=free)
+    if collapsed:
+        gate.numbers["collapsed_wires"] = collapsed
+    if taps or buses:
+        gate.numbers.update(buses=len(buses), bus_taps=taps, collapsed_bus_wires=collapsed_buses,
+                            unlisted_bus_taps=unlisted,
+                            unlisted_bus_nets=len(unlisted_nets))
     gate.close()
     _per_sheet(gate, scene.sheets())
     return gate
@@ -805,12 +845,16 @@ def native(sch: Schematic, folder: Path | None) -> GateResult:
 
 
 def run_schematic_gates(
-    path: Path | Schematic, native_folder: Path | None = None, rules_file: Path | None = None
+    path: Path | Schematic, native_folder: Path | None = None, rules_file: Path | None = None,
+    reference: Path | None = None,
 ) -> list[GateResult]:
     """First the gates that can stop the circuit, then the remarks on the drawing."""
     sch = path if isinstance(path, Schematic) else read_schematic(path)
     scene = Scene(sch)
-    return [*run_electrical_gates(sch, rules_file), contact(scene), wire_form(scene),
+    electrical = run_electrical_gates(sch, rules_file)
+    if reference is not None:
+        electrical.append(identity(sch, read_schematic(reference)))
+    return [*electrical, contact(scene), wire_form(scene),
             native(sch, native_folder),
             crossing(scene), clearance(scene), text(scene), label_owner(scene),
             power_up(scene), local(scene), page(scene)]

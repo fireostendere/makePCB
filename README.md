@@ -103,6 +103,21 @@ uv run makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json
 uv run pytest
 ```
 
+For frames or annotations on a flat DipTrace schematic, keep the actual exported drawing:
+`makepcb framed.dchxml --preserve-drawing original.dchxml --schematic original.dchxml --offline --json`.
+[**SCH-DRAWING**](docs/QUALITY_GATES.md#protect-an-original-drawing) checks retained symbols,
+paths and joints; **SCH-IDENTITY** compares electrical declarations independently.
+For explicitly linked child sheets or buses, run the drawing check alone with
+`makepcb framed.dchxml --preserve-drawing original.dchxml --offline --json`.
+This protects supported graphics and links, not electrical hierarchy or bus connectivity.
+Neither a graph match nor a matching drawing replaces native ERC. Run both on supported
+presentation-only edits; for a deliberate circuit change review the electrical delta separately.
+
+Check firmware GPIO declarations against schematic terminals with
+`makepcb control.dchxml --pin-contract pins.json --offline --json`.
+The [pin contract](docs/PIN_CONTRACT.md) also supports exact PCB pad groups.
+It does not attest a compiled image or a live board.
+
 Every gate, its limit and the source of that limit: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
 
 The gates that read poured copper judge a DipTrace board's own fill when the file holds a fresh one. When a

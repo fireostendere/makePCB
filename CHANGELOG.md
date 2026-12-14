@@ -1,5 +1,23 @@
 # Release notes
 
+## Unreleased
+
+- Check a SHA-pinned firmware pin contract at schematic and PCB stages via
+  CLI, MCP and project handoff. Keep static FW-PINS evidence separate from
+  unmeasured FW-HIL status.
+
+- Preserve explicitly linked DipTrace child sheets, connector assignments, bus
+  declarations, physical taps, bound labels, classes and differential-pair
+  polarity in SCH-DRAWING. Report unlisted taps and collapsed paths in
+  SCH-WIRE-FORM without guessing connectivity.
+
+- Protect the original DipTrace symbol graphics, wire paths and junctions across
+  edit stages with `--preserve-drawing` (SCH-DRAWING). Support the documented
+  non-bus wire sentinel and identify native schematic binaries by signature.
+
+- Compare a redrawn flat DipTrace schematic against the original with `--schematic`.
+  The optional SCH-IDENTITY gate reports part, footprint, pin and named-net changes.
+
 ## 0.1.0
 
 First release candidate for the makePCB design quality harness. Python 3.11 or later is required.

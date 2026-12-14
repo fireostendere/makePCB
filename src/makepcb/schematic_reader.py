@@ -157,6 +157,14 @@ class Net:
 
 
 @dataclass
+class BusTable:
+    """Declared membership and paths, independent of the taps observed on the nets."""
+    id: str
+    members: list[tuple[str, int | None]]
+    paths: list[tuple[str, tuple[Point, ...]]]
+
+
+@dataclass
 class Sheet:
     id: str
     name: str
@@ -180,6 +188,7 @@ class Schematic:
     patterns: dict[str, tuple[str, dict[str, str]]] = field(default_factory=dict)
     # footprint style -> {pad number: (x, y)} in the footprint's own frame, Y up
     pad_places: dict[str, dict[str, Point]] = field(default_factory=dict)
+    bus_tables: list[BusTable] = field(default_factory=list)
 
     def sheet_ids(self) -> list[str]:
         return sorted(self.sheets, key=lambda s: (len(s), s))
@@ -253,6 +262,7 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
     stats: dict[str, Any] = {}
     boxed: Counter[str] = Counter()
     no_symbol: list[str] = []
+    ambiguous: list[str] = []
     estimated = unverified = hidden_numbers = 0
     parts: dict[str, Part] = {}
     for element in sch.findall("Components/Part"):
@@ -276,6 +286,8 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
                 lib.get("PartType") or "", "") if lib is not None else "",
             subsheet=(lib.get("Int1") or "") if lib is not None else "",
         )
+        if not part.id or part.id in parts:
+            ambiguous.append(f"missing or duplicate part Id {part.id!r}")
         parts[part.id] = part
         if lib is None:
             no_symbol.append(part.refdes)
@@ -287,9 +299,14 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
             return transform(p, at=at, angle=angle)
 
         placed = element.findall("Pins/Pin")
+        symbol_pins = lib.findall("Pins/Pin")
+        if len(placed) != len(symbol_pins):
+            ambiguous.append(f"{part.refdes}: placed pin count differs from the symbol")
         show_numbers = numbers_on and element.get("ShowNumbers") != "Hide"
-        for index, pin in enumerate(lib.findall("Pins/Pin")):
+        for index, pin in enumerate(symbol_pins):
             net_id = placed[index].get("NetId") if index < len(placed) else None
+            if net_id not in (None, "", "-1") and net_id not in net_names:
+                ambiguous.append(f"{part.refdes} pin index {index}: unknown net Id {net_id}")
             turn = math.radians(_f(pin, "Orientation"))
             away = (-math.cos(turn), math.sin(turn))
             base, length = (_f(pin, "X"), _f(pin, "Y")), _f(pin, "Length")
@@ -391,7 +408,7 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
         sheets=len(sheets), parts=len(parts), nets=len(nets),
         wires=sum(len(n.wires) for n in nets), default_font_pt=default_pt,
         shapes_as_bounding_box=dict(sorted(boxed.items())),
-        parts_without_symbol=sorted(no_symbol),
+        parts_without_symbol=sorted(no_symbol), ambiguous_records=sorted(ambiguous),
         markings_placed_by_diptrace=estimated,
         parts_flipped_and_rotated=unverified,
         pin_numbers_not_modelled=hidden_numbers,
@@ -401,6 +418,14 @@ def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
         frames=frames,
         supply_names=_template(erc, "VCCTemplate"), ground_names=_template(erc, "GNDTemplate"),
         stats=stats,
+        bus_tables=[
+            BusTable(bus.get("Id") or "",
+                     [(row.get("NetId") or "", _int(row.get("ConnectionNumber")))
+                      for row in bus.findall("Nets/Net")],
+                     [(wire.get("Sheet") or "0", tuple(_points(wire)))
+                      for wire in bus.findall("Wires/Wire")])
+            for bus in sch.findall("Buses/Bus")
+        ],
         patterns={
             pattern.get("PatternStyle") or "": (
                 pattern.findtext("Name") or "",
