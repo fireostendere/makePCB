@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Preserve explicitly linked DipTrace child sheets, connector assignments, bus
-  declarations, physical taps and bound labels in SCH-DRAWING. Report unlisted
-  taps and collapsed paths in SCH-WIRE-FORM without guessing connectivity.
+  declarations, physical taps, bound labels, classes and differential-pair
+  polarity in SCH-DRAWING. Report unlisted taps and collapsed paths in
+  SCH-WIRE-FORM without guessing connectivity.
 
 - Protect the original DipTrace symbol graphics, wire paths and junctions across
   edit stages with `--preserve-drawing` (SCH-DRAWING). Support the documented

@@ -133,13 +133,18 @@ rejects hierarchy: do not flatten, rename or replace symbols to get a green
 report. Never use a delta against an interchange reconstruction to claim the
 original binary or a native round trip was verified.
 
-- [DipTrace schematic XML §§9.1, 14–17](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/):
+- [DipTrace schematic XML §§9.1, 11, 14–17](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/):
   each placed hierarchy block must identify a unique child sheet by `BlockId`,
   **not** by page index or a name guess. The supported subset requires one
   instance per child and each block pin's `PadId` (or `PadIndex`) to resolve to
   a different single-pin child connector. Orphans, cycles and ambiguous links
   fail. The report counts `blocks` and `hierarchy_links` as well as all placed
   `pins`, symbol `primitives` and `sheets` used by the comparison.
+- Preserve the ordered `net_classes`, each net's class, global/merge flags and
+  color, and `differential_pairs` including their ordered, resolved positive and
+  negative nets. A pair must reference two distinct nets assigned to its
+  Differential Pair class. Unknown or overlapping members and positional ID
+  conflicts fail closed. This checks declarations, not impedance or skew.
 - A bus needs a unique name and ID, a nonempty list of distinct net IDs and
   nonnegative unique connection ordinals, and at least one noncollapsed path.
   Bus branches may end on a bus wire or be free. Bus connectors, missing targets,

@@ -320,3 +320,48 @@ def test_attached_zero_length_records_keep_both_points_but_do_not_count_as_segme
     sch.find("Buses/Bus/Wires/Wire[@Id='1']").set("Connected2", "Free")
     unanchored = ET.tostring(root)
     assert checked(tmp_path, unanchored, unanchored)["SCH-DRAWING"].status == "FAIL"
+
+
+def paired_drawing():
+    s = complete_schematic()
+    s.part("R3", "TwoPin", (5, 20), ["DATA+", "DATA-"])
+    root = ET.fromstring(s.xml())
+    sch = root.find("Schematic")
+    sch.append(ET.fromstring("""
+        <NetClasses>
+          <NetClass Id="0" Type="Normal" UpdateId="1"><Name>Default</Name></NetClass>
+          <NetClass Id="1" Type="Differential Pair" UpdateId="3" Width="0.2">
+            <Name>Balanced</Name></NetClass>
+        </NetClasses>"""))
+    for net in sch.findall("Nets/Net"):
+        net.set("NetClass", "1" if net.findtext("Name").startswith("DATA") else "0")
+    sch.append(ET.fromstring("""
+        <DifferentialPairs><DifferentialPair Id="0" PosNet="3" NegNet="4"
+            NetClass="1" CustomColor="Y" WireColor="128"><Name>DATA</Name>
+        </DifferentialPair></DifferentialPairs>"""))
+    return ET.tostring(root)
+
+
+@pytest.mark.parametrize(("old", "new", "key"), [
+    (b'PosNet="3" NegNet="4"', b'PosNet="4" NegNet="3"', "differential_pairs"),
+    (b'WireColor="128"', b'WireColor="0"', "differential_pairs"),
+    (b'Width="0.2"', b'Width="0.3"', "net_classes"),
+    (b'NetClass="0"', b'NetClass="0" Global="Y"', "net_properties"),
+])
+def test_pair_polarity_class_and_global_properties_are_protected(tmp_path, old, new, key):
+    source = paired_drawing()
+    assert checked(tmp_path, source, source)["SCH-DRAWING"].status == "PASS"
+    guard = checked(tmp_path, source.replace(old, new, 1), source)["SCH-DRAWING"]
+    assert guard.status == "FAIL" and any(key in f.message for f in guard.findings)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b'PosNet="3"', b'PosNet="4"'),
+    (b'NegNet="4"', b'NegNet="19"'),
+    (b'NetClass Id="1"', b'NetClass Id="0"'),
+    (b'NetClass="1"', b'NetClass="0"'),
+])
+def test_invalid_pair_declarations_block_even_on_noop(tmp_path, old, new):
+    source = paired_drawing().replace(old, new, 1)
+    guard = checked(tmp_path, source, source)["SCH-DRAWING"]
+    assert guard.status == "FAIL" and "cannot attest" in guard.findings[0].message

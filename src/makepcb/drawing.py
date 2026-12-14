@@ -177,6 +177,41 @@ def _buses(sch, sheets, net_names, records):
     return buses
 
 
+def _signals(sch, nets, net_names, records):
+    """Schematic XML §§11, 15, 16: classes are positional, pair polarity is ordered."""
+    classes = {}
+    for index, item in enumerate(_items(sch, "NetClasses", "NetClass")):
+        cid, kind = item.get("Id"), item.get("Type")
+        name = _one(item, "Name").text
+        _require(cid == str(index) and name and kind in ("Normal", "Differential Pair"),
+                 f"invalid net class at position {index}")
+        classes[cid] = kind
+        records["net_classes"]["project", name, index, _graphic(item)] += 1
+
+    assigned = {}
+    for net in nets:
+        nid, cid = net.get("Id"), net.get("NetClass")
+        _require((not classes and cid is None) or cid in classes,
+                 f"{net_names[nid]}: unresolved net class {cid!r}")
+        assigned[nid] = cid
+        flags = tuple(net.get(k) for k in ("Global", "UniteByName", "ConnectPinByName",
+                                           "CustomColor", "WireColor"))
+        records["net_properties"]["project", net_names[nid], cid, flags] += 1
+
+    seen = set()
+    for index, pair in enumerate(_items(sch, "DifferentialPairs", "DifferentialPair")):
+        name = _one(pair, "Name").text
+        pos, neg, cid = pair.get("PosNet"), pair.get("NegNet"), pair.get("NetClass")
+        _require(pair.get("Id") == str(index) and name and pos != neg and
+                 pos in net_names and neg in net_names and not seen.intersection((pos, neg)),
+                 f"invalid or overlapping differential pair at position {index}")
+        _require(classes.get(cid) == "Differential Pair" and assigned[pos] == assigned[neg] == cid,
+                 f"{name}: unresolved or inconsistent pair class")
+        seen.update((pos, neg))
+        records["differential_pairs"]["project", name, index, net_names[pos], net_names[neg],
+                                       _graphic(pair)] += 1
+
+
 def _project(export: Export) -> tuple[dict[str, Counter], dict]:
     root = export.root
     _require(root.get("Type") == "DipTrace-Schematic" and root.get("Units", "").lower() == "mm",
@@ -207,6 +242,7 @@ def _project(export: Export) -> tuple[dict[str, Counter], dict]:
         "symbols", "ports", "wires", "segments", "junctions", "settings", "blocks",
         "hierarchy_links", "bus_members", "bus_wires", "bus_junctions", "bus_taps",
         "unlisted_bus_taps", "bound_labels", "collapsed_wires", "collapsed_bus_wires",
+        "net_classes", "net_properties", "differential_pairs",
     )}
     for tag in ("PinNumbers", "LineWidth", "BusConnections"):
         records["settings"]["project", tag, tuple(map(_graphic, sch.findall("Settings/" + tag)))] += 1
@@ -265,6 +301,7 @@ def _project(export: Export) -> tuple[dict[str, Counter], dict]:
                  f"missing or duplicate net name or Id {name!r}")
         names.add(name)
         net_names[nid] = name
+    _signals(sch, nets, net_names, records)
     buses = _buses(sch, sheets, net_names, records)
     for shape in _shapes(sch):
         # Only unbound documentary shapes are exempt.
