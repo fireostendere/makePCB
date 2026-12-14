@@ -22,19 +22,17 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import heapq
-import json
 import math
-import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data, run_board_gates
+from .board_gates import JLCPCB_LIMITS, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data
 from .board_reader import Board, Pad, Segment, Turn, read_board
-from .geom import Grid, Point, Shape, distance
+from .geom import Grid, Point, Shape, distance, point_segment_distance
+from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
 
-SCHEMA = "makepcb.edits.v1"
 BEND = 0.4           # mm of length one bend is worth avoiding
 BEND90 = 3.0         # a right-angle bend costs this much more than a 45 degree one: PCB-ANGLES fails a corner
 OUT = (0.0, 0.2, 0.4, 0.8)   # mm past a pad's entry point a trace may run straight on before its first bend
@@ -44,8 +42,6 @@ OLD = 5.0            # an old segment off the 0/45/90 directions, kept only when
 REACH = 14           # a new connection skips at most this many old points
 MARGIN = 0.003       # over each limit: CAD files round coordinates to 0.1 um or coarser
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
-WORKMANSHIP = ("PCB-ANGLES", "PCB-JOGS", "PCB-PADENTRY", "PCB-VIAJOINT", "PCB-APPENDIX", "PCB-STUB",
-               "PCB-UNROUTED", "PCB-CLEARANCE", "PCB-FABLIMITS")
 
 
 def _key(p: Point) -> tuple[float, float]:
@@ -157,11 +153,12 @@ class FabSpace:
         near = (lambda b: True) if window is None else (  # noqa: E731
             lambda b: b[2] >= window[0] - 1 and b[0] <= window[2] + 1 and b[3] >= window[1] - 1 and b[1] <= window[3] + 1)
         for p in board.pads:
-            if (p.via and not p.drilled) or not near(p.shape.box):
+            obstacle = p.routing_envelope or p.shape
+            if (p.via and not p.drilled) or not near(obstacle.box):
                 continue
             kind = "via" if p.via else "pth" if p.hole > 0 else "smd"
             for layer in (layers if p.layers is None else p.layers):
-                self.add(layer, p.shape, p.net, kind)
+                self.add(layer, obstacle, p.net, kind)
         for s in board.segments:
             if near(s.shape.box):
                 self.add(s.layer, s.shape, s.net, "trace")
@@ -206,6 +203,14 @@ class FabSpace:
         for j in self.grid[layer].near(seg.box, 0.5):
             shape, n, kind = self.items[layer][j]
             if n == net:
+                if kind == "via" and len(seg.points) == 2:
+                    # A shortcut may be clear of other nets yet turn *inside* its own
+                    # via ring. Keep bends outside and crossings on the centre line.
+                    centre = shape.points[0]
+                    if any(VIA_JOINT_MM < math.dist(p, centre) <= shape.radius for p in seg.points):
+                        return False
+                    if VIA_JOINT_MM < point_segment_distance(centre, *seg.points) <= seg.radius:
+                        return False
                 continue
             need = self.pad_trace if kind in ("smd", "pth") else self.space
             if distance(seg, shape) < need + MARGIN:
@@ -244,11 +249,12 @@ def runs(board: Board) -> tuple[list[Run], set[tuple[str, int, tuple[float, floa
     for k, s in enumerate(board.segments):
         anywhere[(s.net, _key(s.a))] += 1
         anywhere[(s.net, _key(s.b))] += 1
-        if s.arc or math.dist(s.a, s.b) < 1e-6:
+        if s.arc or s.layer in board.plane_layers or math.dist(s.a, s.b) < 1e-6:
             continue
         ends[(s.net, s.layer, _key(s.a))].append(k)
         ends[(s.net, s.layer, _key(s.b))].append(k)
-    vias = {(p.net, _key(p.at)) for p in board.pads if p.via and p.drilled}
+    # Even an undrilled ViaStyle on a same-layer segment is a CAD edit boundary.
+    vias = {(p.net, _key(p.at)) for p in board.pads if p.via}
     # a run stays inside one trace: where two traces meet, each is the CAD's own object
     stop = {node for node, segs in ends.items() if len(segs) != 2 or (node[0], node[2]) in vias
             or board.segments[segs[0]].trace != board.segments[segs[1]].trace}
@@ -508,6 +514,13 @@ def _segment_keys(board: Board) -> set[tuple[int, tuple[float, float], tuple[flo
 def clean(board: Board, *, frozen: Board | None = None, box: tuple[float, float, float, float] | None = None,
           rules: Path | None = None) -> list[dict[str, Any]]:
     """The edits that clean the board's runs (SCHEMA's "edits")."""
+    return plan_cleanup(board, frozen=frozen, box=box, rules=rules).edits
+
+
+def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None = None,
+                 rules: Path | None = None, rounds: int = 6) -> Plan:
+    """Propose trace replacements and roll back regressions before exposing the plan."""
+    before = Snapshot(board, rules)
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     space = FabSpace(board, spec if isinstance(spec, dict) else {})
@@ -546,43 +559,40 @@ def clean(board: Board, *, frozen: Board | None = None, box: tuple[float, float,
             space.add(r.layer, Shape((a, b), r.width / 2), r.net, "trace")
         edits.append({"net": r.net, "layer": board.layer_name(r.layer), "width": r.width,
                       "old": [list(p) for p in r.points], "new": [list(p) for p in new]})
-    return verified(board, edits, rules)
-
-
-# what an edit must not make worse; PCB-POUR's stale fill is not among them: any edit leaves the file's saved
-# fill behind, and the CAD pours again before it saves
-BLOCKING = ("PCB-UNROUTED", "PCB-STUB", "PCB-VIAS", "PCB-CLEARANCE", "PCB-FABLIMITS", "PCB-THERMAL", "PCB-DIFFPAIR",
-            "PCB-REFPLANE", "PCB-VIAINPAD")
-
-
-def _blocking(board: Board, rules: Path | None) -> set[tuple[str, str]]:
-    found = set()
-    for gate in run_board_gates(board, rules=rules, refill=True):
-        if gate.id in BLOCKING:
-            found |= {(gate.id, f.line()) for f in gate.findings}
-    return found
+    plan = _verify(before, edits, rounds)
+    # Reusing the preview makes the objective strictly decreasing: never offer
+    # a second pass that merely trades one drawing defect for another.
+    if plan.edits and plan.after.score >= before.score:
+        return Plan(before, before, [])
+    return plan
 
 
 def verified(board: Board, edits: list[dict[str, Any]], rules: Path | None, rounds: int = 6) -> list[dict[str, Any]]:
-    """The edits less those that make a new blocking finding on the board: an edit within 1.5 mm of a finding the
-    board did not have goes back, and the gates run again (moved copper cuts pours, so one run's edit can cut
-    another net's tap off its plane)."""
-    base = _blocking(board, rules)
-    for _ in range(rounds):
-        new = [line for gid, line in _blocking(apply(board, edits), rules) - base]
+    """Return only trace replacements verified against the original copper."""
+    return _verify(Snapshot(board, rules), edits, rounds).edits
+
+
+def _verify(before: Snapshot, edits: list[dict[str, Any]], rounds: int) -> Plan:
+    # At most one initial trial plus 'rounds' strictly smaller proposals. An unchecked
+    # subset is never returned: restoring one trace can cut a different net's plane.
+    for attempt in range(rounds + 1):
+        if not edits:
+            break
+        after = Snapshot(apply(before.board, edits), before.rules)
+        new = after.blockers - before.blockers
         if not new:
-            return edits
-        spots = [tuple(map(float, m.groups())) for line in new
-                 if (m := re.search(r" at \((-?[\d.]+), (-?[\d.]+)\)", line))]
-        near = lambda e: any(math.dist(tuple(p), q) < 1.5 for p in e["old"] + e["new"] for q in spots)  # noqa: E731
-        kept = [e for e in edits if not near(e)]
-        if len(kept) == len(edits):        # findings with no place given: give up the edits of their nets
-            nets = {e["net"] for e in edits if e["net"] in " ".join(new)}
-            kept = [e for e in edits if e["net"] not in nets]
+            return Plan(before, after, edits)
+        if attempt == rounds:
+            break
+        spots = [f.at for _, f in new if f.at is not None]
+        kept = [e for e in edits if not any(math.dist(p, q) < 1.5 for p in e["old"] + e["new"] for q in spots)]
+        if len(kept) == len(edits):
+            objects = {obj for _, f in new for obj in f.objects}
+            kept = [e for e in edits if e["net"] not in objects]
             if len(kept) == len(edits):
-                return []
+                break
         edits = kept
-    return edits if not (_blocking(apply(board, edits), rules) - base) else []
+    return Plan(before, before, [])
 
 
 def _hits(segments: list[Segment], net: str, layer: int, points: list) -> list[int]:
@@ -660,30 +670,23 @@ def apply(board: Board, edits: list[dict[str, Any]]) -> Board:
     return dataclasses.replace(board, segments=segments, pads=pads, turns=turns, stats=stats, holes=holes)
 
 
-def _counts(results: list) -> dict[str, tuple[str, int]]:
-    return {g.id: (g.status, len(g.findings)) for g in results if g.id in WORKMANSHIP}
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb.cleanup", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("board", type=Path)
-    parser.add_argument("--out", type=Path, required=True, help="the edits, JSON (" + SCHEMA + ")")
+    output_options(parser)
     parser.add_argument("--frozen", type=Path, help="a board whose copper is not to be moved")
-    parser.add_argument("--box", help="x0,y0,x1,y1: only runs wholly inside")
+    parser.add_argument("--box", type=parse_box, help="x0,y0,x1,y1: only runs wholly inside")
     parser.add_argument("--rules", type=Path, help="rules file; its 'fab' names the fab's limits")
     args = parser.parse_args(argv)
-    board = read_board(args.board)
-    frozen = read_board(args.frozen) if args.frozen else None
-    box = tuple(map(float, args.box.split(","))) if args.box else None
-    edits = clean(board, frozen=frozen, box=box, rules=args.rules)  # type: ignore[arg-type]
-    args.out.write_text(json.dumps({"schema": SCHEMA, "board": str(args.board), "edits": edits}, indent=1))
-    before = _counts(run_board_gates(board, rules=args.rules, refill=True))
-    after = _counts(run_board_gates(apply(board, edits), rules=args.rules, refill=True))
-    print(f"{len(edits)} runs laid again -> {args.out}")
-    for gate in WORKMANSHIP:
-        if gate in before:
-            print(f"  {gate:15s} {before[gate][0]:6s} {before[gate][1]:4d} -> {after[gate][0]:6s} {after[gate][1]:4d}")
+    try:
+        board = read_board(args.board)
+        frozen = read_board(args.frozen) if args.frozen else None
+        plan = plan_cleanup(board, frozen=frozen, box=args.box, rules=args.rules)
+        emit(plan, args, f"{len(plan.edits)} runs laid again")
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

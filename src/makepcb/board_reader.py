@@ -115,6 +115,10 @@ class Pad:
     angle: float = 0.0  # radians from the board's X axis to the pad's own (thermal spokes follow it)
     copper: bool = False  # a copper shape drawn on a copper layer (Layer="Signal/Plane"), no part's pad
 
+    # DipTrace MCP uses a conservative sharp-corner envelope for rounded rectangles.
+    # Only routing uses that envelope; pours and acceptance see the real pad.
+    routing_envelope: Shape | None = None
+
     @property
     def part(self) -> bool:
         """A pad of a part: not a via, not a drawn copper shape."""
@@ -275,6 +279,9 @@ class Board:
     diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
     # keepouts on copper: (copper layers, None for all; the area), from <Shape Layer="* Keepout">
     keepouts: list[tuple[frozenset[int] | None, Shape]] = field(default_factory=list)
+
+    # Planes participate in DRC, connectivity and via clearance but are not trace targets.
+    plane_layers: frozenset[int] = frozenset()
 
     def layer_name(self, layer: int) -> str:
         return self.layer_names.get(layer) or f"layer {layer}"
@@ -468,10 +475,11 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     nets = {n.get("Id") or "": n.findtext("Name") or "" for n in board.findall("Nets/Net")}
     via_styles = {v.get("Id") or "": (_f(v, "Size"), _f(v, "HoleSize"))
                   for v in board.findall("ViaStyles/ViaStyle")}
-    pad_styles = {s.get("Name") or "": s
-                  for s in root.findall("Library/Library/PadStyles/PadStyle")}
-    patterns = {p.get("PatternStyle") or "": p
-                for p in root.findall("Library/Library/Patterns/Pattern")}
+    # DipTrace exports the pattern library either next to the component
+    # library (4.x) or within it (5.x). Missing it silently loses every pad.
+    libraries = root.findall("Library") + root.findall("Library/Library")
+    pad_styles = {s.get("Name") or "": s for lib in libraries for s in lib.findall("PadStyles/PadStyle")}
+    patterns = {p.get("PatternStyle") or "": p for lib in libraries for p in lib.findall("Patterns/Pattern")}
     markings = board.find("Settings/Markings")
     default_pt = float(markings.findtext("FontSizeFloat") or 0) if markings is not None else 0.0
     paste_shrink = float(board.findtext("Settings/PasteMaskShrink") or 0)
@@ -530,6 +538,11 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                              filled=True)
 
             shape = board_shape(local)
+            stack = style.find("MainStack") if style is not None else None
+            envelope = None
+            if (stack is not None and stack.get("Shape") == "Rectangle" and _f(stack, "Corner") > 0
+                    and isinstance(local, list)):
+                envelope = board_shape(list(rectangle(box_of(local)).points))
             through = style is not None and style.get("Type") == "Through"
             on_bottom = under != (pad.get("Side") == "Bottom")
             side = layers[-1] if on_bottom and layers else layers[0] if layers else 0
@@ -542,7 +555,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                             pad_nets.get(pad.get("Id") or ""),
                             None if through else frozenset({side}), shape, centre, hole,
                             paste=paste, internal=internal.get(pad.get("Id") or "", -1),
-                            angle=angle - turn if under else angle + turn))
+                            angle=angle - turn if under else angle + turn, routing_envelope=envelope))
             pad_at[comp.get("Id") or "", pad.get("Id") or ""] = centre
             if hole:
                 holes.append((centre, hole, refdes))
@@ -726,7 +739,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         ratline_ends=[(pad_at.get((line.get("Comp1") or "", line.get("Pad1") or ""), (_f(line, "X1"), _f(line, "Y1"))),
                        pad_at.get((line.get("Comp2") or "", line.get("Pad2") or ""), (_f(line, "X2"), _f(line, "Y2"))))
                       for line in (ratlines if ratlines is not None else ())],
-        clearances=clearances,
+        clearances=clearances, plane_layers=frozenset(k for k, lay in zip(layers, lays) if lay.get("Type") == "Plane"),
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,

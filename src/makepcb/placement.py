@@ -34,6 +34,7 @@ def _moved_pad(p: Pad, about: tuple[float, float], deg: float, dx: float, dy: fl
     def shape(s: Shape) -> Shape:
         return Shape(tuple(_turn(q, about, deg, dx, dy) for q in s.points), s.radius, s.filled)
     return dataclasses.replace(p, shape=shape(p.shape), at=_turn(p.at, about, deg, dx, dy),
+                               routing_envelope=shape(p.routing_envelope) if p.routing_envelope else None,
                                paste=tuple(shape(s) for s in p.paste), angle=p.angle + math.radians(deg))
 
 

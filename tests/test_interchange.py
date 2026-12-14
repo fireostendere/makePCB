@@ -58,7 +58,7 @@ def test_adapter_entry_point(monkeypatch, tmp_path):
     assert run_gates(tmp_path / "a.eda", adapter="example")[0].id == "CAD-CHECK"
 
 
-def test_mcp_client_calls_both_tools(tmp_path):
+def test_mcp_client_checks_and_plans(tmp_path):
     mcp = pytest.importorskip("mcp")
     from mcp.client.stdio import stdio_client
 
@@ -69,11 +69,39 @@ def test_mcp_client_calls_both_tools(tmp_path):
         path.write_text(json.dumps(DESIGN))
         async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
             await client.initialize()
-            assert {t.name for t in (await client.list_tools()).tools} == {"check_design", "check_netlist", "check_routing"}
+            assert {t.name for t in (await client.list_tools()).tools} == {
+                "check_design", "check_netlist", "check_routing", "plan_cleanup", "plan_route", "plan_schematic"}
             for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
                 result = await client.call_tool(name, {**args, "offline": True})
                 assert not result.isError
                 assert json.loads(result.content[0].text)["verdict"] == "PASS"
+            from makepcb.synthetic import Pcb, Sch
+            sch = Sch()
+            sch.part("R1", "TwoPin", (0, 0), [None, "SIG"])
+            sch.part("R2", "TwoPin", (20, 0), ["SIG", None])
+            design = sch.write(tmp_path)
+            result = await client.call_tool("plan_schematic", {"path": str(design)})
+            assert not result.isError
+            preview = json.loads(result.content[0].text)
+            assert preview["acceptance"] is False and preview["requests"][0]["net"] == "SIG"
+            assert design.read_bytes() == sch.xml()
+            pcb = Pcb()
+            pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)
+            pcb.comp("R2", "Chip", (13, 12), {1: "SIG", 2: "B"}, silk=None)
+            board = pcb.write(tmp_path)
+            original = board.read_bytes()
+            args = {"path": str(board), "box": "0.5,0.5,19.5,19.5"}
+            result = await client.call_tool("plan_route", args)
+            assert not result.isError
+            preview = json.loads(result.content[0].text)
+            assert preview["acceptance"] is False and preview["nets"] == ["SIG"] and preview["left"] == []
+            assert preview["plan"]["edits"][0]["op"] == "add"
+            assert preview["before"]["PCB-UNROUTED"] == ["FAIL", 1]
+            assert preview["after"]["PCB-UNROUTED"] == ["PASS", 0]
+            assert board.read_bytes() == original
+            result = await client.call_tool("plan_cleanup", args)
+            assert not result.isError
+            assert json.loads(result.content[0].text)["plan"]["edits"] == []
     asyncio.run(call())
 
 

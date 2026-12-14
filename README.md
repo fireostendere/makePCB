@@ -1,6 +1,90 @@
 # makePCB
 
-Quality gates for PCB designs, separate from any CAD driver.
+Draw missing schematic wires, route boards and clean up traces. Review the saved design separately.
+
+## Make an edit first
+
+From the checkout, run one of these on a DipTrace board XML in **mm**:
+
+```sh
+uv run makepcb-cleanup tests/fixtures/attiny85-arduino-clone-pcb.dipxml --out cleanup.json
+uv run --extra route makepcb-route board.dipxml --box 0,0,20,20 --nets SIG --out route.json
+```
+
+Each command produces a `makepcb.edits.v1` proposal without changing the source. An empty
+`edits` array means no change: do not send it to CAD. The route command lists nets still
+open in the window; omit `--nets` to discover disconnected nets using the board rules.
+Without `--width` the router uses the largest of 0.127 mm, the signal layers’ MinTrace
+and the fab trace minimum. Specify a wider trace explicitly for high-current nets.
+Cleanup compares nine copper checks on freshly poured revisions. It retries only when
+it has removed a suspect edit, at most six times. A rejected remainder is not emitted.
+Cleanup also requires a strict decrease in the total number of findings in the nine
+before/after rows. Individual rows may worsen; inspect the trade-off. Neither planner
+repeats automatically. These counts are diagnostics, **not approval**. No handoff
+document, native evidence or full audit is needed to iterate.
+
+### Produce an editable DipTrace candidate
+
+Install [DipTrace MCP](https://github.com/fireostendere/mcp_diptrace) with its
+`geometry` extra and a version that provides `apply_trace_edits` (tested at
+`25daf06`). Put `diptrace-mcp` on PATH, or append `--diptrace-stdio /absolute/path/to/diptrace-mcp`
+as the last option. For example:
+
+```sh
+uv run --extra mcp makepcb-cleanup tests/fixtures/attiny85-arduino-clone-pcb.dipxml --out cleanup.json --candidate cleaned.dipxml
+uv run --extra mcp --extra route makepcb-route board.dipxml --box 0,0,20,20 --out route.json --candidate routed.dipxml
+```
+
+`--candidate` applies the whole plan once to a private copy with the source SHA-256.
+It checks the commit receipt and re-reads tracks, vias and pad positions before publishing
+a **new** file. A refusal leaves the source alone and no candidate; the JSON proposal
+can still be inspected. A no-op copies the original byte for byte without calling CAD.
+Board and schematic candidates use a temporary MCP workspace and state directory.
+They respect `DIPTRACE_MCP_POLICY`; with `read_only`, CAD refuses edits. The destination
+filesystem must support hard links. Re-export inch/mil designs in mm. Missing patterns or unsupported
+pad shapes stop planning rather than silently routing through a part.
+
+To run the real stdio round-trip test, set `MAKEPCB_TEST_DIPTRACE_MCP` to that absolute
+executable and run `uv run --extra mcp --extra route pytest -q`. This verifies file
+editing, not native refill, DRC or production acceptance.
+
+For an MCP host, start `uv run --extra mcp --extra route makepcb-mcp`. Call
+`plan_cleanup(path, box?, frozen?, rules?)` or `plan_route(path, box, nets?, width?, rules?)`.
+Use a string like `"0,0,20,20"` for the box. Both return the proposal under `plan`,
+the source SHA-256 and the counts. Neither tool writes files. For DipTrace MCP with the `geometry` extra and
+`apply_trace_edits`, save just `plan` as JSON inside its workspace. Preview it against a
+copy using `edits_path`, `path`, `expected_sha256=source_sha256` and `dry_run=true`.
+If rejected, no subset is applied. After applying to a copy, reopen that XML and review
+the result. A file transaction is **not** native DipTrace DRC or manufacturing sign-off.
+
+## Draw a missing schematic wire
+
+A connection already assigned in the netlist may have no drawing. Start with a
+DipTrace schematic XML in mm. Use new output names; the original stays untouched.
+
+```sh
+uv run makepcb-wire design.dchxml --out requests.json
+uv run --extra mcp makepcb-wire design.dchxml --nets SIG --out plan.json \
+  --candidate wired.dchxml --diptrace-stdio /path/to/diptrace-mcp
+```
+
+The first command and the read-only MCP tool `plan_schematic(path, nets?)` return
+`makepcb.wiring.v1`: the source SHA-256, up to 32 `plan_add_wire` requests, and
+`left_count` with up to 12 actions under `left`. The points are **seeds, not routes**.
+Only two distinct, unwired parts on one sheet qualify. The pin list and both part
+assignments must agree. No net creation, reconnects, placement or branch removal.
+Omit `--nets` to discover eligible nets; select exact names to focus on a subset.
+
+With `--diptrace-stdio` (last), DipTrace MCP plans each seed once against a temporary
+copy. A refused route gives placement feedback rather than another attempt. Without
+`--candidate`, the proposed `operations` stay in JSON. With it, one SHA-guarded
+transaction previews and commits the accepted routes together. If the batch fails,
+nothing is published. On readback makePCB checks endpoints and geometry, rejects
+changes outside the new wires and new wire-form, contact or crossing issues. No
+approved routes means no candidate. This is file editing, **not** ERC: run
+`makepcb wired.dchxml --rules rules.json --native evidence/` separately.
+
+## Review the saved design
 
 A blocking gate looks for what can stop the circuit or the board from working or being
 made; its finding is a FAIL. A remarking gate looks at how the drawing reads; its finding
@@ -9,8 +93,7 @@ is a REMARK, counted but never a reason to stop.
 The harness accepts DipTrace XML, native KiCad projects, imported boards and portable netlists.
 Use it from the CLI, the Python API or an MCP host.
 
-It depends on no CAD tool and no CAD tool depends on it: it reads exported files, or asks a
-CAD's own MCP server when one is given (`makepcb-live`).
+The core reads exported files without a CAD program, or asks a CAD's own MCP server when one is given (`makepcb-live`).
 
 ```
 uv run makepcb-handoff <project-dir> [--stage board|schematic] [--offline]   # PCB_BUILD.md: gate order, SHAs, design gates
@@ -32,10 +115,10 @@ For schematic agents and manual drawing review: [layout skill](.opencode/skills/
 
 ## Run checks from any CAD or MCP host
 
-Install Python 3.11+ and clone the integration branch. The core CLI has no runtime dependencies.
+Install Python 3.11+ and clone the repository. The core CLI has no runtime dependencies.
 
 ```sh
-git clone -b astra https://github.com/fireostendere/makePCB.git
+git clone https://github.com/fireostendere/makePCB.git
 cd makePCB
 uv sync --extra mcp
 uv run --extra mcp makepcb-mcp
@@ -126,7 +209,7 @@ lays each run of trace again as 0/45/90 degree segments with few bends: square i
 centres, into vias at their centres, every segment within the fab's limits (`fab` in the rules file, JLCPCB's by
 default). It reads the board through makePCB's board model and writes CAD-neutral edits; a CAD adapter applies them
 to its own file (for DipTrace, the DipTrace MCP server). Before it writes, it applies them to the model, runs the
-gates and drops every edit that makes a blocking finding the board did not have; it prints the workmanship gates
+cleanup invariants and rejects proposals that introduce new findings in them; it prints the workmanship gates
 before and after. `--frozen` names a board whose copper is not to be moved (someone else's routing).
 
 ```json
