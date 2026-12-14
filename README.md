@@ -111,6 +111,7 @@ pour has no fill in the file, when the saved fill is stale (traces laid after th
 is needed between edits; each such gate says which copper it judged (`pour_fill`). With `--refill` a KiCad
 board's zones are refilled by KiCad's DRC. See [Poured copper](docs/QUALITY_GATES.md#poured-copper).
 How a schematic is made (sources, circuits, symbols, drawing): [docs/DESIGN_RULES.md](docs/DESIGN_RULES.md).
+For schematic agents and manual drawing review: [layout skill](.opencode/skills/makepcb-schematic-layout/SKILL.md).
 
 ## Run checks from any CAD or MCP host
 

@@ -76,6 +76,22 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   says, next to the IC's supply section, not spread over the sheet.
 - The whole design is covered: every sheet, the overview included.
 
+
+### Frames, grid, and overview
+
+- Give every functional circuit group a frame with a title and one line describing its job.
+  Keep its actual wires, support components and matching connector together. Put shared circuitry
+  in its own named frame; do not leave unnamed or unassigned groups.
+- Use one grid, consistent frame and title styles, aligned edges and equal gaps. Match cell sizes,
+  internal offsets and orientations for repeated channels. A large block may span multiple cells
+  if that keeps the page legible. Do not trade readable wires or text for forced symmetry.
+- For multiple sheets, the first sheet is a map of signal and power flow with sheet references.
+  Its documentary graphics must not imply a nonexistent connection. A simple single-sheet design
+  does not need a separate overview page.
+- For finishing, follow the [schematic layout skill](../.opencode/skills/makepcb-schematic-layout/SKILL.md) on every sheet.
+  Inspect at page fit and detail scale, run the applicable makePCB checks, and preserve electrical
+  identity for visual-only changes. Deliver native CAD separately from interchange and previews.
+
 ## Board layout
 
 - **The fab's published limits are the standard**, JLCPCB's unless the owner names another fab: trace and gap, a via's hole 0.2 mm from any trace and from another hole, a pin's hole 0.28 mm from a trace, rings, pad spacing, copper 0.2 mm from the routed edge. The board file's own DRC values are what DipTrace checks, not what the fab makes; vias the fab makes only at extra cost are used only where nothing standard fits.
