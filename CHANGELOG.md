@@ -1,0 +1,13 @@
+# Release notes
+
+## 0.1.0
+
+First release candidate for the makePCB design quality harness. Python 3.11 or later is required.
+
+- Run schematic and PCB checks on DipTrace exports, including connectivity, manufacturing limits and native evidence.
+- Check KiCad designs and imported Altium and EasyEDA boards. Compare a board's pin connectivity with a supported schematic or reference netlist.
+- Use the stdio MCP server or connect to a supported CAD MCP through `makepcb-live`. For binary Altium schematic files install the `altium` extra.
+- Validate project handoffs with `makepcb-handoff` and record the report with `makepcb-memory`. Duplicate gate numbers, failed gates and unrecognized statuses block the handoff.
+- A strict run blocks on unavailable checks. Use `--offline` for a partial verdict. A consistent handoff can still contain pending manual work.
+
+See the [compatibility table and setup examples](README.md#run-checks-from-any-cad-or-mcp-host) for the checks available on each format. Board conversion runs KiCad DRC on converted geometry. Native Altium and EasyEDA DRC require their respective CAD environments.

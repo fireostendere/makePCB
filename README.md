@@ -120,8 +120,8 @@ Install Python 3.11+ and clone the repository. The core CLI has no runtime depen
 ```sh
 git clone https://github.com/fireostendere/makePCB.git
 cd makePCB
-uv sync --extra mcp
-uv run --extra mcp makepcb-mcp
+uv sync --frozen --all-extras
+uv run --frozen --all-extras makepcb-mcp
 ```
 
 | Input | Checks | Requirements |
@@ -175,7 +175,7 @@ Add the server alongside your CAD server in a stdio-capable host. Replace the di
   "mcpServers": {
     "makepcb": {
       "command": "uv",
-      "args": ["run", "--directory", "/absolute/path/to/makePCB", "--extra", "mcp", "makepcb-mcp"]
+      "args": ["run", "--directory", "/absolute/path/to/makePCB", "--all-extras", "makepcb-mcp"]
     }
   }
 }
