@@ -301,6 +301,9 @@ class Board:
     diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
     # keepouts on copper: (copper layers, None for all; the area), from <Shape Layer="* Keepout">
     keepouts: list[tuple[frozenset[int] | None, Shape]] = field(default_factory=list)
+    # solder mask openings drawn on the board: (outer copper layer under the mask, the area), from
+    # <Shape Layer="Top Mask"|"Bottom Mask">; pads' own openings are not in it
+    mask_openings: list[tuple[int, Shape]] = field(default_factory=list)
 
     # Planes participate in DRC, connectivity and via clearance but are not trace targets.
     plane_layers: frozenset[int] = frozenset()
@@ -512,6 +515,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
     texts: list[BoardText] = []
     strokes: list[tuple[str, Shape, str]] = []
     keepouts: list[tuple[frozenset[int] | None, Shape]] = []
+    mask_openings: list[tuple[int, Shape]] = []
     bottom = components = 0
     parts: list[tuple[str, str]] = []
     footprints: dict[str, tuple[str, bool]] = {}
@@ -711,6 +715,11 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         layer, kind = shape_el.get("Layer") or "", shape_el.get("Type") or "?"
         if (keepout := _keepout(shape_el, lambda p: p, False, layers)) is not None:
             keepouts.append(keepout)
+        if layer in ("Top Mask", "Bottom Mask") and layers and (drawn := _points(shape_el)):
+            if kind != "Polygon":
+                drawn = list(rectangle(box_of(drawn)).points)
+            mask_openings.append((layers[0] if layer == "Top Mask" else layers[-1], Shape(tuple(drawn), filled=True)))
+            continue
         if layer == "Signal/Plane" and (copper := _copper_shape(shape_el, layers, nets)) is not None:
             pads.append(copper)
             drawn_copper += 1
@@ -775,7 +784,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
-        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints,
+        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints, mask_openings=mask_openings,
     )
 
 

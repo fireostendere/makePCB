@@ -34,7 +34,7 @@ import numpy as np
 from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board, Pad, read_board
 from .pour_fill import refill
-from .cleanup import FabSpace, Run, _key, apply, clean_run, direction, drc_space, entries
+from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, turn
 from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
 from .geom import Point, Shape, distance
 
@@ -670,6 +670,33 @@ def _clean(space: FabSpace, route: Route, pads: list[Pad], segs: list[tuple[Poin
     return dataclasses.replace(route, points=out_pts, layers=out_lay)
 
 
+def _straight_in(space: FabSpace, away: list[Point], layer: int, w: float, net: str, reach: float) -> list[Point] | None:
+    """`away`: a stretch from a via's centre outwards whose first bend lies inside the via's pad. The stretch with
+    that bend slid out of the pad, along the run that leaves the pad or the one after it, to where a 0/45/90 ray
+    from the centre meets that run at 45 degrees or less; None when there is no such place or it is not clear."""
+    v = away[0]
+    j = 1
+    while j < len(away) and math.dist(away[j], v) < reach:
+        j += 1
+    if j == 1 or j >= len(away):
+        return None
+    best: tuple[float, list[Point]] | None = None
+    for i in (j - 1, j):
+        if i + 1 >= len(away):
+            continue
+        a, b = away[i], away[i + 1]
+        for x in _meets([v], (a, b), v, 2.0):
+            rest = away[i + 1:] if math.dist(x, b) > 1e-6 else away[i + 2:]
+            if math.dist(x, v) < reach or not rest or turn(direction(v, x), direction(x, rest[0])) > 1 \
+                    or not space.segment_ok(Shape((v, x), w / 2), layer, net):
+                continue
+            new = [v, x, *rest]
+            length = sum(math.dist(p, q) for p, q in zip(new, new[1:]))
+            if best is None or length < best[0]:
+                best = (length, new)
+    return best[1] if best else None
+
+
 def _snap_vias(space: FabSpace, route: Route, pads: list[Pad], pol: Policy,
                segs: list[tuple[Point, Point, int]] | None = None) -> Route:
     """A via the search put on the grid, moved onto the lines its traces take. Where the cleaned trace leaves a
@@ -752,6 +779,16 @@ def _snap_vias(space: FabSpace, route: Route, pads: list[Pad], pol: Policy,
                 if best is None or (left, length) < best[:2]:
                     best = (left, length, c, head, tail, at_via)
             if best is None:
+                # no better place for the via: the bend slides out of the via's pad instead, and the trace's last
+                # run goes straight into the centre (PCB-VIAJOINT)
+                h = _straight_in(space, pts[a0:k + 1][::-1], lays[k - 1], w, net, reach)
+                t = _straight_in(space, pts[k:b1 + 1], lays[k], w, net, reach)
+                if h is None and t is None:
+                    continue
+                head, tail = (h[::-1] if h else pts[a0:k + 1]), (t or pts[k:b1 + 1])
+                lays = lays[:a0] + [lays[k - 1]] * (len(head) - 1) + [lays[k]] * (len(tail) - 1) + lays[b1:]
+                pts = pts[:a0] + head + tail[1:] + pts[b1 + 1:]
+                changed = True
                 continue
             _left, _length, c, head, tail, at_via = best
             pts = pts[:a0] + head + tail[1:] + pts[b1 + 1:]

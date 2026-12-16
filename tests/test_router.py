@@ -295,3 +295,16 @@ def test_a_route_goes_round_a_route_keepout(tmp_path: Path) -> None:
         (ax, ay), (bx, by) = s.a, s.b
         outside = (max(ax, bx) <= 9 - half or min(ax, bx) >= 11 + half or max(ay, by) <= 4 - half or min(ay, by) >= 12 + half)
         assert outside, (s.a, s.b)
+
+def test_a_bend_inside_a_vias_pad_slides_out_so_the_trace_goes_straight_into_the_centre(tmp_path: Path) -> None:
+    from makepcb.board_gates import JLCPCB_LIMITS
+    from makepcb.cleanup import FabSpace
+    from makepcb.router import _straight_in
+
+    space = FabSpace(read_board(Pcb().write(tmp_path)), JLCPCB_LIMITS)
+    via = (7.95, 12.8)       # the fixture's LED_DATA_5V, 2026-12-16: a 0.2 mm run into the via from a bend in its pad
+    away = [via, (8.155, 12.8), (8.3, 12.945), (8.3, 13.55)]
+    new = _straight_in(space, away, 0, 0.15, "SIG", 0.235)
+    assert new is not None and [(round(x, 3), round(y, 3)) for x, y in new] == [via, (8.3, 13.15), (8.3, 13.55)]
+    assert _straight_in(space, [via, (8.3, 12.8), (9.0, 12.8)], 0, 0.15, "SIG", 0.235) is None     # no bend in the pad
+

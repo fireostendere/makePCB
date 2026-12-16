@@ -121,7 +121,7 @@ def test_the_data_sheet_thermal_vias_are_left_to_the_land_pattern_gate(tmp_path:
 # ------------------------------------------------------------------------- PCB-THERMAL
 
 
-def thermal_board(tmp_path: Path, *, foreign: bool = False, bottom_gnd: bool = True) -> Path:
+def thermal_board(tmp_path: Path, *, foreign: bool = False, bottom_gnd: bool = True, bare: bool = True) -> Path:
     """U1 on the top side with the data sheet's two vias, GND poured on the layers asked for."""
     pcb = Pcb()
     pcb.comp("U1", "Qfn", AT, {9: "GND"}, angle=ANGLE, side="Top")
@@ -132,6 +132,10 @@ def thermal_board(tmp_path: Path, *, foreign: bool = False, bottom_gnd: bool = T
         pcb.pour(1)
     if foreign:  # a signal crossing under the thermal pad on the bottom layer
         pcb.trace("SIG", [(8, 9.2), (12, 9.2, 1, 0.2)])
+    if bare:     # the far side's copper under the pad is open in the solder mask
+        x, y = AT
+        pcb.shapes.append(f'<Shape Id="90" Type="Rectangle" Layer="Bottom Mask" LineWidth="0"><Points>'
+                          f'<Point X="{x - 2}" Y="{y - 2}"/><Point X="{x + 2}" Y="{y + 2}"/></Points></Shape>')
     return pcb.write(tmp_path)
 
 
@@ -143,6 +147,11 @@ def test_a_thermal_pad_with_its_net_on_every_layer_passes(tmp_path: Path) -> Non
     gate = thermal(thermal_board(tmp_path), rules(tmp_path, QFN_LAND))
     assert gate.status == "PASS", text(gate)
     assert gate.numbers["thermal_pads"] == 1
+
+
+def test_solder_mask_over_the_far_side_of_a_thermal_pad_fails(tmp_path: Path) -> None:
+    gate = thermal(thermal_board(tmp_path, bare=False), rules(tmp_path, QFN_LAND))
+    assert gate.status == "FAIL" and "no mask opening over 2 of its 2 via(s)" in text(gate)
 
 
 def test_a_signal_under_the_thermal_pad_fails(tmp_path: Path) -> None:
@@ -195,3 +204,33 @@ def test_a_via_in_a_test_point_fails_the_via_in_pad_gate(tmp_path: Path) -> None
     assert [(f.objects[0], f.message) for f in gate.findings] == [
         ("TP1 pad TP", "via in a test point: the probe lands on its hole")]
     assert gate.numbers["test_points"] == 2
+
+
+# ------------------------------------------------------------------------- PCB-DECOUPLING
+
+
+def decoupling_board(tmp_path: Path, cap_x: float, via: bool) -> Path:
+    """U1 with +5V on pad 1 (left edge at x 8.05); C1 between GND (pad 1) and +5V (pad 2) to its left."""
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"})
+    pcb.comp("C1", "Chip", (cap_x, 10.25), {1: "GND", 2: "+5V"})
+    if via:
+        pcb.via("GND", (cap_x - 1.0, 11.6))
+    return pcb.write(tmp_path)
+
+
+def decoupling(path: Path) -> GateResult:
+    return next(g for g in run_gates(path) if g.id == "PCB-DECOUPLING")
+
+
+def test_a_supply_capacitor_at_its_pin_with_a_ground_via_passes(tmp_path: Path) -> None:
+    gate = decoupling(decoupling_board(tmp_path, 6.0, via=True))     # +5V pad 0.55 mm from U1 pad 1
+    assert gate.status == "PASS", text(gate)
+    assert gate.numbers["capacitors"] == 1
+
+
+def test_a_supply_capacitor_far_from_its_pin_or_without_a_ground_via_fails(tmp_path: Path) -> None:
+    gate = decoupling(decoupling_board(tmp_path, 3.0, via=False))    # 3.55 mm, and no via at all
+    assert gate.status == "FAIL"
+    assert "+5V pad 3.55 mm from the nearest pin it can serve (U1 pad 1)" in text(gate)
+    assert "no ground via within 1 mm of the ground pad" in text(gate)

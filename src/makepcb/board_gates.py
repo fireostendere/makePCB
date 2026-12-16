@@ -687,6 +687,9 @@ def stale_fill(board: Board) -> dict[str, int]:
     return stale
 
 
+SOLID_JOINT_PARTS = re.compile(r"(C|D)\d")     # capacitors and diodes by RefDes
+
+
 def pour(layout: Layout, stale: dict[str, int] | None = None) -> GateResult:
     """`stale`: stale_fill of the board as saved, when the gates judge copper computed here."""
     board = layout.board
@@ -710,6 +713,17 @@ def pour(layout: Layout, stale: dict[str, int] | None = None) -> GateResult:
                 gate.add(Finding(board.layer_name(layer), (item.net or "",),
                                  f"through-hole pads join the pour '{item.spoke or 'unset'}', "
                                  "not by thermal spokes", measured=float(holes)))
+            # a spoke is a neck in the path of the current a capacitor or a protection part is there to carry
+            # (owner, 2026-12-16, on a TVS diode: "отгорит дорожка к защите"; on a capacitor: "не надо добавлять
+            # сопротивление конденсатору")
+            necked = sorted({pad.owner for pad in board.pads if pad.net == item.net and not pad.via
+                             and not pad.through and pad.on(layer) and SOLID_JOINT_PARTS.match(pad.owner)
+                             and point_in_polygon(pad.at, item.outline)})
+            if necked and "spoke" in item.smd_spoke.casefold():
+                gate.add(Finding(board.layer_name(layer), (item.net or "",),
+                                 f"{len(necked)} capacitor(s) and diode(s) ({', '.join(necked[:5])}"
+                                 f"{', ...' if len(necked) > 5 else ''}) join the pour by spokes "
+                                 f"('{item.smd_spoke}'): join surface-mount pads solid", measured=float(len(necked))))
     if stale is None:
         stale = stale_fill(board)
     for where, count in sorted(stale.items()):
@@ -1972,6 +1986,18 @@ def thermal(board: Board, rules: Path | None) -> GateResult:
                     continue
                 gate.add(Finding(lname, objects + (v.label,), f"the via stitches no {pad.net} "
                                  "copper on this layer", v.at))
+        # the heat leaves through the far side's copper: bare under the pad, not under solder mask (owner,
+        # 2026-12-16: "что бы там была открытая медь всегда")
+        if pad.layers and len(board.layers) > 1:
+            far = board.layers[-1] if board.layers[0] in pad.layers else board.layers[0]
+            through = [v for v in board.pads if v.via and v.drilled and v.net == pad.net
+                       and x0 < v.at[0] < x1 and y0 < v.at[1] < y1]
+            masked = [v for v in through if not any(on == far and point_in_polygon(v.at, area.points)
+                                                    for on, area in board.mask_openings)]
+            if masked:
+                gate.add(Finding(board.layer_name(far), objects, f"solder mask covers the copper under the thermal "
+                                 f"pad: no mask opening over {len(masked)} of its {len(through)} via(s)", pad.at,
+                                 float(len(masked)), 0.0))
     gate.limits.update(margin_mm=THERMAL_MARGIN_MM)
     gate.numbers.update(thermal_pads=len(pads), pour_fill=_fill_used(board))
     return gate.close()
@@ -3291,6 +3317,90 @@ def jogs(layout: Layout) -> GateResult:
 # --------------------------------------------------------------------------- PCB-REFDES
 
 
+DECOUPLING_MM = 2.0        # a surface-mount capacitor's supply pad to the pin it serves (RAG "pcb-layout": "Decoupling
+                           # caps within 2 mm of IC power pins. Via to ground within 1 mm of cap ground pad.")
+BULK_DECOUPLING_MM = 25.0  # a through-hole (electrolytic) one (RAG "adc-dac": "10-100uF electrolytic within 25mm")
+DECOUPLING_VIA_MM = 1.0    # its ground pad to a ground via or ground through-hole pad
+SUPPLY_NET = re.compile(r"^\+|^(VCC|VDD|VBUS|VIN|VBAT|AVDD|DVDD)", re.I)
+
+
+def decoupling(board: Board, rules: Path | None = None) -> GateResult:
+    """Every capacitor between a supply net and ground (RefDes C, two pads) stands at a pin it serves: its supply pad
+    within DECOUPLING_MM (a through-hole one BULK_DECOUPLING_MM) of a pad of the same net of a part with three pads or
+    more (an IC, a transistor, a connector), and a ground via within DECOUPLING_VIA_MM of its ground pad. A supply net
+    is one the rules file gives a current, or one named so (+..., VCC, VDD, VBUS, VIN, VBAT). The owner, 2026-12-16,
+    on a 10 uF input capacitor 4.4 mm from its USB power switch on a 0.2 mm trace: "все вот такие конденсаторы хуй
+    знает где"."""
+    gate = GateResult("PCB-DECOUPLING", "supply capacitors stand at the pins they serve, with a ground via at hand",
+                      limits={"smd_mm": DECOUPLING_MM, "through_hole_mm": BULK_DECOUPLING_MM,
+                              "ground_via_mm": DECOUPLING_VIA_MM})
+    named = list((_rules_data(rules).get("nets") or {}).keys())
+    supply = lambda net: bool(SUPPLY_NET.match(net)) or any(fnmatch.fnmatchcase(net, n) for n in named)  # noqa: E731
+    parts: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if pad.owner and not pad.via:
+            parts[pad.owner].append(pad)
+    grounds = [p for p in board.pads if is_ground(p.net) and ((p.via and p.drilled) or (p.through and not p.via))]
+    judged = 0
+    for ref, pads in sorted(parts.items()):
+        if not re.fullmatch(r"C\d+", ref) or len(pads) != 2:
+            continue
+        gnd = [p for p in pads if is_ground(p.net)]
+        hot = [p for p in pads if p.net and not is_ground(p.net)]
+        if len(gnd) != 1 or len(hot) != 1 or not supply(hot[0].net):
+            continue
+        pins = [q for owner, qs in parts.items() if owner != ref and len(qs) >= 3 for q in qs if q.net == hot[0].net]
+        if not pins:
+            continue
+        judged += 1
+        limit = BULK_DECOUPLING_MM if hot[0].through else DECOUPLING_MM
+        gap, pin = min(((distance(hot[0].shape, q.shape), q) for q in pins), key=lambda found: found[0])
+        where = board.layer_name(next(iter(hot[0].layers))) if hot[0].layers else "board"
+        if gap > limit:
+            gate.add(Finding(where, (ref, hot[0].net, pin.label), f"{hot[0].net} pad {gap:.2f} mm from the nearest pin it "
+                             f"can serve ({pin.label}): put the capacitor at that pin", hot[0].at, gap, limit))
+        if not gnd[0].through:
+            via = min((distance(gnd[0].shape, q.shape) for q in grounds if q is not gnd[0]), default=math.inf)
+            if via > DECOUPLING_VIA_MM:
+                gate.add(Finding(where, (ref, gnd[0].net or "GND"), f"no ground via within {DECOUPLING_VIA_MM:g} mm of "
+                                 f"the ground pad (nearest {via:.2f} mm)", gnd[0].at, via, DECOUPLING_VIA_MM))
+    gate.numbers.update(capacitors=judged)
+    return gate.close()
+
+
+COURTYARD_MM = 0.25      # IPC-7351's courtyard excess round a land pattern, nominal density (as placement.COURTYARD)
+
+
+def spacing(board: Board) -> GateResult:
+    """Two parts on one side whose courtyards overlap (each the box round the part's pads grown by COURTYARD_MM)
+    stand closer than a placer leaves them: a remark, with the gap between their nearest pads; a decoupling
+    capacitor is put against its pin on purpose, and whether a pair is one of those is not in the file."""
+    gate = GateResult("PCB-SPACING", "parts keep their courtyards apart", limits={"courtyard_mm": COURTYARD_MM})
+    parts: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if pad.owner and not pad.via:
+            parts[pad.owner].append(pad)
+    yards = {}
+    for ref, pads in parts.items():
+        x0, y0, x1, y1 = box_of([q for p in pads for q in (p.shape.box[:2], p.shape.box[2:])])
+        side = set(board.layers) if any(p.layers is None for p in pads) else {k for p in pads for k in p.layers or ()}
+        yards[ref] = ((x0 - COURTYARD_MM, y0 - COURTYARD_MM, x1 + COURTYARD_MM, y1 + COURTYARD_MM), side)
+    refs = sorted(yards)
+    for i, a in enumerate(refs):
+        (ax0, ay0, ax1, ay1), a_side = yards[a]
+        for c in refs[i + 1:]:
+            (cx0, cy0, cx1, cy1), c_side = yards[c]
+            if not a_side & c_side or min(ax1, cx1) - max(ax0, cx0) <= 1e-6 or min(ay1, cy1) - max(ay0, cy0) <= 1e-6:
+                continue
+            gap, p, _q = min(((distance(p.shape, q.shape), p, q) for p in parts[a] for q in parts[c]),
+                             key=lambda found: found[0])
+            gate.add(Finding(board.layer_name(min(a_side & c_side)), (a, c),
+                             f"courtyards overlap (a remark): pads {gap:.2f} mm apart", p.at, gap, 2 * COURTYARD_MM))
+    gate.blocks = False
+    gate.numbers.update(parts=len(refs))
+    return gate.close()
+
+
 def refdes(board: Board) -> GateResult:
     """Every part with pads shows its RefDes on the silk of its side (not only on the assembly
     layer, whose text prints over the pads in a review PDF), placed in the file, readable (as
@@ -3527,5 +3637,5 @@ def run_board_gates(
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
-            jogs(layout), refdes(board), pair_fanout(layout),
+            jogs(layout), refdes(board), pair_fanout(layout), spacing(board), decoupling(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

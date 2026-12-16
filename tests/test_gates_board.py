@@ -38,7 +38,7 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
         "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
-        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-NETLIST",
+        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-SPACING", "PCB-DECOUPLING", "PCB-NETLIST",
         "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
@@ -540,6 +540,33 @@ def test_an_unpoured_or_solid_pour_fails_the_pour_gate(tmp_path: Path, options, 
     result = gate(path, "PCB-POUR")
     assert sorted(f.where for f in result.findings) == ["Bottom", "Top"]
     assert said in messages(result)
+
+
+def test_a_capacitor_joined_to_its_pour_by_spokes_fails_solid_passes(tmp_path: Path) -> None:
+    for attrs, status in (("", "FAIL"), ('SMD_Separate="Y" SMD_Spoke="Direct"', "PASS")):
+        pcb = base_board()
+        pcb.comp("C1", "Chip", (8, 15), {1: "+5V", 2: "GND"})
+        pcb.pours.clear()
+        pcb.pour(0, attrs=attrs)
+        pcb.pour(1, attrs=attrs)
+        result = gate(pcb.write(tmp_path), "PCB-POUR")
+        assert result.status == status, messages(result)
+    assert "1 capacitor(s) and diode(s) (C1) join the pour by spokes" in messages(gate(pcb_spokes(tmp_path), "PCB-POUR"))
+
+
+def pcb_spokes(tmp_path: Path) -> Path:
+    pcb = base_board()
+    pcb.comp("C1", "Chip", (8, 15), {1: "+5V", 2: "GND"})
+    return pcb.write(tmp_path)
+
+
+def test_parts_whose_courtyards_overlap_are_a_remark(tmp_path: Path) -> None:
+    assert gate(base_board().write(tmp_path), "PCB-SPACING").status == "PASS"
+    pcb = base_board()
+    pcb.comp("R3", "Chip", (8, 11.3), {1: "+5V", 2: "SIG"})      # 0.3 mm under R1's pads
+    result = gate(pcb.write(tmp_path), "PCB-SPACING")
+    assert result.status == "REMARK" and [f.objects for f in result.findings] == [("R1", "R3")]
+    assert "pads 0.30 mm apart" in messages(result)
 
 
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:

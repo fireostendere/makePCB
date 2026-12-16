@@ -134,6 +134,11 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   2.2-2.5 mm per line), alike to 0.1 mm, with one 45 degree jog per side and no sharper turn (TI
   SPRAAR7J 3.3, 3.10, 3.11, 3.13: choose parts that allow flow-through routing). No T-stub past the
   part: it would bypass the protection. PCB-PAIRFANOUT.
+- **A supply capacitor stands at the pin it serves**: its supply pad within 2 mm of that pin (an
+  electrolytic within 25 mm), and a ground via within 1 mm of its ground pad, so the loop pin -
+  capacitor - ground is short. A 10 uF input capacitor 4.4 mm from its power switch on a 0.2 mm
+  trace does nothing at the switch (owner, 2026-12-16). Sources: RAG `pcb-layout`, `adc-dac`.
+  PCB-DECOUPLING.
 - **Every RefDes is on the silk of its side**, readable and clear of pads; a RefDes kept only on the
   assembly layer prints over the pads. PCB-REFDES.
 - **Stitching vias and traces stand wholly inside their pour or wholly outside it; nothing bites the
