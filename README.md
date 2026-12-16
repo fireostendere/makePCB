@@ -23,6 +23,10 @@ before/after rows. Individual rows may worsen; inspect the trade-off. Neither pl
 repeats automatically. These counts are diagnostics, **not approval**. No handoff
 document, native evidence or full audit is needed to iterate.
 
+Use `--verbose` for local/full search counts and `--power-first` to reserve supply routes.
+[Bounded routing and staged board edits](docs/ROUTER.md) covers retry limits,
+fine-pitch escape warnings and rerunning only the open nets.
+
 ### Produce an editable DipTrace candidate
 
 Install [DipTrace MCP](https://github.com/fireostendere/mcp_diptrace) with its
@@ -43,6 +47,41 @@ Board and schematic candidates use a temporary MCP workspace and state directory
 They respect `DIPTRACE_MCP_POLICY`; with `read_only`, CAD refuses edits. The destination
 filesystem must support hard links. Re-export inch/mil designs in mm. Missing patterns or unsupported
 pad shapes stop planning rather than silently routing through a part.
+
+#### Save a large proposal, then apply or resume it
+
+Run the planner **without** `--candidate` so its routing grid is gone before the
+writer starts. Use one private checkpoint directory per plan and one writer at a time:
+
+```sh
+uv run --extra route makepcb-route board.dipxml --box 0,0,20,20 --out route.json
+uv run --extra mcp makepcb-apply board.dipxml --plan route.json --candidate routed.dipxml --checkpoint route-state
+```
+
+After an interruption, repeat **only the second command**. Each batch starts a new
+DipTrace MCP process with the same policy. The default is 32 ordered edits per
+transaction (`--batch-size`) and 300 seconds per process (`--timeout`). For dependent
+edits use e.g. `--batch-ends 12,40,51` to commit edits 1–12, 13–40 and 41–51 together
+in their respective transactions. The last count must cover the whole plan.
+Splitting a plan containing removals or moves requires explicit boundaries. Keep
+rip-up and repair together: every batch must independently pass MCP. A missing run,
+a via still in use or another refusal stops the writer; it never drops or reorders
+edits. Errors use zero-based, end-exclusive ranges and MCP's batch-local index.
+
+Input is a `makepcb.edits.v1` object, not a bare array. New plans include
+`source_sha256`. For older objects supply the **original planning digest** via
+`--source-sha256`; regenerate if it is unknown. The positional board path wins
+over any path in the proposal. Resume binds the original bytes, exact proposal,
+batch boundaries, command and MCP policy/limits. Pin the same MCP install (prefer
+`--diptrace-stdio /absolute/path/to/diptrace-mcp` last); use a fresh directory after
+upgrading, as a command name cannot identify the code behind it.
+
+Only confirmed, re-read batches become checkpoints. Resume checks the latest
+checkpoint digest and compares its copper to a replay from the original. Budget
+disk space for one private XML snapshot per batch; do not share or commit these
+`.partial` files. Only a verified **complete** candidate is published, without
+overwriting another file. This bounds retry work and separates peak memory, not
+total runtime: MCP still validates each edit. Review the result separately.
 
 To run the real stdio round-trip test, set `MAKEPCB_TEST_DIPTRACE_MCP` to that absolute
 executable and run `uv run --extra mcp --extra route pytest -q`. This verifies file

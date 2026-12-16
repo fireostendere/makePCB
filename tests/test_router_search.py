@@ -1,0 +1,159 @@
+"""Synthetic routing regressions. No external CAD or private board required."""
+
+from collections import deque
+import json
+
+import numpy as np
+import pytest
+
+from makepcb import router
+from makepcb.board_gates import run_board_gates
+from makepcb.board_reader import read_board
+from makepcb.cleanup import apply
+from makepcb.router import Policy, Search, route
+from makepcb.synthetic import Pcb
+
+
+BOX = (0.5, 0.5, 19.5, 19.5)
+
+
+def wall(lo=0, hi=20, net="SIG"):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 8), {1: "A", 2: net}, silk=None)
+    pcb.comp("R2", "Chip", (16, 8), {1: net, 2: "B"}, silk=None)
+    pcb.shapes.append('<Shape Id="0" Type="Rectangle" AllLayers="Y" Layer="Route Keepout">'
+                      f'<Points><Point X="9" Y="{lo}"/><Point X="11" Y="{hi}"/></Points></Shape>')
+    return pcb
+
+
+def test_same_failure_is_not_retried_after_refill(tmp_path, monkeypatch):
+    """Neither the patience loop nor a pour check should restart the same failed search."""
+    board = read_board(wall().write(tmp_path))
+    monkeypatch.setattr(router, "astar", lambda *a, **kw: pytest.fail("unbroken barrier was ignored"))
+    for limit in (1, 2):
+        log = []
+        result = route(board, ["SIG"], BOX, log=log.append, rounds=100, patience=40,
+                       search=Search(unchanged_attempts=limit))
+        assert result == ([], ["SIG"])
+        failures = [line for line in log if "FAIL:" in line]
+        assert len(failures) == limit
+        assert "defer unchanged" in failures[-1] and "disconnected=" in failures[-1]
+
+
+def test_changed_geometry_releases_deferred_net_but_max_tries_still_holds(tmp_path):
+    pcb = wall()
+    pcb.comp("R3", "Chip", (2, 4), {1: "C", 2: "OTHER"}, silk=None)
+    pcb.comp("R4", "Chip", (8, 4), {1: "OTHER", 2: "D"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    for cap in (1, 8):
+        log = []
+        routes, left = route(board, ["SIG", "OTHER"], BOX, log=log.append, max_tries=cap)
+        assert left == ["SIG"] and [r.net for r in routes] == ["OTHER"]
+        assert "SIG" in log[0] and "OTHER" in log[1]
+        assert sum("FAIL:" in line for line in log) == (1 if cap == 1 else 2)
+
+
+def test_automatic_supply_can_still_try_distinct_width_and_via_sizes(tmp_path):
+    board = read_board(wall(net="VBUS").write(tmp_path))
+    log = []
+    assert route(board, ["VBUS"], BOX, policy=Policy(width=0.15), log=log.append) == ([], ["VBUS"])
+    assert [line.split("width=")[1].split(",")[0] for line in log if "FAIL:" in line] == ["0.5", "0.25", "0.15"]
+
+
+def test_missing_layer_never_loops_and_does_not_claim_a_connection(tmp_path):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 8), {1: "A", 2: "SIG"}, silk=None)
+    pcb.comp("R2", "Chip", (16, 8), {1: "SIG", 2: "B"}, silk=None, side="Bottom")
+    board = read_board(pcb.write(tmp_path))
+    log = []
+    assert route(board, ["SIG"], BOX, policy=Policy(layers=(0,)), log=log.append) == ([], ["SIG"])
+    assert len(log) == 1 and "allowed layers" in log[0]
+
+
+def test_only_explicit_escalation_can_go_around_long_keepout(tmp_path):
+    board = read_board(wall(4, 12).write(tmp_path))
+    log = []
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3)
+    assert route(board, ["SIG"], BOX, policy=pol, search=Search(escalate=False),
+                 log=log.append) == ([], ["SIG"])
+    assert "local-cut=" in log[-1] and "full=" not in log[-1]
+    routes, left = route(board, ["SIG"], BOX, policy=pol, log=log.append, budget=70_000)
+    assert not left and len(routes) == 1 and "full=1" in log[-1]
+    after = apply(board, [router._edit(r, pol) for r in routes])
+    gates = {g.id: g.status for g in run_board_gates(after, refill=True)}
+    assert all(gates[g] == "PASS" for g in ("PCB-UNROUTED", "PCB-CLEARANCE", "PCB-STUB"))
+
+
+def test_preflight_uses_inner_obstacles_but_allows_same_layer_escape(tmp_path):
+    pcb = Pcb()
+    pcb.layer_names = ["Top", "Inner", "Bottom"]
+    # 0.5 mm pitch; a buried track blocks every local drill, but not our top track.
+    pcb.comp("U1", "Pair", (6, 10), {1: "OTHER", 2: "SIG"}, silk=None)
+    pcb.comp("R1", "Chip", (14, 10), {1: "SIG", 2: "NC"}, silk=None)
+    pcb.trace("BLOCK", [(3, 10), (9, 10, 1, 5.0)])
+    board = read_board(pcb.write(tmp_path))
+    log = []
+    routes, left = route(board, ["SIG"], BOX, policy=Policy(layers=(0, 2)), log=log.append)
+    assert "preflight U1.2: no reachable via" in log[0] and "advisory" in log[0]
+    assert routes and not left and all(not r.vias and set(r.layers) == {0} for r in routes)
+    assert "pads-checked=1" in log[-1]
+
+
+@pytest.mark.parametrize("search", [Search(power_first=True), Search(priority_nets=("VBUS",))])
+def test_priority_power_route_cannot_be_ripped_up_by_ordinary_signal(tmp_path, search):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (3, 10), {1: "A", 2: "SIG"}, silk=None)
+    pcb.comp("R2", "Chip", (17, 10), {1: "SIG", 2: "B"}, silk=None)
+    pcb.comp("P1", "Chip", (9, 5.25), {1: "C", 2: "VBUS"}, silk=None)
+    pcb.comp("P2", "Chip", (9, 14.75), {1: "D", 2: "VBUS"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    log = []
+    routes, left = route(board, ["SIG", "VBUS"], (1, 5, 19, 15), policy=Policy(layers=(0,)),
+                         log=log.append, search=search)
+    assert "VBUS" in log[0] and "ok " in log[0]
+    assert [r.net for r in routes] == ["VBUS"] and left == ["SIG"]
+    assert not any("across VBUS" in line for line in log)
+
+
+def test_cli_local_limits_include_weighted_retry_and_leave_source_alone(tmp_path, capsys):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 8), {1: "A", 2: "SIG"}, silk=None)
+    pcb.comp("R2", "Chip", (16, 8), {1: "SIG", 2: "B"}, silk=None)
+    board = pcb.write(tmp_path)
+    original = board.read_bytes()
+    out = tmp_path / "plan.json"
+    args = [str(board), "--out", str(out), "--box", "0,0,20,20", "--local-only",
+            "--local-budget", "5", "--verbose", "--unchanged-attempts", "1"]
+    assert router.main(args) == 0
+    captured = capsys.readouterr()
+    assert "expanded=10" in captured.err and "budget=2" in captured.err and "full=" not in captured.err
+    assert "left in pieces: ['SIG']" in captured.out and json.loads(out.read_text())["edits"] == []
+    assert board.read_bytes() == original
+    assert router.main([*args, "--local-margin", "nan"]) == 2
+
+
+def test_run_flood_matches_reference_cell_flood():
+    """Differential test: random starts, holes, goals, planes and via masks on small grids."""
+    rng = np.random.default_rng(583)
+    for _ in range(100):
+        free = rng.random((3, 8, 9)) > 0.6
+        free[1] = False
+        via = rng.random((8, 9)) > 0.7
+        starts, goals = [(0, 0, 0), (2, 7, 0)], [(0, 7, 8), (2, 0, 8)]
+        goal = np.zeros_like(free)
+        for cell in goals:
+            goal[cell] = True
+        open_cells = free | goal
+        todo = deque(starts)
+        reached = set(starts)
+        while todo:
+            L, i, j = todo.popleft()
+            neighbours = [(L, i + di, j + dj) for dj, di in router.DIRS]
+            if via[i, j]:
+                neighbours.append((2 - L, i, j))
+            for other, ii, jj in neighbours:
+                cell = other, ii, jj
+                if 0 <= ii < 8 and 0 <= jj < 9 and cell not in reached and open_cells[cell]:
+                    reached.add(cell)
+                    todo.append(cell)
+        assert router._reachable(free, starts, goal, via, [0, 2]) == bool(reached.intersection(goals))
