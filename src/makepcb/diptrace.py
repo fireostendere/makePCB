@@ -39,7 +39,7 @@ def _copper(board: Board) -> tuple[Counter, ...]:
     return segments, vias, pads
 
 
-async def _apply(plan: Plan, work: Path, board: Path, command: list[str]) -> str:
+async def _apply(plan: Plan, work: Path, board: Path, command: list[str], timeout: int = 300) -> str:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -52,7 +52,7 @@ async def _apply(plan: Plan, work: Path, board: Path, command: list[str]) -> str
         await session.initialize()
         result = await session.call_tool("apply_trace_edits", {
             "path": str(board), "edits_path": str(edits), "dry_run": False, "expected_sha256": sha,
-        }, read_timeout_seconds=timedelta(minutes=5))
+        }, read_timeout_seconds=timedelta(seconds=timeout))
     if result.isError:
         raise ValueError("DipTrace MCP rejected edits: " + " ".join(getattr(c, "text", "") for c in result.content))
     data = result.structuredContent or json.loads(result.content[0].text)
@@ -63,7 +63,8 @@ async def _apply(plan: Plan, work: Path, board: Path, command: list[str]) -> str
     return tx["committed_sha256"]
 
 
-def candidate(plan: Plan, destination: Path, command: list[str] | None = None) -> str:
+def candidate(plan: Plan, destination: Path, command: list[str] | None = None,
+              *, timeout: int = 300) -> str:
     """Publish a new XML file only after the committed bytes and geometry match the plan."""
     if destination.exists():
         raise FileExistsError(f"candidate already exists: {destination}")
@@ -77,7 +78,10 @@ def candidate(plan: Plan, destination: Path, command: list[str] | None = None) -
             board = work / "candidate.dipxml"
             board.write_bytes(data)
             try:
-                digest = asyncio.run(_apply(plan, work, board, command or ["diptrace-mcp"]))
+                request = _apply(plan, work, board, command or ["diptrace-mcp"], timeout)
+                digest = asyncio.run(asyncio.wait_for(request, timeout))
+            except TimeoutError as exc:
+                raise ValueError(f"DipTrace MCP timed out after {timeout} seconds") from exc
             except ImportError as exc:
                 raise ValueError("install makepcb[mcp] for --candidate") from exc
             except Exception as exc:

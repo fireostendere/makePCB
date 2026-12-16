@@ -81,7 +81,8 @@ class Plan:
     edits: list[dict[str, Any]]
 
     def document(self) -> dict[str, Any]:
-        return {"schema": SCHEMA, "board": str(self.before.board.path), "edits": self.edits}
+        return {"schema": SCHEMA, "board": str(self.before.board.path),
+                "source_sha256": self.before.board.source_sha256, "edits": self.edits}
 
     def preview(self) -> dict[str, Any]:
         return {"plan": self.document(), "source_sha256": self.before.board.source_sha256,
