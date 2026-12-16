@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from makepcb.synthetic import Pcb, base_board, board_schematic, native_board_run
 
-from makepcb import GateResult, run_gates
+from makepcb import GateResult, board_gates, run_gates
 from makepcb.board_gates import Layout, ipc2221_width_mm, neck_rise_c, unrouted
 from makepcb.board_reader import read_board
 
@@ -689,6 +689,20 @@ def test_a_length_bump_where_the_lines_already_match_fails_the_pair_gate(tmp_pat
 def test_a_length_bump_on_the_stretch_it_matches_passes(tmp_path: Path) -> None:
     result = gate(_lane(20).write(tmp_path), "PCB-DIFFPAIR")
     assert result.status == "PASS", messages(result)
+
+
+ROUND = [(9, 17.5), (10.5, 17.5, 0, 0.25), (11, 18.0, 0, 0.25, "arc"), (11.5, 17.5, 0, 0.25), (13, 17.5, 0, 0.25)]
+
+
+def test_an_arc_in_a_trace_is_measured_along_the_arc(tmp_path: Path) -> None:
+    """A rounded length bump: a half circle of 0.5 mm radius in place of 1 mm of straight run."""
+    path = _pair(ROUND).write(tmp_path)
+    assert gate(path, "PCB-DIFFPAIR").numbers["lengths_mm"] == {"USB_DP / USB_DM": [4.0, round(3 + math.pi / 2, 3)]}
+    assert gate(path, "PCB-ANGLES").status == "PASS"
+    segs = [s for s in read_board(path).segments if s.net == "USB_DM"]
+    assert max(s.shape.box[3] for s in segs) == pytest.approx(18.0 + 0.125, abs=2e-3)     # the copper bulges with the arc
+    (leave, back, added, _seg), = board_gates._bumps(segs)
+    assert (leave, back) == ((10.5, 17.5), (11.5, 17.5)) and added == pytest.approx(math.pi / 2 - 1)
 
 
 def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:

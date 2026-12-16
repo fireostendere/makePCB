@@ -161,8 +161,9 @@ def impedance_policies(board: Board, nets: list[str], rule: dict[str, Any], base
 
 def _wide(base: Policy, width: float) -> Policy:
     """The policy at this width, its via no narrower than the trace: a trace wider than the via it ends on runs past
-    the via's edge (PCB-APPENDIX). Ring 0.15 mm, drill 0.6 mm at most."""
-    pad = max(base.via_pad, round(width + 0.1, 2))
+    the via's edge (PCB-APPENDIX). Ring 0.15 mm, drill 0.6 mm at most: so a pad of 0.9 mm at most, however wide the
+    current asks the trace (a 3.6 mm trunk does not get a 3.7 mm via; it takes several)."""
+    pad = max(base.via_pad, min(0.9, round(width + 0.1, 2)))
     return dataclasses.replace(base, width=width, via_pad=pad,
                                via_drill=max(base.via_drill, min(0.6, round(pad - 0.3, 2))))
 
@@ -210,6 +211,7 @@ class Map:
         value = lambda key, default: _fab_value(spec, key, multi) or default  # noqa: E731
         self.space = max(value("space_mm", 0.1), drc_space(board))
         self.hole_hole = value("via_hole_to_hole_mm", 0.2)
+        self.via_pad_gap = value("via_to_pad_mm", 0.1)   # a via's pad to any pad: the mask web, or what the house asks
         grow = {"via": value("via_hole_to_trace_mm", self.space) - self.space,
                 "pth": value("pth_hole_to_trace_mm", self.space) - self.space,
                 "npth": value("npth_hole_to_trace_mm", self.space) - self.space}
@@ -245,6 +247,11 @@ class Map:
         for s in board.segments:
             if s.layer in self.li:
                 self._add(s.shape, self.nid(s.net), self.li[s.layer])
+        # route keepouts: per layer and cell, the distance to the nearest one (no copper of any net inside)
+        self.keep = np.full((n, self.ny, self.nx), np.inf, np.float32) if board.keepouts else None
+        for on, area in board.keepouts:
+            for L in (everywhere if on is None else [self.li[x] for x in on if x in self.li]):
+                self._field(self.keep[L], area)
 
     def nid(self, net: str | None) -> int:
         if net is None:
@@ -346,7 +353,9 @@ class Map:
 
     def foreign(self, net: str) -> np.ndarray:
         k = self.ids.get(net, -999999)
-        return np.where(self.n1 == k, self.d2, self.d1)
+        d = np.where(self.n1 == k, self.d2, self.d1)
+        # a keepout asks no gap beyond itself: `space` more makes "clear of other copper" mean "wholly outside it"
+        return d if self.keep is None else np.minimum(d, self.keep + self.space)
 
 
 def pair_copper(board: Board) -> list[tuple[Shape, int | None, frozenset[str]]]:
@@ -1165,7 +1174,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         vneed = pol.via_pad / 2 + m.space + MARGIN
         # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
         vfree = np.all(fd >= vneed, axis=0) & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) \
-            & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
+            & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
         if guard is not None:
             vfree &= ~m.vblock
         lane_pen = None
@@ -1215,7 +1224,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 f |= occ
                 vocc = np.any(fd < vneed, axis=0) & np.all(hfd >= vneed, axis=0)
                 vpenalty = vocc * pen
-                vf |= vocc & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
+                vf |= vocc & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
             names = [m.layers[L] for L in allowed]
             tree, tree_pads = _terminal_cells(m, current, groups[0], pad_of, pol.width, names, f)
             goal = np.zeros_like(f)
@@ -1416,7 +1425,7 @@ def fanout(board: Board, box: tuple[float, float, float, float], nets: list[str]
     relaxed = lambda pts: guard is not None and any(  # noqa: E731
         all(b[0] <= x <= b[2] and b[1] <= y <= b[3] for x, y in pts) for b in guard.relax)
     guarded = [g for g in guarded if not relaxed(g[0].points)]
-    web = 0.1
+    web = space.via_pad
     inside = lambda q: box[0] <= q[0] <= box[2] and box[1] <= q[1] <= box[3]  # noqa: E731
     stack = list(board.layers)
     inner = set(stack[1:-1])
@@ -1562,7 +1571,7 @@ def escapes(board: Board, ref: str, *, rules: Path | None = None, policy: Policy
         fd = m.foreign(p.net)
         free = fd >= pol.width / 2 + m.space + MARGIN
         vfree = np.all(fd >= pol.via_pad / 2 + m.space + MARGIN, axis=0) \
-            & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) & (m.pads >= pol.via_pad / 2 + 0.1 + MARGIN)
+            & (m.holes >= pol.via_drill / 2 + m.hole_hole + MARGIN) & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
         if guard is not None:
             free &= ~m.blocked
             vfree &= ~m.vblock_for(p.net)

@@ -276,3 +276,22 @@ def test_a_long_way_over_a_free_board_is_found_when_the_budget_runs_out(tmp_path
     after = _gates(apply(board, [_edit(r, pol) for r in routes]))
     for gate in ("PCB-UNROUTED", "PCB-CLEARANCE", "PCB-ANGLES"):
         assert after[gate][0] == "PASS", (gate, after[gate])
+
+
+def test_a_route_goes_round_a_route_keepout(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 8), {1: "A", 2: "SIG"}, silk=None)     # SIG pad at (5, 8)
+    pcb.comp("R2", "Chip", (16, 8), {1: "SIG", 2: "B"}, silk=None)    # SIG pad at (15, 8)
+    pcb.shapes.append('<Shape Id="0" Type="Rectangle" AllLayers="Y" Layer="Route Keepout">'
+                      '<Points><Point X="9" Y="4"/><Point X="11" Y="12"/></Points></Shape>')
+    board = read_board(pcb.write(tmp_path))
+    assert board.keepouts
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3)
+    routes, left = route(board, ["SIG"], (0.5, 0.5, 19.5, 19.5), policy=pol)
+    assert left == [] and routes
+    after = apply(board, [_edit(r, pol) for r in routes])
+    half = 0.125
+    for s in (s for s in after.segments if s.net == "SIG"):
+        (ax, ay), (bx, by) = s.a, s.b
+        outside = (max(ax, bx) <= 9 - half or min(ax, bx) >= 11 + half or max(ay, by) <= 4 - half or min(ay, by) >= 12 + half)
+        assert outside, (s.a, s.b)

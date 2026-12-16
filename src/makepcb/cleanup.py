@@ -146,6 +146,7 @@ class FabSpace:
                            "npth": value("npth_hole_to_trace_mm", self.space)}
         self.edge = value("copper_to_edge_mm", 0.2)
         self.hole_hole = value("via_hole_to_hole_mm", 0.2)
+        self.via_pad = value("via_to_pad_mm", 0.1)
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
         layers = self.layers = list(board.layers) or sorted({s.layer for s in board.segments})
@@ -172,6 +173,7 @@ class FabSpace:
         for at, r, _k, _n in self.holes:
             self.hole_grid.add((at[0] - r, at[1] - r, at[0] + r, at[1] + r))
         self.edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
+        self.keepouts = [(on, area) for on, area in board.keepouts if near(area.box)]   # no copper of any net inside
 
     def add(self, layer: int, shape: Shape, net: str | None, kind: str) -> None:
         self.items[layer].append((shape, net, kind))
@@ -195,7 +197,7 @@ class FabSpace:
         for layer in self.layers:
             for j in self.grid[layer].near(spot.box, 0.5):
                 shape, _n, kind = self.items[layer][j]
-                if kind in ("smd", "pth") and distance(spot, shape) < 0.1 + MARGIN:
+                if kind in ("smd", "pth") and distance(spot, shape) < self.via_pad + MARGIN:
                     return False
         return True
 
@@ -221,6 +223,8 @@ class FabSpace:
                 continue
             if distance(seg, Shape((at,), r)) < self.hole_trace[kind] + MARGIN:
                 return False
+        if any((on is None or layer in on) and distance(seg, area) < MARGIN for on, area in self.keepouts):
+            return False
         x0, y0, x1, y1 = seg.box
         return all(distance(seg, Shape((a, b))) >= self.edge + MARGIN for a, b in self.edges
                    if not (max(a[0], b[0]) < x0 - 1 or min(a[0], b[0]) > x1 + 1

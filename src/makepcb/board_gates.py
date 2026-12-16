@@ -876,29 +876,39 @@ def _bumps(segs: list[Segment]) -> list[tuple[Point, Point, float, Segment]]:
     within DIFFPAIR_BUMP_RUNS straight runs. Each as (where it leaves, where it is back, the length it adds, a
     segment of it); bumps are taken one after another, so a serpentine counts each of its loops once."""
     runs: list[tuple[float, Segment, Point, Point, float]] = []   # (direction, first segment, from, to, length)
+    curved: list[float] = []      # per run: the length of the arcs between the run before it and it (a rounded bump)
+    arcs = 0.0
     for s in segs:
-        if s.length <= 0.0 or s.arc:
+        if s.length <= 0.0:
+            continue
+        if s.arc:
+            arcs += s.length
             continue
         turn = math.degrees(math.atan2(s.b[1] - s.a[1], s.b[0] - s.a[0])) % 360.0
-        if runs and runs[-1][1].layer == s.layer and min(abs(turn - runs[-1][0]), 360.0 - abs(turn - runs[-1][0])) < 1.0:
+        if (runs and not arcs and runs[-1][1].layer == s.layer
+                and min(abs(turn - runs[-1][0]), 360.0 - abs(turn - runs[-1][0])) < 1.0):
             d, first, a, _b, length = runs[-1]
             runs[-1] = (d, first, a, s.b, length + s.length)
         else:
             runs.append((turn, s, s.a, s.b, s.length))
+            curved.append(arcs)
+        arcs = 0.0
     out: list[tuple[Point, Point, float, Segment]] = []
     k = 0
     while k < len(runs):
         d, first, _a, leave, _ = runs[k]
         ux, uy = math.cos(math.radians(d)), math.sin(math.radians(d))
         found = None
-        for m in range(k + 2, min(len(runs), k + DIFFPAIR_BUMP_RUNS + 1)):
+        for m in range(k + 1, min(len(runs), k + DIFFPAIR_BUMP_RUNS + 1)):
+            if m == k + 1 and not curved[m]:
+                continue        # the next run with no arc before it: a bend, not a way back
             if any(r[1].layer != first.layer for r in runs[k:m + 1]):
                 break
             dm, _s, back, _e, _len = runs[m]
             ahead = (back[0] - leave[0]) * ux + (back[1] - leave[1]) * uy
             if (min(abs(dm - d), 360.0 - abs(dm - d)) < 1.0 and ahead > 0.0
                     and abs((back[0] - leave[0]) * uy - (back[1] - leave[1]) * ux) < LAYER_CHANGE_TOLERANCE_MM):
-                found = m, back, sum(r[4] for r in runs[k + 1:m]) - ahead
+                found = m, back, sum(r[4] for r in runs[k + 1:m]) + sum(curved[k + 1:m + 1]) - ahead
                 break
         if found is None:
             k += 1
@@ -2931,9 +2941,14 @@ def pour_edge(layout: Layout) -> GateResult:
             continue
         on = _poured_copper(fill)
         where = board.layer_name(item.layer)
+        # a via in a land of the pour's net stands in that land's copper, wherever the pour's own edge runs (an
+        # exposed pad the pour joins solid: its thermal vias)
+        lands = [p.shape.box for p in board.pads if not p.via and p.net == item.net and p.on(item.layer)]
         for via in board.pads:
             radius = via.shape.radius
             if not (via.via and via.drilled and via.net == item.net and radius > 0.0):
+                continue
+            if any(x0 <= via.at[0] <= x1 and y0 <= via.at[1] <= y1 for x0, y0, x1, y1 in lands):
                 continue
             directions = [(math.cos(2 * math.pi * k / 48), math.sin(2 * math.pi * k / 48)) for k in range(48)]
             ring = [(via.at[0] + radius * c, via.at[1] + radius * s_) for c, s_ in directions]
@@ -2958,6 +2973,9 @@ def pour_edge(layout: Layout) -> GateResult:
         for seg in board.segments:
             if seg.net != item.net or seg.layer != item.layer or seg.length <= 0.0:
                 continue
+            if all(any(x0 - seg.width <= q[0] <= x1 + seg.width and y0 - seg.width <= q[1] <= y1 + seg.width
+                       for x0, y0, x1, y1 in lands) for q in (seg.a, seg.b)):
+                continue                                   # a link from one land of the net straight to another
             traces_judged += 1
             (ax, ay), (bx, by) = seg.a, seg.b
             ux, uy = (bx - ax) / seg.length, (by - ay) / seg.length

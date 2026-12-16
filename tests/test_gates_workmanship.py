@@ -373,10 +373,13 @@ def _polar_cap(tmp_path: Path) -> Path:
 
 
 def pour_edge(tmp_path: Path, *, via: tuple[float, float] | None = None,
-              trace: list[tuple] | None = None, keepout_layer: int | None = None) -> GateResult:
+              trace: list[tuple] | None = None, keepout_layer: int | None = None,
+              land: tuple[float, float] | None = None) -> GateResult:
     """A GND pour on Top whose copper covers the square (0.9, 0.9)-(10.1, 10.1)."""
     pcb = Pcb()
     pcb.pour(0, fill=FILL, outlines=[(SQUARE, 0)], line_width=0.2)
+    if land:
+        pcb.comp("R1", "Chip", (land[0] - 1.0, land[1]), {1: "SIG", 2: "GND"}, silk=None)   # pad 2 at `land`
     if via:
         pcb.via("GND", via)
     if trace:
@@ -394,6 +397,7 @@ def test_a_via_across_the_edge_of_its_pour_fails_one_inside_or_outside_passes(tm
     assert abs(result.findings[0].measured - 0.2) < 0.01
     assert pour_edge(tmp_path, via=(9.6, 5.0)).status == "PASS"      # 0.2 mm inside
     assert pour_edge(tmp_path, via=(12.0, 5.0)).status == "PASS"     # wholly outside
+    assert pour_edge(tmp_path, via=(10.0, 5.0), land=(10.0, 5.0)).status == "PASS"   # in a land of the pour's net
 
 
 def test_a_trace_along_the_edge_fails_one_leaving_the_pour_passes(tmp_path: Path) -> None:

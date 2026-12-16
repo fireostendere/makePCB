@@ -18,6 +18,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,27 @@ from .text import HEIGHT_MM_PER_PT, block_size, marking_anchor, marking_size, te
 ELLIPSE_SIDES = 24  # a non-round ellipse pad becomes a polygon of this many sides
 MIRROR_ATTRIBUTES = ("Mirror", "Mirrored", "TextMirror", "Flip", "HorzFlip")
 DEFAULT_LINE_MM = 0.127  # a drawn shape without LineWidth
+
+
+ARC_CHORD_DEG = 10.0     # an arc is read as chords of at most this turn: 0.4 % of its radius off the true line
+
+
+def _arc(a: Point, m: Point, b: Point) -> list:
+    """The arc from a through m to b as [its length, a, ..., b]; three points in a line are a straight run."""
+    d = 2.0 * (a[0] * (m[1] - b[1]) + m[0] * (b[1] - a[1]) + b[0] * (a[1] - m[1]))
+    if abs(d) < 1e-9:
+        return [math.dist(a, m) + math.dist(m, b), a, m, b]
+    sq = [p[0] ** 2 + p[1] ** 2 for p in (a, m, b)]
+    cx = (sq[0] * (m[1] - b[1]) + sq[1] * (b[1] - a[1]) + sq[2] * (a[1] - m[1])) / d
+    cy = (sq[0] * (b[0] - m[0]) + sq[1] * (a[0] - b[0]) + sq[2] * (m[0] - a[0])) / d
+    radius = math.dist(a, (cx, cy))
+    start = math.atan2(a[1] - cy, a[0] - cx)
+    turn = 1.0 if d > 0 else -1.0                      # counter-clockwise when a, m, b turn left
+    sweep = ((math.atan2(b[1] - cy, b[0] - cx) - start) * turn) % math.tau
+    steps = max(2, math.ceil(math.degrees(sweep) / ARC_CHORD_DEG))
+    inner = [(cx + radius * math.cos(start + turn * sweep * k / steps),
+              cy + radius * math.sin(start + turn * sweep * k / steps)) for k in range(1, steps)]
+    return [radius * sweep, a, *inner, b]
 
 
 def _f(element: ET.Element, name: str, default: float = 0.0) -> float:
@@ -640,10 +662,20 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                     turns.append(Turn(name, start, trace_id,
                                       previous.get("ViaStyle") not in (None, "-1")))
                 last_layer = copper
+                width = _f(point, "Width") or _f(trace, "Width")
+                if i > 1 and previous.get("Arc") == "Y":
+                    continue                # the end of an arc: laid with its middle point
                 arc = point.get("Arc") == "Y"
                 arcs += arc
-                segments.append(Segment(name, copper, _f(point, "Width") or _f(trace, "Width"),
-                                        start, here, trace_id, arc))
+                if arc and i + 1 < len(pts):
+                    # DipTrace: an Arc="Y" point is the middle of a circular arc from the point before it to
+                    # the one after. Short chords of it, each with its share of the arc's length.
+                    path = _arc(start, here, (_f(pts[i + 1], "X"), _f(pts[i + 1], "Y")))
+                    share = path[0] / (len(path) - 2)
+                    segments.extend(Segment(name, copper, width, a, b, trace_id, True, share)
+                                    for a, b in pairwise(path[1:]))
+                    continue
+                segments.append(Segment(name, copper, width, start, here, trace_id, arc))
             trace_id += 1
     fills = {f.get("Id"): f for f in board.findall("CopperPourFills/Fill")}
     fills.update(_packed_fills(board.findtext("CopperPourFillsZ")))

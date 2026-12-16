@@ -338,13 +338,14 @@ class Pcb:
             f'Y="{at[1]}"><Pads><Pad Id="1" NetId="{self._net(net)}"/></Pads></Component>')
 
     def trace(self, net: str, points: list[tuple[Any, ...]]) -> None:
-        """Points are (x, y) for the first, then (x, y, layer, width[, "via"]): the layer
-        and width of the segment that ends there, and a via on that point."""
+        """Points are (x, y) for the first, then (x, y, layer, width[, "via"][, "arc"]): the layer
+        and width of the segment that ends there, a via on that point; "arc": the point is the
+        middle of an arc from the point before it to the one after."""
         self._net(net)
         body = f'<Point X="{points[0][0]}" Y="{points[0][1]}"/>'
-        for x, y, layer, width, *via in points[1:]:
+        for x, y, layer, width, *more in points[1:]:
             body += (f'<Point X="{x}" Y="{y}" Lay="{layer}" Width="{width}" '
-                     f'ViaStyle="{0 if via else -1}"/>')
+                     f'Arc="{"Y" if "arc" in more else "N"}" ViaStyle="{0 if "via" in more else -1}"/>')
         self.nets[net].append(f"<Trace><Points>{body}</Points></Trace>")
 
     def pour(self, layer: int, *, net: str = "GND", poured: bool = True,
