@@ -23,6 +23,10 @@ before/after rows. Individual rows may worsen; inspect the trade-off. Neither pl
 repeats automatically. These counts are diagnostics, **not approval**. No handoff
 document, native evidence or full audit is needed to iterate.
 
+Use `--verbose` for local/full search counts and `--power-first` to reserve supply routes.
+[Bounded routing and staged board edits](docs/ROUTER.md) covers retry limits,
+fine-pitch escape warnings and rerunning only the open nets.
+
 ### Produce an editable DipTrace candidate
 
 Install [DipTrace MCP](https://github.com/fireostendere/mcp_diptrace) with its

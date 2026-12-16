@@ -52,18 +52,27 @@ def main() -> None:
 
     @server.tool()
     def plan_route(path: str, box: str, nets: list[str] | None = None, width: float | None = None,
-                   rules: str | None = None) -> dict:
+                   rules: str | None = None, priority_nets: list[str] | None = None, power_first: bool = False,
+                   unchanged_attempts: int = 1, max_tries: int = 8, local_margin: float = 2.0,
+                   local_budget: int = 30_000, local_only: bool = False, budget: int = 400_000,
+                   via_reach: float = 1.5) -> dict:
         """Propose new tracks for a DipTrace board XML in x0,y0,x1,y1 mm. Omit nets to find
-        open nets. Returns the edit plan and unfinished nets, never writes or signs off."""
+        open nets. Set local_only for a bounded first pass. Margins and via_reach in mm.
+        Returns the edit plan, unfinished nets and search log, never writes or signs off."""
         try:
-            from .router import plan_route as propose
+            from .router import Search, plan_route as propose
         except ModuleNotFoundError as exc:
             if exc.name != "numpy":
                 raise
             raise ValueError("Install makepcb[route] for routing") from exc
-        plan, requested, left = propose(read_board(Path(path)), parse_box(box), nets=nets,
-                                        width=width, rules=Path(rules) if rules else None)
-        return {**plan.preview(), "nets": requested, "left": left}
+        search = Search(margin_mm=local_margin, local_budget=local_budget, escalate=not local_only,
+                        unchanged_attempts=unchanged_attempts, via_reach_mm=via_reach,
+                        priority_nets=tuple(priority_nets or ()), power_first=power_first)
+        diagnostics: list[str] = []
+        plan, requested, left = propose(read_board(Path(path)), parse_box(box), nets=nets, width=width,
+                                        rules=Path(rules) if rules else None, search=search,
+                                        budget=budget, max_tries=max_tries, log=diagnostics.append)
+        return {**plan.preview(), "nets": requested, "left": left, "diagnostics": diagnostics}
 
     @server.tool()
     def check_routing(tracks: list[dict], nets: list[str], rules: str | None = None,

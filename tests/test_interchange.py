@@ -98,6 +98,11 @@ def test_mcp_client_checks_and_plans(tmp_path):
             assert preview["plan"]["edits"][0]["op"] == "add"
             assert preview["before"]["PCB-UNROUTED"] == ["FAIL", 1]
             assert preview["after"]["PCB-UNROUTED"] == ["PASS", 0]
+            result = await client.call_tool("plan_route", {**args, "local_only": True, "local_budget": 3})
+            assert not result.isError
+            bounded = json.loads(result.content[0].text)
+            assert bounded["left"] == ["SIG"] and bounded["plan"]["edits"] == []
+            assert "expanded=6" in bounded["diagnostics"][-1]
             assert board.read_bytes() == original
             result = await client.call_tool("plan_cleanup", args)
             assert not result.isError
