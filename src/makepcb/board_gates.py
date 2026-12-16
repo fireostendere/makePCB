@@ -2721,6 +2721,9 @@ def sliver(board: Board, rules: Path | None = None) -> GateResult:
                     corners += 1
                     continue
                 width, at = min(group)
+                if any(p.net == item.net and not p.via and p.on(item.layer) and p.shape.box[0] <= at[0] <= p.shape.box[2]
+                       and p.shape.box[1] <= at[1] <= p.shape.box[3] for p in board.pads):
+                    continue                               # on a land of the pour's net: the land is the copper there
                 gate.add(Finding(where, (net, f"island {island}"),
                                  f"needle or neck of poured copper: {line + width:.3f} mm wide over "
                                  f"{span:.2f} mm (the pour's {line:g} mm line round a room of "
@@ -2986,7 +2989,8 @@ def pour_edge(layout: Layout) -> GateResult:
             for k in range(steps + 1):
                 c = (ax + (bx - ax) * k / steps, ay + (by - ay) * k / steps)
                 out = sum(not on((c[0] - uy * r * f, c[1] + ux * r * f)) for f in (-1.0, -0.5, 0.5, 1.0))
-                if on(c) and out:
+                # on a land of the net the land is the copper, whatever the pour draws round it
+                if on(c) and out and not any(x0 <= c[0] <= x1 and y0 <= c[1] <= y1 for x0, y0, x1, y1 in lands):
                     run.append((c, out))
                 else:
                     runs.append(run)

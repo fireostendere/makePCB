@@ -404,6 +404,9 @@ def test_a_trace_along_the_edge_fails_one_leaving_the_pour_passes(tmp_path: Path
     result = pour_edge(tmp_path, trace=["GND", (2.0, 10.05), (8.0, 10.05, 0, 0.25)])
     assert result.status == "FAIL" and "runs 6.00 mm along the edge of its pour" in text(result)
     assert pour_edge(tmp_path, trace=["GND", (5.0, 5.0), (5.0, 14.0, 0, 0.25)]).status == "PASS"
+    short = ["GND", (8.1, 10.05), (8.9, 10.05, 0, 0.25)]
+    assert pour_edge(tmp_path, trace=short).status == "FAIL"
+    assert pour_edge(tmp_path, trace=short, land=(8.5, 10.05)).status == "PASS"     # on a land of the pour's net
 
 
 def test_copper_in_a_keep_out_of_its_layer_fails(tmp_path: Path) -> None:
