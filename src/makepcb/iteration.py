@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -15,9 +16,38 @@ from . import board_gates as gates
 from .board_reader import Board
 from .model import Finding, GateResult
 from .pour_fill import refill
+from .xml_load import read_bytes
 
 SCHEMA = "makepcb.edits.v1"
 Box = tuple[float, float, float, float]
+
+
+def rules_digest(rules: Path | None) -> str | None:
+    """Do not silently fall back to default rules if an explicit input disappeared."""
+    if rules is None:
+        return None
+    data = read_bytes(rules)
+    if not isinstance(json.loads(data.decode("utf-8")), dict):
+        raise ValueError("expected a rules JSON object")
+    return hashlib.sha256(data).hexdigest()
+
+
+def proposal_digest(source: str, policy: str, rules: str | None, edits: list, review: dict | None) -> str:
+    """Integrity check against accidental changes, not a signature or a CAD acceptance."""
+    def canonical(value: Any) -> Any:
+        # MCP hosts using JSON.stringify round-trip 15.0 as 15 (and -0.0 as 0).
+        # Do not round non-integral coordinates or conflate booleans with numbers.
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, (list, tuple)):
+            return [canonical(v) for v in value]
+        if isinstance(value, dict):
+            return {k: canonical(v) for k, v in value.items()}
+        return value
+
+    payload = json.dumps(canonical([source, policy, rules, edits, review]), sort_keys=True, separators=(",", ":"),
+                         allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def parse_box(value: str) -> Box:
@@ -32,8 +62,11 @@ class Snapshot:
     """One board revision. Refill once, sharing results only within this revision."""
     board: Board
     rules: Path | None = None
+    rules_sha256: str | None = field(init=False)
+    _pad_pieces: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.rules_sha256 = rules_digest(self.rules)
         unknown = self.board.stats.get("pad_shapes_as_rectangle", {})
         if unknown:
             raise ValueError(f"cannot plan edits with incomplete pad geometry: {unknown}")
@@ -46,7 +79,14 @@ class Snapshot:
 
     @cached_property
     def connectivity(self) -> GateResult:
-        return gates.unrouted(self.layout, self.rules)
+        return gates.unrouted(self.layout, self.rules, pad_pieces=self._pad_pieces)
+
+    @cached_property
+    def pad_partition(self) -> dict[tuple, int]:
+        """Stable physical pad keys even after newly inserted or deleted vias."""
+        _ = self.connectivity
+        return {(p.net, p.owner, p.number, p.at, p.layers): self._pad_pieces[i]
+                for i, p in enumerate(self.layout.board.pads) if p.net and p.part}
 
     @cached_property
     def _common(self) -> tuple[GateResult, ...]:
@@ -54,12 +94,19 @@ class Snapshot:
                 gates.fab_limits(self.layout, self.rules))
 
     @cached_property
+    def checks(self) -> tuple[GateResult, ...]:
+        layout = self.layout
+        return (*self._common, gates.vias(layout), gates.diffpair(layout), gates.refplane(layout, self.rules),
+                gates.via_in_pad(layout.board, self.rules), gates.thermal(layout.board, self.rules))
+
+    @cached_property
     def blockers(self) -> Counter[tuple[str, Finding]]:
         """Nine cleanup invariants. Keep multiplicity and coordinates, not formatted CLI text."""
-        layout = self.layout
-        checks = (*self._common, gates.vias(layout), gates.diffpair(layout), gates.refplane(layout),
-                  gates.via_in_pad(layout.board, self.rules), gates.thermal(layout.board, self.rules))
-        return Counter((g.id, finding) for g in checks for finding in g.findings)
+        return Counter((g.id, finding) for g in self.checks for finding in g.findings)
+
+    @cached_property
+    def route_checks(self) -> tuple[GateResult, ...]:
+        return (*self.checks, gates.width(self.layout, self.rules), gates.fab(self.layout.board))
 
     @cached_property
     def workmanship(self) -> dict[str, tuple[str, int]]:
@@ -79,10 +126,36 @@ class Plan:
     before: Snapshot
     after: Snapshot
     edits: list[dict[str, Any]]
+    review: dict[str, Any] | None = None
+    _digest: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._digest = self._proposal_digest()
+
+    def _proposal_digest(self) -> str:
+        board = self.before.board
+        return proposal_digest(board.source_sha256, board.routing_policy_sha256,
+                               self.before.rules_sha256, self.edits, self.review)
+
+    def verify_inputs(self) -> None:
+        if self.before.rules_sha256 != rules_digest(self.before.rules):
+            raise ValueError("external rules changed after planning")
+        if self._digest != self._proposal_digest():
+            raise ValueError("proposal changed after planning")
+
+    @property
+    def rejected(self) -> bool:
+        return bool(self.review and self.review["rejected"])
 
     def document(self) -> dict[str, Any]:
-        return {"schema": SCHEMA, "board": str(self.before.board.path),
-                "source_sha256": self.before.board.source_sha256, "edits": self.edits}
+        self.verify_inputs()
+        doc = {"schema": SCHEMA, "board": str(self.before.board.path),
+               "source_sha256": self.before.board.source_sha256, "edits": self.edits,
+               "routing_policy_sha256": self.before.board.routing_policy_sha256,
+               "rules_sha256": self.before.rules_sha256, "proposal_sha256": self._digest}
+        if self.review is not None:
+            doc["review"] = self.review
+        return doc
 
     def preview(self) -> dict[str, Any]:
         return {"plan": self.document(), "source_sha256": self.before.board.source_sha256,
@@ -112,6 +185,10 @@ def emit(plan: Plan, args: argparse.Namespace, description: str) -> None:
     if args.out.exists() and any(p and args.out.samefile(p) for p in (args.rules, getattr(args, "frozen", None))):
         raise ValueError("--out must not overwrite an input")
     plan.write(args.out, description)
+    if plan.rejected:
+        first = plan.review["issues"][0]
+        raise ValueError(f"route rejected; no edits or candidate: {first['gate']} "
+                         f"{', '.join(first['objects'])}: {first['message']}")
     if args.candidate:
         from .diptrace import candidate
         digest = candidate(plan, args.candidate, args.diptrace_stdio)

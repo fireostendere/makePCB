@@ -79,3 +79,53 @@ After applying the signal plan to another new file, rerun only its remaining
 nets with escalation enabled (omit `--local-only`). Use the same rules file in
 every planning step. Earlier tracks stay fixed; newly cut pours can still
 change connectivity. Refill and check the complete board after each stage.
+
+## Check a route before exporting it
+
+`makepcb-route` and the read-only MCP tool `plan_route` check a whole proposal on
+a privately refilled model, not just the selected nets or window. They compare
+the nine cleanup invariants plus the board's own PCB-FAB and the supply-current
+PCB-WIDTH gates. Existing failures do not have to vanish to make progress.
+The planner does not count a shorter list of open nets as proof: **each set of
+component pads previously joined must still be joined**. A cut in another net's
+pour outside the box can therefore reject an apparently successful connection.
+Unchanged NOT_RUN checks are not a success and must still be addressed at sign-off.
+With explicit rules, give a supply its current before routing that supply.
+
+For a rejected attempt, the CLI writes diagnostic JSON, exits nonzero and never
+publishes a candidate. MCP returns a diagnostic plan, not a server error. The
+returned edits are empty, and the actual after-state is the original board.
+Inspect the route proposal's `review` object:
+
+- `box_mm`, `requested` and `left` describe the local task **after** the decision.
+- `before`, `attempted`, `attempted_left` and `attempted_copper` describe the
+  attempted result, even if rejected. The widths are the actual proposed widths,
+  not a claim of measured impedance or a ban on correctly cooled short necks.
+- `rejected`, `issue_count` and `issues` give the decision and up to 20 examples,
+  each with its gate, location and affected objects where available.
+
+The low-level Python `route()` remains a search primitive, not this guard.
+Passing the quick checks does not replace full-board or native CAD review.
+
+### Keep the rules fixed across planning and writing
+
+```sh
+uv run --extra route makepcb-route board.dipxml --box 0,0,100,80 \
+  --nets SIG --rules project.json --out plan.json
+# Check review.rejected, review.left and edits before proceeding.
+uv run --extra mcp makepcb-apply board.dipxml --plan plan.json --rules project.json \
+  --candidate trial.dipxml --checkpoint trial-state
+```
+
+New board plans bind the source, board policy, rule file bytes (or absence),
+ordered edits and review with SHA-256. A missing or changed rules file, even a
+formatting-only edit, requires the original bytes or a new plan. The file may be
+relocated: no rules path supplied by the plan is opened. The direct
+`--candidate` path and `makepcb-apply` also check the readback's stack, class
+assignments, DRC inputs, pair declarations and pour settings. A changed fill or
+a cleared DRC-results flag is not by itself a policy change.
+
+These digests detect accidental edits, not an adversary regenerating the plan.
+Legacy plans do not gain a historical rules hash. Regenerate them when policy
+identity matters. Bare third-party `apply_trace_edits` does **not** enforce the
+makePCB guard; use the makePCB entry points above.

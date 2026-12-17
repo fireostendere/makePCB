@@ -42,13 +42,14 @@ def main() -> None:
 
     @server.tool()
     def plan_cleanup(path: str, box: str | None = None, frozen: str | None = None,
-                     rules: str | None = None) -> dict:
+                     rules: str | None = None, prune_nets: list[str] | None = None) -> dict:
         """Propose trace edits for a DipTrace board XML, optionally inside x0,y0,x1,y1 mm.
+        Use prune_nets for a removal-only pass on explicitly selected ordinary signals.
         Frozen board copper stays fixed. Returns edits and counts, never writes or signs off."""
         from .cleanup import plan_cleanup as propose
         return propose(read_board(Path(path)), box=parse_box(box) if box else None,
                        frozen=read_board(Path(frozen)) if frozen else None,
-                       rules=Path(rules) if rules else None).preview()
+                       rules=Path(rules) if rules else None, prune_nets=prune_nets).preview()
 
     @server.tool()
     def plan_route(path: str, box: str, nets: list[str] | None = None, width: float | None = None,
@@ -73,6 +74,21 @@ def main() -> None:
                                         rules=Path(rules) if rules else None, search=search,
                                         budget=budget, max_tries=max_tries, log=diagnostics.append)
         return {**plan.preview(), "nets": requested, "left": left, "diagnostics": diagnostics}
+
+    @server.tool()
+    def inspect_impact(before: str, after: str, before_rules: str | None = None,
+                       after_rules: str | None = None, connectivity: bool = False,
+                       parity: bool = False) -> dict:
+        """Compare saved DipTrace boards for local review. Returns affected nets, layers,
+        pours and reasons to run full checks. Never writes, routes, runs DRC or signs off."""
+        from .impact import check_connectivity, impact
+        if bool(before_rules) != bool(after_rules):
+            raise ValueError("supply both before and after rules, or neither")
+        r0, r1 = Path(before_rules) if before_rules else None, Path(after_rules) if after_rules else None
+        result = impact(Path(before), Path(after), before_rules=r0, after_rules=r1)
+        if connectivity or parity:
+            result.report["connectivity"] = check_connectivity(result, r0, r1, parity=parity)
+        return result.report
 
     @server.tool()
     def check_routing(tracks: list[dict], nets: list[str], rules: str | None = None,

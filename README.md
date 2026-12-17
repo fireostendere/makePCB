@@ -27,6 +27,12 @@ Use `--verbose` for local/full search counts and `--power-first` to reserve supp
 [Bounded routing and staged board edits](docs/ROUTER.md) covers retry limits,
 fine-pitch escape warnings and rerunning only the open nets.
 
+[Inspect the scope of a board edit](docs/IMPACT.md) with `makepcb-impact` before
+rerouting. The report can compare pad connectivity and create a cropped copper overlay.
+For a constrained change, see [single-lane pair repair](docs/PAIR_REPAIRS.md),
+[layer corridors and via windows](docs/ROUTE_GUIDES.md), and
+[opt-in redundant copper removal](docs/PRUNE.md).
+
 ### Produce an editable DipTrace candidate
 
 Install [DipTrace MCP](https://github.com/fireostendere/mcp_diptrace) with its
@@ -68,8 +74,10 @@ rip-up and repair together: every batch must independently pass MCP. A missing r
 a via still in use or another refusal stops the writer; it never drops or reorders
 edits. Errors use zero-based, end-exclusive ranges and MCP's batch-local index.
 
-Input is a `makepcb.edits.v1` object, not a bare array. New plans include
-`source_sha256`. For older objects supply the **original planning digest** via
+Input is a `makepcb.edits.v1` object, not a bare array. For plans made with
+`--rules project.json`, pass the same file to `makepcb-apply`, including retries.
+New plans pin the source, routing policy, external rules, edits and review by SHA-256.
+For older objects without `source_sha256` supply the **original planning digest** via
 `--source-sha256`; regenerate if it is unknown. The positional board path wins
 over any path in the proposal. Resume binds the original bytes, exact proposal,
 batch boundaries, command and MCP policy/limits. Pin the same MCP install (prefer
@@ -88,11 +96,12 @@ executable and run `uv run --extra mcp --extra route pytest -q`. This verifies f
 editing, not native refill, DRC or production acceptance.
 
 For an MCP host, start `uv run --extra mcp --extra route makepcb-mcp`. Call
-`plan_cleanup(path, box?, frozen?, rules?)` or `plan_route(path, box, nets?, width?, rules?)`.
+`plan_cleanup(path, box?, frozen?, rules?, prune_nets?)` or `plan_route(path, box, nets?, width?, rules?)`.
 Use a string like `"0,0,20,20"` for the box. Both return the proposal under `plan`,
-the source SHA-256 and the counts. Neither tool writes files. For DipTrace MCP with the `geometry` extra and
-`apply_trace_edits`, save just `plan` as JSON inside its workspace. Preview it against a
-copy using `edits_path`, `path`, `expected_sha256=source_sha256` and `dry_run=true`.
+the source SHA-256 and the counts. Neither tool writes files. Check `plan.review.rejected`
+on routing proposals. Save the complete, nonempty `plan` object as JSON and use
+`makepcb-apply` as above. Calling DipTrace MCP's `apply_trace_edits` directly is a
+lower-level adapter operation: it does not enforce makePCB's policy or proposal hashes.
 If rejected, no subset is applied. After applying to a copy, reopen that XML and review
 the result. A file transaction is **not** native DipTrace DRC or manufacturing sign-off.
 

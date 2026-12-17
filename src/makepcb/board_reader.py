@@ -12,6 +12,8 @@ A marking offset is in board axes, it does not turn with the component.
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import math
 import xml.etree.ElementTree as ET
 import zlib
@@ -307,6 +309,9 @@ class Board:
 
     # Planes participate in DRC, connectivity and via clearance but are not trace targets.
     plane_layers: frozenset[int] = frozenset()
+    # The XML can carry stricter limits than the reader's normalized aggregate
+    # (e.g. several classes with the same maximum but different assignments).
+    routing_policy_sha256: str = ""
 
     def layer_name(self, layer: int) -> str:
         return self.layer_names.get(layer) or f"layer {layer}"
@@ -480,6 +485,26 @@ def _text(element: ET.Element, layer: str, owner: str, place: Any, default_pt: f
     return BoardText(layer, owner, " / ".join(lines), Shape(tuple(place(p) for p in corners),
                      filled=True), HEIGHT_MM_PER_PT * points if points else None,
                      angle + extra_angle, _mirrored(element), True)
+
+
+def _routing_policy(board: ET.Element) -> str:
+    """Keep class membership, actual settings and stack order through a CAD round trip.
+
+    DRC results and calculated pour fills are invalidated by legitimate trace edits.
+    Hash the inputs, not those outputs, XML indentation or attribute order.
+    """
+    def settings(node: ET.Element) -> tuple:
+        attrs = sorted((k, v) for k, v in node.attrib.items() if k not in {"RegionsDone", "Selected"})
+        return (node.tag, attrs, (node.text or "").strip(),
+                [settings(child) for child in node if child.tag != "DRCDone"])
+
+    blocks = [settings(node) for tag in ("BoardOutline", "CopperLayers", "LayerStackName", "LayerStackItems",
+                                         "NetClasses", "ClassToClass", "DRC", "DifferentialPairs", "CopperPours",
+                                         "MainLengthRule", "Settings/Routing", "Settings/JumperLayer", "Settings/StackLength")
+              for node in board.findall(tag)]
+    assignments = [(net.get("Id"), net.findtext("Name"), net.get("NetClass"), net.get("Locked"))
+                   for net in board.findall("Nets/Net")]
+    return hashlib.sha256(json.dumps([blocks, assignments], separators=(",", ":")).encode()).hexdigest()
 
 
 def read_board(path: Path, *, export: Export | None = None) -> Board:
@@ -784,7 +809,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         silk_clearance=_f(drc, "SilkClearance") if drc is not None and drc.get("SilkClearance")
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
-        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints, mask_openings=mask_openings,
+        sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints,
+        mask_openings=mask_openings, routing_policy_sha256=_routing_policy(board),
     )
 
 

@@ -68,6 +68,9 @@ def candidate(plan: Plan, destination: Path, command: list[str] | None = None,
     """Publish a new XML file only after the committed bytes and geometry match the plan."""
     if destination.exists():
         raise FileExistsError(f"candidate already exists: {destination}")
+    if plan.rejected:
+        raise ValueError("cannot apply a rejected proposal")
+    plan.verify_inputs()
     source = plan.before.board
     data = read_bytes(source.path)
     if hashlib.sha256(data).hexdigest() != source.source_sha256:
@@ -89,8 +92,12 @@ def candidate(plan: Plan, destination: Path, command: list[str] | None = None,
                     exc = exc.exceptions[0]
                 raise ValueError(f"DipTrace MCP: {exc}") from exc
             data = read_bytes(board)
-            if digest != hashlib.sha256(data).hexdigest() or _copper(read_board(board)) != _copper(plan.after.board):
+            saved = read_board(board)
+            if digest != hashlib.sha256(data).hexdigest() or _copper(saved) != _copper(plan.after.board):
                 raise ValueError("DipTrace readback differs from the committed plan")
+            if saved.routing_policy_sha256 != source.routing_policy_sha256:
+                raise ValueError("DipTrace readback changed the board routing policy")
+    plan.verify_inputs()
     # Link the complete file into place atomically without replacing a race winner.
     with TemporaryDirectory(prefix=".makepcb-", dir=destination.parent) as folder:
         complete = Path(folder) / "candidate.dipxml"

@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from . import diptrace
 from .board_reader import Board, read_board
 from .cleanup import apply
-from .iteration import SCHEMA, Plan, Snapshot
+from .iteration import SCHEMA, Plan, Snapshot, proposal_digest, rules_digest
 from .xml_load import read_bytes
 
 MAX_PLAN_BYTES = 8 * 1024 * 1024  # DipTrace MCP apply_trace_edits limit
@@ -57,14 +57,15 @@ def _model(board: Board, edits: list[dict], offset: int) -> Board:
 
 def apply_saved(source: Path, plan: Path, destination: Path, checkpoint: Path, *,
                 batch_size: int = 32, batch_ends: list[int] | None = None, timeout: int = 300,
-                source_sha256: str | None = None, command: list[str] | None = None) -> str:
+                source_sha256: str | None = None, command: list[str] | None = None,
+                rules: Path | None = None) -> str:
     """Commit ordered batches on copies. Only the full verified result can become a candidate."""
     if timeout < 1 or timeout > 86400 or command == []:
         raise ValueError("use a timeout in 1..86400 seconds and a nonempty MCP command")
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"candidate already exists: {destination}")
     if checkpoint.is_symlink() or any(path.resolve().is_relative_to(checkpoint.resolve())
-                                      for path in (source, plan, destination)):
+                                      for path in (source, plan, destination, rules) if path is not None):
         raise ValueError("keep source, plan and candidate outside the dedicated checkpoint directory")
 
     raw = read_bytes(plan, MAX_PLAN_BYTES)
@@ -81,6 +82,17 @@ def apply_saved(source: Path, plan: Path, destination: Path, checkpoint: Path, *
         raise ValueError("legacy proposal: supply the original --source-sha256 from planning")
     if doc.get("source_sha256", sha) != sha or source_sha256 not in (None, sha):
         raise ValueError("the source board changed after planning")
+    policy = board.routing_policy_sha256
+    rules_hash = rules_digest(rules)
+    if doc.get("rules_sha256") != rules_hash:
+        raise ValueError("external rules changed after planning; use --rules with the original file")
+    if any(key in doc for key in ("rules_sha256", "routing_policy_sha256", "proposal_sha256", "review")):
+        review = doc.get("review")
+        if (doc.get("routing_policy_sha256") != policy or "rules_sha256" not in doc
+                or doc.get("proposal_sha256") != proposal_digest(sha, policy, rules_hash, edits, review)):
+            raise ValueError("proposal changed after planning; regenerate the plan")
+        if review is not None and (not isinstance(review, dict) or review.get("rejected") is not False):
+            raise ValueError("cannot apply a rejected proposal")
 
     plan_hash = _sha(raw)
     identity = ["makepcb.apply.v1", sha, plan_hash, ends, command, diptrace.private_environment(Path("."))]
@@ -92,7 +104,7 @@ def apply_saved(source: Path, plan: Path, destination: Path, checkpoint: Path, *
         expected = _model(expected, edits[:start], 0)
         board = read_board(previous)
         if (previous.name != f"{start:05d}-{job}-{board.source_sha256}.partial"
-                or diptrace._copper(board) != diptrace._copper(expected)):
+                or board.routing_policy_sha256 != policy or diptrace._copper(board) != diptrace._copper(expected)):
             raise ValueError("checkpoint readback does not match the verified prefix")
         current = Snapshot(board)
         print(f"Resuming after {start}/{len(edits)} verified edits", flush=True)
@@ -118,8 +130,9 @@ def apply_saved(source: Path, plan: Path, destination: Path, checkpoint: Path, *
         print(f"Verified {end}/{len(edits)} edits: {digest}", flush=True)
         start = end
 
-    if _sha(read_bytes(source)) != sha or _sha(read_bytes(plan, MAX_PLAN_BYTES)) != plan_hash:
-        raise ValueError("source board or plan changed during apply")
+    if (_sha(read_bytes(source)) != sha or _sha(read_bytes(plan, MAX_PLAN_BYTES)) != plan_hash
+            or rules_digest(rules) != rules_hash):
+        raise ValueError("source board, plan or rules changed during apply")
     # The no-op path rechecks the verified bytes and atomically links a *copy*, never a checkpoint.
     return diptrace.candidate(Plan(current, current, []), destination)
 
@@ -131,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidate", type=Path, required=True, help="new output XML, never overwritten")
     parser.add_argument("--checkpoint", type=Path, required=True, help="private directory for this run and retries")
     parser.add_argument("--source-sha256", help="original planning hash for legacy proposals only")
+    parser.add_argument("--rules", type=Path, help="the same external rules as at planning, if any")
     batches = parser.add_mutually_exclusive_group()
     batches.add_argument("--batch-size", type=int, default=32, help="edits per transaction (default 32)")
     batches.add_argument("--batch-ends", help="comma-separated cumulative counts for dependency-safe boundaries")
@@ -141,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         ends = None if args.batch_ends is None else [int(n) for n in args.batch_ends.split(",")]
         digest = apply_saved(args.source, args.plan, args.candidate, args.checkpoint, batch_size=args.batch_size,
                              batch_ends=ends, timeout=args.timeout, source_sha256=args.source_sha256,
-                             command=args.diptrace_stdio)
+                             command=args.diptrace_stdio, rules=args.rules)
         print(f"Candidate (not acceptance): {args.candidate} SHA-256 {digest}")
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
