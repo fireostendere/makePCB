@@ -9,7 +9,7 @@ import math
 import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -225,12 +225,16 @@ def _islands(layout: Layout, pieces: list[int]) -> dict[str, list[list[Pad]]]:
             for net, found in groups.items()}
 
 
-def unrouted(layout: Layout, rules: Path | None = None) -> GateResult:
+def unrouted(layout: Layout, rules: Path | None = None, *, pad_pieces: list[int] | None = None) -> GateResult:
     board = layout.board
     trusted = frozenset(str(n) for n in _rules_data(rules).get("joined_inside") or [])
     gate = GateResult("PCB-UNROUTED", "every net is joined by copper, no ratlines",
                       limits={"contact_tolerance_mm": CONTACT_TOLERANCE_MM})
     pieces = _pieces(layout, True, trusted)
+    if pad_pieces is not None:
+        # A planner compares the pad partition, not changing lists of example
+        # pins in findings. Share this revision's computed connectivity.
+        pad_pieces[:] = pieces[:len(board.pads)]
     bare, full = _islands(layout, _pieces(layout, False, trusted)), _islands(layout, pieces)
     for name in sorted(trusted - {p.owner for p in board.pads if p.internal >= 0}):
         gate.add(Finding("rules", (name,), "joined_inside names a part without InternalConnection pads"))
@@ -503,8 +507,65 @@ def _carried(layout: Layout, touch: dict[int, set[int]], net: str, feed: _Feed, 
     return carried, narrowest
 
 
-def width(layout: Layout, rules: Path | None) -> GateResult:
+def _straight_runs(lane: list[Segment], stops: frozenset[Point] = frozenset()) -> Iterator[Segment]:
+    """A lane is one net on one layer. Drop redundant collinear vertices before sampling:
+    splitting or reversing a line in the editor must not change the sampling lattice."""
+    ends: dict[Point, list[int]] = defaultdict(list)
+    for i, s in enumerate(lane):
+        ends[s.a].append(i)
+        ends[s.b].append(i)
+    seen: set[int] = set()
+    for i, s in enumerate(lane):
+        if i in seen:
+            continue
+        seen.add(i)
+        if s.arc:
+            yield s
+            continue
+        a, b, trace = s.a, s.b, s.trace
+        for _ in range(2):  # extend both ends; do not skip a bend, junction or width change
+            while b not in stops and len(ends[b]) == 2:
+                j = next((k for k in ends[b] if k not in seen), None)
+                if j is None:
+                    break
+                other = lane[j]
+                c = other.b if b == other.a else other.a
+                if other.arc or other.width != s.width or point_segment_distance(b, a, c) > 1e-9:
+                    break
+                b, trace = c, min(trace, other.trace)
+                seen.add(j)
+            a, b = b, a
+        yield Segment(s.net, s.layer, s.width, min(a, b), max(a, b), trace)
+
+
+def _width_layout(layout: Layout, currents: dict[str, float]) -> Layout:
+    """Keep the length and cooling model independent of cuts in a straight trace.
+
+    The caps of adjacent short segments overlap. In the raw contact graph a load
+    can jump over several such segments, or one wide end can count as two coolers.
+    Leave real junctions and component/via capture points in place. This view is
+    local to the width check; never edit the board or its other gates' geometry.
+    """
+    if not currents:
+        return layout
     board = layout.board
+    lines: dict[tuple[str, int], list[Segment]] = defaultdict(list)
+    others = []
+    for s in board.segments:
+        if s.length > 0 and any(fnmatch.fnmatchcase(s.net, pattern) for pattern in currents):
+            lines[s.net, s.layer].append(s)
+        else:
+            others.append(s)
+    for (net, layer), lane in lines.items():
+        stops = frozenset(p.at for p in board.pads if p.net == net and p.on(layer)
+                          and (not p.via or p.drilled))
+        others.extend(_straight_runs(lane, stops))
+    if len(others) == len(board.segments):
+        return layout
+    return Layout(replace(board, segments=others))
+
+
+def width(layout: Layout, rules: Path | None) -> GateResult:
     gate = GateResult("PCB-WIDTH", "power traces are wide enough for their current",
                       limits={"default_supply_width_mm": DEFAULT_SUPPLY_WIDTH_MM})
     currents: dict[str, float] = {}
@@ -520,10 +581,12 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
             gate.add(Finding("rules", (str(rules),), f"rules file cannot be used: {error}"))
             return gate.close()
         gate.limits.update(copper_oz=copper, temperature_rise_c=rise, source="IPC-2221")
+    layout = _width_layout(layout, currents)
+    board = layout.board
     first = len(board.pads)
     by_net: dict[str, list[int]] = defaultdict(list)
     for offset, seg in enumerate(board.segments):
-        if seg.length >= ANGLE_MIN_SEGMENT_MM:
+        if seg.length > 0.0:  # the 0.05 mm display tolerance in PCB-ANGLES is not an electrical exemption
             by_net[seg.net].append(first + offset)
     names = sorted({pad.net for pad in board.pads if pad.net} | set(by_net))
     outer = {board.layers[0], board.layers[-1]} if board.layers else set()
@@ -589,12 +652,15 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
                 other >= layout.node_count or first <= other
                 and board.segments[other - first].width >= wanted - 1e-9)}
             length = sum(s.length for s in segs)
-            hotter = neck_rise_c(amperes, segs[0].width, length, copper, len(cooled)) if cooled \
-                else math.inf
-            if hotter <= rise:
-                continue
-            said = f"{hotter:.0f} K hotter than the wider copper at {min(len(cooled), 2)} end(s)" \
-                if cooled else "no wider copper at either end"
+            if segs[0].width <= 0:
+                said = "non-positive trace width"
+            elif not cooled:
+                said = "no wider copper at either end"
+            else:
+                hotter = neck_rise_c(amperes, segs[0].width, length, copper, len(cooled))
+                if hotter <= rise:
+                    continue
+                said = f"{hotter:.0f} K hotter than the wider copper at {min(len(cooled), 2)} end(s)"
             gate.add(Finding(board.layer_name(segs[0].layer), (name, segs[0].label),
                              f"{len(segs)} segment(s), {length:.1f} mm, are narrower than "
                              f"{wanted:.2f} mm (IPC-2221 for {amperes:g} A): {said}",
@@ -614,9 +680,12 @@ def vias(layout: Layout) -> GateResult:
     board = layout.board
     gate = GateResult("PCB-VIAS", "a trace changes layer only at a via",
                       limits={"layer_change_tolerance_mm": LAYER_CHANGE_TOLERANCE_MM})
+    # A ViaStyle attribute can be an undrilled mark or refer to no known style.
+    # Check actual barrels in this revision, not the XML mark count or the turn flag.
+    drilled = [pad for pad in board.pads if pad.through and pad.drilled and pad.hole > 0]
     barrels: dict[str, list[Pad]] = defaultdict(list)
-    for pad in board.pads:
-        if pad.net and pad.through:
+    for pad in drilled:
+        if pad.net:
             barrels[pad.net].append(pad)
 
     def plated(net: str, at: Point) -> bool:
@@ -628,7 +697,7 @@ def vias(layout: Layout) -> GateResult:
     for turn in board.turns:
         changes += 1
         seen.add((turn.net, round(turn.at[0] * 10), round(turn.at[1] * 10)))
-        if not (turn.has_via or plated(turn.net, turn.at)):
+        if not plated(turn.net, turn.at):
             gate.add(Finding("board", (turn.net, f"trace {turn.net} #{turn.trace}"),
                              "trace changes layer where there is no via", at=turn.at))
     # the two ends of every trace: a corner inside a trace is no place where it could change layer
@@ -658,11 +727,11 @@ def vias(layout: Layout) -> GateResult:
                                      f"traces on {board.layer_name(seg.layer)} and "
                                      f"{board.layer_name(other.layer)} meet where there is no via "
                                      "or through-hole pad", at=end))
-    count = board.stats["vias"]
+    count = sum(p.via for p in drilled)
     if len(board.layers) == 2 and len({seg.layer for seg in board.segments}) > 1 and count == 0:
         gate.add(Finding("board", (), "traces run on both layers and the board has no via"))
     gate.numbers.update(layer_changes=changes, vias=count,
-                        vias_on_traces=board.stats["vias_on_traces"])
+                        vias_on_traces=sum(p.via and p.trace is not None for p in drilled))
     return gate.close()
 
 
@@ -1092,13 +1161,87 @@ REFPLANE_STEP_MM = 0.05
 REFPLANE_VIA_MM = 0.5  # beside a via or hole of the pair the plane has its clearance hole
 
 
-def refplane(layout: Layout) -> GateResult:
-    """A declared differential pair on an outer layer runs over poured copper of the next layer
-    in: where the plane is missing under its centre line (a trace of another net, a split
-    between two pours) the return current has to go round. Copper missing only under an edge
-    (the clearance hole of a via beside the lane) is counted, not a finding. Read from the
-    poured copper, so the board must be refilled and saved. A gap no longer than the lane is wide
-    is a clearance hole the lane passes over, counted, not a finding; a longer one is a crossing."""
+def _plane_gaps(lane: list[Segment], fills: list[Callable[[Point], bool]],
+                holes: list[Point]) -> tuple[list[Segment], float]:
+    """Return just the unsupported pieces and the edge-only length. Preserve endpoints exactly
+    so a gap can continue through a corner or into a separate Trace on the same layer."""
+    def on_plane(p: Point) -> bool:
+        return any(f(p) for f in fills)
+
+    def exposed(p: Point) -> bool | None:
+        if any(math.dist(p, h) < REFPLANE_VIA_MM for h in holes):
+            return None  # excluded: no centre or edge judgement here
+        return not on_plane(p)
+
+    gaps: list[Segment] = []
+    edges = 0.0
+    for s in _straight_runs(lane):
+        dx, dy = s.b[0] - s.a[0], s.b[1] - s.a[1]
+        length = s.length
+        half = s.width / 2
+        nx, ny = -dy * half / length, dx * half / length
+        steps = max(1, math.ceil(length / REFPLANE_STEP_MM))
+
+        def point(t: float) -> Point:
+            if t == 0 or t == 1:
+                return s.a if t == 0 else s.b
+            return (s.a[0] + t * dx, s.a[1] + t * dy)
+
+        start: float | None = None
+        for k in range(steps + 1):
+            p = point(k / steps)
+            gap = exposed(p)
+            if gap is False and not (on_plane((p[0] + nx, p[1] + ny))
+                                     and on_plane((p[0] - nx, p[1] - ny))):
+                edges += length / (steps + 1)
+            if k and bool(gap) != (start is not None):
+                # Refine observed transitions: the first and last missing sample alone
+                # underestimate the unsupported length by as much as two full steps.
+                lo, hi = (k - 1) / steps, k / steps
+                for _ in range(24):
+                    mid = (lo + hi) / 2
+                    if bool(exposed(point(mid))) == bool(gap):
+                        hi = mid
+                    else:
+                        lo = mid
+                if start is None:
+                    start = hi
+                else:
+                    gaps.append(Segment(s.net, s.layer, s.width, point(start), point(lo),
+                                        s.trace, s.arc, length * (lo - start)))
+                    start = None
+            elif not k and gap:
+                start = 0.0
+        if start is not None:
+            gaps.append(Segment(s.net, s.layer, s.width, point(start), s.b,
+                                s.trace, s.arc, length * (1 - start)))
+    return gaps, edges
+
+
+def _gap_groups(gaps: list[Segment]) -> Iterator[list[Segment]]:
+    """Each connected unsupported region of a lane, walking in either direction at joints."""
+    ends: dict[Point, list[int]] = defaultdict(list)
+    for i, piece in enumerate(gaps):
+        ends[piece.a].append(i)
+        ends[piece.b].append(i)
+    seen: set[int] = set()
+    for i in range(len(gaps)):
+        if i in seen:
+            continue
+        group, todo = [], [i]
+        while todo:
+            j = todo.pop()
+            if j not in seen:
+                seen.add(j)
+                piece = gaps[j]
+                group.append(piece)
+                todo.extend(ends.pop(piece.a, ()))
+                todo.extend(ends.pop(piece.b, ()))
+        yield group
+
+
+def refplane(layout: Layout, rules: Path | None = None) -> GateResult:
+    """Measure unsupported runs of declared outer pairs over the adjacent poured layer."""
     board = layout.board
     gate = GateResult("PCB-REFPLANE", "differential pairs on an outer layer run over unbroken "
                       "plane copper of the next layer in",
@@ -1108,66 +1251,68 @@ def refplane(layout: Layout) -> GateResult:
         gate.numbers.update(pair_nets=len(nets))
         return gate.close()
     under = {board.layers[0]: board.layers[1], board.layers[-1]: board.layers[-2]}
+    lanes: dict[tuple[str, int], list[Segment]] = defaultdict(list)
+    for seg in board.segments:
+        if seg.net in nets and seg.layer in under and seg.length > 0:
+            lanes[seg.net, seg.layer].append(seg)
+
+    try:
+        data = json.loads(rules.read_text(encoding="utf-8")) if rules is not None else {}
+        if not isinstance(data, dict):
+            raise ValueError("expected a rules JSON object")
+    except (OSError, ValueError) as error:
+        gate.add(Finding("rules", (str(rules),), f"rules file cannot be used: {error}"))
+        return gate.close()
+    allowed = data.get("reference_planes")
+    if "reference_planes" in data:
+        names = {board.layer_name(i) for i in under.values()}
+        required = {board.layer_name(under[layer]) for _, layer in lanes}
+        if (not isinstance(allowed, dict) or not allowed or not required <= allowed.keys() <= names
+                or len(names) != len(set(under.values()))
+                or any(not isinstance(v, list) or not v or not all(isinstance(n, str) and n.strip() for n in v)
+                       for v in allowed.values())):
+            gate.add(Finding("rules", ("reference_planes",), "reference_planes must map adjacent layer "
+                             f"names to nonempty lists of net names; required: {sorted(required)}"))
+            return gate.close()
+        gate.limits["reference_planes"] = allowed
+
     fills: dict[int, list[Callable[[Point], bool]]] = defaultdict(list)
+    available = False
     for item in board.pours:
-        if item.poured and item.fill is not None:
-            # hatch lines and island outlines: by the hatch lines alone the copper ends up to a line short of
-            # a round clearance hole, and a lane passing a via at the rule's clearance reads as over a gap
-            fills[item.layer].append(_poured_copper(item.fill))
-    if not any(fills.get(layer) for layer in under.values()):
+        if item.layer in under.values() and item.poured and item.fill is not None:
+            available = True  # wrong net is evidence of missing support, not an unjudged board
+            if allowed is None or item.net in allowed.get(board.layer_name(item.layer), ()):
+                fills[item.layer].append(_poured_copper(item.fill))
+    if not available:
         return not_run(gate.id, gate.title, "the file holds no poured copper on the layers next "
                        "to the outer ones: refill the pours and save")
-    # where a pair changes layer the plane has the clearance holes of both its vias
     mate = {a: b for pos, neg, _ in board.diff_pairs for a, b in ((pos, neg), (neg, pos))}
     holes: dict[str, list[Point]] = defaultdict(list)
     for pad in board.pads:
-        if pad.net in nets and (pad.through or (pad.via and pad.drilled)):
+        # Same-layer ViaStyle marks are not drilled, even though their Pad spans all layers.
+        if pad.net in nets and pad.drilled and pad.hole > 0 and (pad.through or pad.via):
             holes[pad.net].append(pad.at)
             holes[mate[pad.net]].append(pad.at)
     over = gaps = edges = holes_mm = 0.0
-    for seg in board.segments:
-        if seg.net not in nets or seg.layer not in under or seg.length <= 0.0:
-            continue
-        plane = under[seg.layer]
-        (ax, ay), (bx, by) = seg.a, seg.b
-        ux, uy = (bx - ax) / seg.length, (by - ay) / seg.length
-        half = seg.shape.radius
-        steps = max(1, round(seg.length / REFPLANE_STEP_MM))
-        over += seg.length
-        run: list[Point] = []
-
-        def close(run: list[Point], seg: Segment = seg, plane: int = plane) -> float:
-            nonlocal holes_mm
-            if len(run) < 2:
-                return 0.0
-            length = math.dist(run[0], run[-1])
-            if length <= 2.0 * seg.shape.radius + 1e-9:
+    for (net, layer), lane in lanes.items():
+        plane = under[layer]
+        over += math.fsum(s.length for s in lane)
+        pieces, edge = _plane_gaps(lane, fills[plane], holes[net])
+        edges += edge
+        for group in _gap_groups(pieces):
+            # Sum lengths along the lane, not the chord across a bend. Conservative at a
+            # branch or width change: judge all its unsupported arms by the narrowest width.
+            length = round(math.fsum(s.length for s in group), 7)
+            width = min(s.width for s in group)
+            if length <= width + 1e-9:
                 holes_mm += length
-                return 0.0
-            gate.add(Finding(board.layer_name(seg.layer), (seg.net, seg.label),
-                             f"runs {length:.2f} mm over a gap in the copper of "
-                             f"{board.layer_name(plane)}", at=run[0], measured=length, limit=0.0))
-            return length
-
-        for k in range(steps + 1):
-            p = (ax + (bx - ax) * k / steps, ay + (by - ay) * k / steps)
-            if any(math.dist(p, h) < REFPLANE_VIA_MM for h in holes[seg.net]):
-                gaps += close(run)
-                run = []
                 continue
-            def on_plane(q: Point, plane: int = plane) -> bool:
-                return any(f(q) for f in fills[plane])
-
-            covered = on_plane(p)
-            if covered and not (on_plane((p[0] - uy * half, p[1] + ux * half))
-                                and on_plane((p[0] + uy * half, p[1] - ux * half))):
-                edges += seg.length / (steps + 1)
-            if covered:
-                gaps += close(run)
-                run = []
-            else:
-                run.append(p)
-        gaps += close(run)
+            first = min(group, key=lambda s: (min(s.a, s.b), s.trace))
+            gate.add(Finding(board.layer_name(layer), (net, first.label),
+                             f"runs {length:.2f} mm over a gap in the copper of "
+                             f"{board.layer_name(plane)}", at=min(first.a, first.b),
+                             measured=length, limit=width))
+            gaps += length
     gate.numbers.update(pair_nets=len(nets), pour_fill=_fill_used(board),
                         outer_length_mm=round(over, 1),
                         over_gaps_mm=round(gaps, 2), centre_over_holes_mm=round(holes_mm, 2),
@@ -3632,7 +3777,7 @@ def run_board_gates(
     board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
     return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale),
-            stitch(layout), silk(layout), diffpair(layout), refplane(layout), clearance(layout),
+            stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),

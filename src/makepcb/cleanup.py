@@ -522,8 +522,11 @@ def clean(board: Board, *, frozen: Board | None = None, box: tuple[float, float,
 
 
 def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None = None,
-                 rules: Path | None = None, rounds: int = 6) -> Plan:
+                 rules: Path | None = None, rounds: int = 6, prune_nets: list[str] | None = None) -> Plan:
     """Propose trace replacements and roll back regressions before exposing the plan."""
+    if prune_nets is not None:
+        from .prune import plan_prune
+        return plan_prune(board, prune_nets, frozen=frozen, box=box, rules=rules)
     before = Snapshot(board, rules)
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
@@ -682,12 +685,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frozen", type=Path, help="a board whose copper is not to be moved")
     parser.add_argument("--box", type=parse_box, help="x0,y0,x1,y1: only runs wholly inside")
     parser.add_argument("--rules", type=Path, help="rules file; its 'fab' names the fab's limits")
+    parser.add_argument("--prune-nets", help="only remove isolated vias and simple stubs on named ordinary "
+                        "signal nets (comma-separated); do not reshape other traces")
     args = parser.parse_args(argv)
     try:
         board = read_board(args.board)
         frozen = read_board(args.frozen) if args.frozen else None
-        plan = plan_cleanup(board, frozen=frozen, box=args.box, rules=args.rules)
-        emit(plan, args, f"{len(plan.edits)} runs laid again")
+        prune = args.prune_nets.split(",") if args.prune_nets is not None else None
+        plan = plan_cleanup(board, frozen=frozen, box=args.box, rules=args.rules, prune_nets=prune)
+        action = "removals proposed" if prune is not None else "runs laid again"
+        emit(plan, args, f"{len(plan.edits)} {action}")
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

@@ -37,6 +37,7 @@ from .pour_fill import refill
 from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, turn
 from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
 from .geom import Point, Shape, distance
+from .route_guides import read_guides
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
 KEEP_OFF = 0.8       # mm round the entries of a pad the fan-out found no place for: no other pad's via goes there
@@ -135,7 +136,7 @@ def microstrip_width(ohms: float, height: float, er: float, copper: float = 0.03
     """The width (mm) of a trace on an outer layer `height` mm over its plane for this impedance: IPC-2141A's
     surface microstrip, Z0 = 87 / sqrt(er + 1.41) * ln(5.98 h / (0.8 w + t)), solved for w. Within a few percent
     for 0.1 < w / h < 2; a fab's own calculator for its stackup is the last word."""
-    return (5.98 * height / math.exp(ohms * math.sqrt(er + 1.41) / 87.0) - copper) / 0.8
+    return (5.98 * height * math.exp(-ohms * math.sqrt(er + 1.41) / 87.0) - copper) / 0.8
 
 
 def pair_geometry(ohms: float, height: float, er: float, copper: float, space: float,
@@ -144,11 +145,14 @@ def pair_geometry(ohms: float, height: float, er: float, copper: float, space: f
     Zdiff = 2 Z0 (1 - 0.48 exp(-0.96 s / h)). The gap is the least the fab makes; where the lines would come out
     narrower than its least trace the gap opens (looser coupling asks wider lines) up to three heights."""
     gap = space
-    while True:
+    # Ordinary board stackups stop well before this guard. A nonphysical rule
+    # must not keep adding an unrepresentably small step forever.
+    for _ in range(10_000):
         width = microstrip_width(ohms / 2.0 / (1.0 - 0.48 * math.exp(-0.96 * gap / height)), height, er, copper)
         if width >= min_width or gap >= 3.0 * height:
             return max(width, min_width), gap
         gap += 0.01
+    raise ValueError("impedance pair gap search exceeded 100 mm")
 
 
 def impedance_policies(board: Board, nets: list[str], rule: dict[str, Any], base: Policy, space: float,
@@ -157,27 +161,59 @@ def impedance_policies(board: Board, nets: list[str], rule: dict[str, Any], base
     {"impedance": {"height_mm": <outer layer to its plane>, "er": <dielectric>, "copper_oz": 1,
     "nets": {"<name or pattern>": <ohms>}}}. A net of a differential pair (declared, or named as one) takes the
     number as the pair's differential impedance, any other net as its own to the plane. Such nets stay on the
-    outer layers: the formulas are a surface microstrip's."""
+    outer layers: the formulas are a surface microstrip's. Return only policies for the requested
+    nets, but include the full pair key in the gap table even for a one-lane repair."""
     import fnmatch
-    height, er = float(rule.get("height_mm", 0.0)), float(rule.get("er", 0.0))
-    copper = 0.035 * float(rule.get("copper_oz", 1.0))
+
+    def positive(value: Any) -> float:
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("impedance inputs must be finite positive numbers")
+        return float(value)
+
+    height, er = positive(rule.get("height_mm")), positive(rule.get("er"))
+    copper = 0.035 * positive(rule.get("copper_oz", 1.0))
     wanted = rule.get("nets")
-    if not (height > 0.0 and er >= 1.0 and copper > 0.0 and isinstance(wanted, dict)):
+    if er < 1.0 or not isinstance(wanted, dict):
         raise ValueError('"impedance" needs {"height_mm": > 0, "er": >= 1, "nets": {"<name or pattern>": <ohms>}}')
-    ohms = {net: float(value) for net in nets for pattern, value in wanted.items() if fnmatch.fnmatchcase(net, pattern)}
+    # --nets is permission to *write*, not the netlist for differential recognition.
+    # Keep _pairs(board, nets) narrowly scoped for pair_trunks, which writes BOTH lines.
+    write = set(nets)
+    known = (write | {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
+             | {n for pos, neg, _ in board.diff_pairs for n in (pos, neg)})
+    pairs = [(a, b, gap) for a, b, gap in _pairs(board, sorted(known)) if a in write or b in write]
+    read = write | {n for a, b, _ in pairs for n in (a, b)}
+    ohms = {net: positive(value) for net in sorted(read) for pattern, value in wanted.items()
+            if fnmatch.fnmatchcase(net, pattern)}
     outer = tuple(dict.fromkeys((board.layers[0], board.layers[-1]))) if board.layers else None
+    if outer and base.layers is not None:
+        outer = tuple(k for k in outer if k in base.layers)
+        if not outer and ohms:
+            raise ValueError("impedance routing requires an allowed outer layer")
     out: dict[str, Policy] = {}
     gaps: dict[frozenset[str], float] = {}
-    for pos, neg, _gap in _pairs(board, nets):
-        if pos in ohms or neg in ohms:
-            width, gap = pair_geometry(ohms.get(pos, ohms.get(neg, 0.0)), height, er, copper, space, min_width)
-            gaps[frozenset((pos, neg))] = round(gap, 3)
-            for net in (pos, neg):
-                out[net] = dataclasses.replace(base, width=round(width, 3), layers=outer)
+    mates: dict[str, str] = {}
+    for pos, neg, ruled in pairs:
+        if pos not in ohms and neg not in ohms:
+            continue
+        if pos in ohms and neg in ohms and ohms[pos] != ohms[neg]:
+            raise ValueError(f"conflicting impedance targets for {pos} and {neg}")
+        for net, mate in ((pos, neg), (neg, pos)):
+            if net == mate or mates.setdefault(net, mate) != mate:
+                raise ValueError(f"ambiguous impedance pair for {net}")
+        key = frozenset((pos, neg))
+        width, gap = pair_geometry(ohms[pos] if pos in ohms else ohms[neg], height, er, copper,
+                                   max(space, ruled, gaps.get(key, 0.0)), min_width)
+        gaps[key] = math.ceil(gap * 1000 - 1e-9) / 1000
+        width = max(round(width, 3), min_width)
+        if base.min_width > width:
+            raise ValueError(f"impedance width for {pos}/{neg} below policy minimum")
+        for net in (pos, neg):
+            if net in write:
+                out[net] = dataclasses.replace(base, width=width, min_width=width, layers=outer)
     for net, value in ohms.items():
-        if net not in out:
-            out[net] = dataclasses.replace(base, width=round(max(microstrip_width(value, height, er, copper),
-                                                                 min_width), 3), layers=outer)
+        if net in write and net not in out:
+            width = max(round(microstrip_width(value, height, er, copper), 3), min_width)
+            out[net] = dataclasses.replace(base, width=width, layers=outer)
     return out, gaps
 
 
@@ -931,6 +967,86 @@ def _pairs(board: Board, nets: list[str]) -> list[tuple[str, str, float]]:
     return [(pos, neg, gap.get((pos, neg), 0.0)) for pos, neg in dict.fromkeys(found) if pos in names and neg in names]
 
 
+def _frozen_pairs(board: Board, nets: list[str], policies: dict[str, Policy],
+                  gaps: dict[frozenset[str], float]) -> dict[str, tuple[str, float]]:
+    """A local repair must be compatible with the copper it cannot edit."""
+    frozen = {}
+    write = set(nets)
+    for pair, gap in gaps.items():
+        selected = pair & write
+        if len(selected) != 1:
+            continue
+        net, = selected
+        mate, = pair - selected
+        pol = policies[net]
+        traces = [s for s in board.segments if s.net in pair and s.length > 0]
+        if not any(s.net == mate for s in traces):
+            raise ValueError(f"{net}: frozen impedance mate {mate} has no trace; select both lanes")
+        for s in traces:
+            if abs(s.width - pol.width) > 0.0005 or (pol.layers is not None and s.layer not in pol.layers):
+                raise ValueError(f"{net}/{mate}: fixed {s.net} copper incompatible with impedance policy "
+                                 f"({pol.width:g} mm on allowed outer layers); review both lanes")
+        frozen[net] = mate, gap
+    return frozen
+
+
+def _check_repaired_pairs(board: Board, routes: list[Route], frozen: dict[str, tuple[str, float]],
+                          rules: Path | None, base: Policy) -> None:
+    """Validate actual normalized copper, not the grid path before cleanup and via snapping."""
+    from .board_gates import (CLEARANCE_ROUNDING_MM, PAIR_COUPLED_TOL_MM, PAIR_UNCOUPLED_MM,
+                              diffpair, unrouted)
+
+    repaired = {r.net for r in routes} & frozen.keys()
+    if not repaired:
+        return
+    after = apply(board, [_edit(r, base) for r in routes])
+    layout = Layout(refill(after))
+    failures = [*diffpair(layout).findings, *unrouted(layout, rules).findings]
+    added = after.segments[len(board.segments):]
+    for net in sorted(repaired):
+        mate, gap = frozen[net]
+        for fault in failures:
+            if fault.objects and fault.objects[0] in (net, mate):
+                raise ValueError(f"{net}/{mate}: local pair repair failed: {fault.message}")
+        fixed = [s for s in board.segments if s.net == mate and s.length > 0]
+        # Via rings matter on every drilled layer. The pair gap can exceed the
+        # ordinary trace clearance even when a board has no explicit pair class.
+        targets = [(s.shape, {s.layer}) for s in fixed]
+        targets += [(p.shape, p.layers) for p in board.pads if p.net == mate and (not p.via or p.drilled)]
+        changes = [(s.shape, {s.layer}) for s in added if s.net == net]
+        changes += [(p.shape, p.layers) for p in after.pads[len(board.pads):] if p.net == net]
+        for shape, on in changes:
+            for other, layers in targets:
+                if (on is None or layers is None or on & layers) and distance(shape, other) < gap - CLEARANCE_ROUNDING_MM:
+                    raise ValueError(f"{net}/{mate}: new copper violates the {gap:g} mm impedance gap")
+        # Bound the total new breakout, not each segment separately. A long pair
+        # routed at an arbitrary pitch could otherwise pass skew and layer checks.
+        uncoupled = 0.0
+        for s in added:
+            if s.net != net or not s.length:
+                continue
+            ux, uy = (s.b[0] - s.a[0]) / s.length, (s.b[1] - s.a[1]) / s.length
+            spans = []
+            for other in fixed:
+                if other.layer != s.layer:
+                    continue
+                # Only parallel projections within the pitch tolerance count as coupled.
+                near = gap + (s.width + other.width) / 2 + PAIR_COUPLED_TOL_MM
+                cross = [(x - s.a[0]) * uy - (y - s.a[1]) * ux for x, y in (other.a, other.b)]
+                if max(map(abs, cross)) > near or abs(cross[1] - cross[0]) > math.sin(math.radians(1)) * other.length:
+                    continue
+                lo, hi = sorted((x - s.a[0]) * ux + (y - s.a[1]) * uy for x, y in (other.a, other.b))
+                spans.append((max(lo, 0.0), min(hi, s.length)))
+            end = 0.0
+            uncoupled += s.length
+            for lo, hi in sorted(spans):
+                uncoupled -= max(0.0, hi - max(end, lo))
+                end = max(end, hi)
+        if uncoupled > PAIR_UNCOUPLED_MM:
+            raise ValueError(f"{net}/{mate}: {uncoupled:.3f} mm uncoupled in local impedance repair; "
+                             "review both lanes")
+
+
 def _offset(points: list[Point], d: float) -> list[Point] | None:
     """The polyline moved `d` to its left (negative: to its right), its corners mitred; None where a segment
     would come out under 0.05 mm or turned round (a run too short between two bends)."""
@@ -1232,15 +1348,38 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         policies = supply_policies(board, nets, rules, base)
         auto = set(policies)
     gaps: dict[frozenset[str], float] = {}
-    if isinstance(data.get("impedance"), dict):    # widths for the impedances the rules ask; a caller's own stand
+    if "impedance" in data:
+        if not isinstance(data["impedance"], dict):
+            raise ValueError("impedance must be a rule object")
         multi = len(board.layers) > 2
+        minimum = max((sizes.get("MinTrace", 0.0) for layer, sizes in board.sizes.items()
+                       if layer is None or layer in (board.layers[:1] + board.layers[-1:])), default=0.0)
         asked, gaps = impedance_policies(board, nets, data["impedance"], base,
                                          max(_fab_value(spec, "space_mm", multi) or 0.1, drc_space(board)),
-                                         _fab_value(spec, "trace_mm", multi) or 0.1)
+                                         max(_fab_value(spec, "trace_mm", multi) or 0.1, minimum))
+        policies = dict(policies)
+        for pair in gaps:
+            for name in sorted(pair.intersection(nets)):
+                override = policies.get(name)
+                if override is None:
+                    continue
+                required = asked[name]
+                if override.width != required.width or override.min_width > required.width:
+                    raise ValueError(f"{name}: per-net width conflicts with impedance policy")
+                layers = tuple(k for k in (required.layers or board.layers)
+                               if override.layers is None or k in override.layers)
+                if not layers:
+                    raise ValueError(f"{name}: impedance requires an allowed outer layer")
+                policies[name] = dataclasses.replace(override, min_width=required.width, layers=layers)
         policies = {**asked, **policies}
+        auto.difference_update(n for pair in gaps for n in pair)
+    frozen = _frozen_pairs(board, nets, policies, gaps)
+    guides = read_guides(board, data["route_guides"]) if "route_guides" in data else {}
     trunks: list[Route] = []
     plain = board
     if pairs and guard is None and (found := _pairs(board, nets)):
+        if any(pos in guides or neg in guides for pos, neg, _ in found):
+            raise ValueError("route_guides cannot be combined with automatic coupled trunks for that pair")
         found = [(pos, neg, gaps.get(frozenset((pos, neg)), gap)) for pos, neg, gap in found]
         trunks = pair_trunks(board, found, box, spec, base, policies, log, min(300_000, budget), search)
         if trunks:
@@ -1442,6 +1581,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                         under = d < pol.width / 2 + m.space
                         mask[:, i0:i1 + 1, j0:j1 + 1] &= ~under
                         via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+        guide = guides.get(net)
+        region = None
+        if guide is not None:
+            xs = np.round(m.x0 + m.res * np.arange(m.nx), 4)
+            ys = np.round(m.y0 + m.res * np.arange(m.ny), 4)
+            region = guide.mask(xs, ys, m.layers, mask, via_mask)
+            stats["guided"] += 1
         free = (fd >= need) & mask
         vfree = np.all(fd >= vneed, axis=0) & (m.holes >= drill_gap) & via_mask
 
@@ -1508,6 +1654,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     fw = f if w == pol.width else _free_for(w, negotiate)
                     start_dir: dict[tuple[int, int, int], int] = {}
                     start, start_pads = _terminal_cells(m, current, g, pad_of, w, names, fw, start_dir)
+                    if region is not None:
+                        start = [c for c in start if region[c]]
                     if not start:
                         continue
                     gw = goal
@@ -1517,6 +1665,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                         for c in more:
                             gw[c] = True
                         tree_pads.update(more_pads)
+                    if region is not None:
+                        gw = gw & region
                     # two pads side by side share the entry point between them (two pins of one net in a row):
                     # they are joined straight across it, middle to middle
                     shared = next((c for c in start if c in start_pads and gw[c] and c in tree_pads
@@ -1547,15 +1697,27 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                         f"{p.owner}.{p.number} ({p.at[0]:.2f}, {p.at[1]:.2f})" for p in ends[:3]) or "a trace"))
                     return False, done
                 if direct is not None:
-                    r = direct
+                    raw = r = direct
                 else:
                     pad_at = {**start_pads, **tree_pads}
                     if cells[0] in start_pads:     # an entry point two pads share: the route starts at its own
                         pad_at[cells[0]] = start_pads[cells[0]]
                     pts, lays, vias = _assemble(m, cells, pad_at)
-                    r = _clean(space, Route(net, w, pts, lays, vias, pol.via_pad, pol.via_drill), own_pads, own_segs)
+                    raw = Route(net, w, pts, lays, vias, pol.via_pad, pol.via_drill)
+                    r = _clean(space, raw, own_pads, own_segs)
                     if guard is None:      # a via by a guarded pair stays on the cell the guard let it have
                         r = _snap_vias(space, r, own_pads, pol, own_segs)
+                if guide is not None:
+                    # Cleanup can cut corners outside a corridor; snapping can move a via.
+                    # Validate the normalized edit, then fall back to the original search.
+                    for candidate in (r, raw):
+                        geom = _edit(candidate, pol)
+                        if guide.allows(geom["points"], geom["layers"], geom["vias"]):
+                            r = candidate
+                            break
+                    else:
+                        stuck.append("route_guides: no ordered path within corridors and via windows")
+                        return False, done
                 done.append(r)
                 # the piece is the tree's now: a later route may end on its pads and traces, not only on this route
                 # (it ran on across the piece's pad to the route's centre line, copper beside copper)
@@ -1667,6 +1829,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                           max_tries=max_tries, patience=patience, short_first=short_first, pairs=False, search=search)
             if sum(weight[n] for n in again[1]) < sum(weight[n] for n in left):
                 return again
+    if frozen:
+        _check_repaired_pairs(plain, routes, frozen, rules, base)
     return routes, left
 
 
@@ -1985,7 +2149,10 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
                rules: Path | None = None, width: float | None = None, search: Search | None = None,
                budget: int = 400_000, max_tries: int = 8, log: Any = None) -> tuple[Plan, list[str], list[str]]:
     """Return the edit plan, requested nets and nets left in pieces in the window."""
+    from .route_guard import guarded_route
+
     _check_limits(budget, max_tries)
+    before = Snapshot(board, rules)
     if width is None:
         spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
         fab_min = _fab_value(spec, "trace_mm", len(board.layers) > 2) if isinstance(spec, dict) else None
@@ -1996,17 +2163,25 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
         width = max(Policy().width, minimum, fab_min or 0.0)
     if not math.isfinite(width) or width <= 0:
         raise ValueError("trace width must be positive and finite")
-    before = Snapshot(board, rules)
     if nets is None:
         nets = sorted({f.objects[0] for f in before.connectivity.findings if f.where == "board" and f.objects})
     if not nets:
-        return Plan(before, before, []), [], []
+        return guarded_route(before, before, [], box, [], [], width), [], []
     policy = Policy(width=width)
     routes, left = route(board, nets, box, rules=rules, policy=policy, search=search, budget=budget,
                          max_tries=max_tries, log=log)
     edits = [_edit(r, policy, board) for r in routes]
     after = Snapshot(apply(board, edits), rules) if edits else before
-    return Plan(before, after, edits), nets, left
+    plan = guarded_route(before, after, edits, box, nets, left, width)
+    if plan.rejected:
+        # Never claim a connection made only by the rejected attempt.
+        spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
+        left = _in_pieces(board, {}, nets, box, policy, None, spec if isinstance(spec, dict) else {})
+        plan = dataclasses.replace(plan, review={**plan.review, "left": list(left)})
+        if log is not None:
+            for issue in plan.review["issues"]:
+                log(f"rejected {issue['gate']}: {issue['objects']} {issue['message']}")
+    return plan, nets, left
 
 
 def main(argv: list[str] | None = None) -> int:

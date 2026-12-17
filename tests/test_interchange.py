@@ -70,7 +70,8 @@ def test_mcp_client_checks_and_plans(tmp_path):
         async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
             await client.initialize()
             assert {t.name for t in (await client.list_tools()).tools} == {
-                "check_design", "check_netlist", "check_routing", "plan_cleanup", "plan_route", "plan_schematic"}
+                "check_design", "check_netlist", "check_routing", "inspect_impact",
+                "plan_cleanup", "plan_route", "plan_schematic"}
             for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
                 result = await client.call_tool(name, {**args, "offline": True})
                 assert not result.isError
@@ -104,7 +105,15 @@ def test_mcp_client_checks_and_plans(tmp_path):
             assert bounded["left"] == ["SIG"] and bounded["plan"]["edits"] == []
             assert "expanded=6" in bounded["diagnostics"][-1]
             assert board.read_bytes() == original
+            result = await client.call_tool("inspect_impact", {
+                "before": str(board), "after": str(board), "parity": True})
+            assert not result.isError
+            impact = json.loads(result.content[0].text)
+            assert impact["mode"] == "unchanged" and impact["connectivity"]["full_parity"] == "PASS"
             result = await client.call_tool("plan_cleanup", args)
+            assert not result.isError
+            assert json.loads(result.content[0].text)["plan"]["edits"] == []
+            result = await client.call_tool("plan_cleanup", {**args, "prune_nets": ["SIG"]})
             assert not result.isError
             assert json.loads(result.content[0].text)["plan"]["edits"] == []
     asyncio.run(call())
