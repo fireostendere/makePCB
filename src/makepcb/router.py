@@ -2318,6 +2318,10 @@ def _island(board: Board, net: str, pins: list[Pad], stop: Pad) -> list[Pad | Se
                 seen.add(id(q))
                 edge.append(q)
                 out.append(q)
+    # only a chain laid up to that capacitor (run m28: J8's VBUS vias stood apart from C51; renamed, they were left
+    # out of the net and never joined)
+    if not any(touch(item, stop) for item in out):
+        return None
     return out
 
 
