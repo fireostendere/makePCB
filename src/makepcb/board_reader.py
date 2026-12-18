@@ -714,10 +714,10 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 if arc and i + 1 < len(pts):
                     # DipTrace: an Arc="Y" point is the middle of a circular arc from the point before it to
                     # the one after. Short chords of it, each with its share of the arc's length.
-                    path = _arc(start, here, (_f(pts[i + 1], "X"), _f(pts[i + 1], "Y")))
-                    share = path[0] / (len(path) - 2)
+                    chords = _arc(start, here, (_f(pts[i + 1], "X"), _f(pts[i + 1], "Y")))
+                    share = chords[0] / (len(chords) - 2)
                     segments.extend(Segment(name, copper, width, a, b, trace_id, True, share)
-                                    for a, b in pairwise(path[1:]))
+                                    for a, b in pairwise(chords[1:]))
                     continue
                 segments.append(Segment(name, copper, width, start, here, trace_id, arc))
             trace_id += 1

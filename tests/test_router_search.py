@@ -126,7 +126,7 @@ def test_cli_local_limits_include_weighted_retry_and_leave_source_alone(tmp_path
             "--local-budget", "5", "--verbose", "--unchanged-attempts", "1"]
     assert router.main(args) == 0
     captured = capsys.readouterr()
-    assert "expanded=20" in captured.err and "budget=4" in captured.err and "full=" not in captured.err
+    assert "expanded=10" in captured.err and "budget=2" in captured.err and "full=" not in captured.err
     assert "left in pieces: ['SIG']" in captured.out and json.loads(out.read_text())["edits"] == []
     assert board.read_bytes() == original
     assert router.main([*args, "--local-margin", "nan"]) == 2
@@ -181,3 +181,34 @@ def test_a_supply_runs_into_its_capacitors_and_on_to_the_pins(tmp_path):
                                                      [[8.35, 9.75], [8.35, 10.25]]]
     assert plan.edits[0]["points"][-1] == [7.0, 12.0]          # the rest of the supply comes to C2
     assert not decoupling(apply(board, plan.edits), rules).findings
+
+
+def test_an_ordinary_signal_is_never_laid_narrower_than_the_signal_width(tmp_path):
+    """Run m28 (2026-12-18): with no way at 0.25 mm the router laid I2C_SDA at a 0.2 mm fall-back, PCB-WIDTH failed it
+    and the route guard turned down every net of the plan. Now such a net is left in pieces and the rest is kept."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (5, 5), {1: "A", 2: "X"}, silk=None)
+    pcb.comp("R2", "Chip", (15, 5), {1: "A", 2: "Y"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 10), nets=["A"])
+    assert not plan.rejected and not left
+    assert {e["width"] for e in plan.edits} == {0.25}
+
+
+def test_a_capacitor_laid_before_at_its_pin_keeps_the_supply_coming_into_it(tmp_path):
+    """Run m28: C76 was laid into U18's VCC pin before the router, which then brought +3V3 to the pin itself. The rest
+    of the supply now comes to the capacitor."""
+    from makepcb.board_gates import decoupling
+    from makepcb.cleanup import apply
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"}, silk=None)
+    pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"}, silk=None)
+    pcb.comp("R5", "Chip", (16, 14), {1: "X", 2: "+5V"}, silk=None)
+    pcb.via("GND", (4.3, 10.25))
+    pcb.trace("+5V", [(7.0, 10.25), (8.35, 10.25, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    rules = tmp_path / "rules.json"
+    rules.write_text('{"nets": {"+5V": 0.5}}')
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 20), nets=["+5V"], rules=rules)
+    assert not left and not plan.rejected
+    assert not [f for f in decoupling(apply(board, plan.edits), rules).findings if "without" in f.message]
