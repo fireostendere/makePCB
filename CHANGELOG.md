@@ -1,5 +1,18 @@
 # Release notes
 
+## Unreleased
+
+- PCB-REFDES and PCB-SILK read a positioned marking as DipTrace draws it: the
+  offset in the board's frame and the letters at the marking's own angle, whatever
+  the part's angle (DipTrace's PDF of a Rev I board: 149 of 149 texts). The part's
+  frame was 2-13 mm off on turned parts and gave false "RefDes on a pad" findings.
+
+- Cleanup cuts 90 degree corners at 45 degrees (`chamfer`): the largest cut of
+  0.5-0.1 mm that keeps the fab's limits and puts no bend on a pad or via of the
+  net; a kink too short to cut goes, and a last piece into a via enters it at 45
+  degrees. When the runs laid again do not pay off, their corners are still cut.
+  A run splits where its width changes instead of being skipped.
+
 ## 0.2.0
 
 - PCB-POUR: thermal spokes are the default on SMD pads; protection parts (TVS, ESD

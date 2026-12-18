@@ -6,7 +6,7 @@ from pathlib import Path
 
 from makepcb.board_gates import run_board_gates
 from makepcb.board_reader import read_board
-from makepcb.cleanup import apply, clean, direction
+from makepcb.cleanup import FabSpace, Run, apply, chamfer, clean, direction
 from makepcb.synthetic import Pcb
 
 
@@ -82,3 +82,31 @@ def test_an_entry_off_the_grid_still_runs_straight_into_the_centre(tmp_path: Pat
     found = entries(pad, 0.1)
     assert len(found) == 4                      # both ends and both sides
     assert all(direction(e, pad.at) is not None for e, _d in found)
+
+
+def test_a_right_angle_corner_is_cut_at_45_degrees_where_a_piece_fits(tmp_path: Path) -> None:
+    """Owner 2026-12-18, "углы в 90 градусов!": a free corner is cut 0.5 mm back, one beside another net's copper less,
+    one with no room for any piece stays; an L-shaped trace comes out of cleanup with no 90 degree corner."""
+    pts = [(5, 4), (9, 4), (9, 12), (12, 12)]
+    cut = {}
+    for name, other in (("free", None), ("crowded", [(8.75, 4.6), (8.75, 6.0, 0, 0.25)]),
+                        ("no room", [(8.85, 4.42), (8.85, 4.43, 0, 0.25)])):
+        pcb = Pcb()
+        _two_parts(pcb)
+        if other:
+            pcb.trace("X", other)
+        board = read_board(pcb.write(tmp_path))
+        cut[name] = chamfer(FabSpace(board, {}), Run("SIG", 0, 0.25, pts, 0, False, False),
+                            [p for p in board.pads if p.net == "SIG"], pts)
+    assert cut["free"] == [(5, 4), (8.5, 4), (9, 4.5), (9, 11.5), (9.5, 12), (12, 12)]
+    assert cut["crowded"][1:3] == [(8.8, 4), (9, 4.2)]
+    assert cut["no room"][:2] == [(5, 4), (9, 4)]
+    kink = [(5, 1), (8, 4), (8.1, 4), (8.1, 8)]     # 0.1 mm piece before the corner, too short to cut: it goes
+    assert chamfer(FabSpace(board, {}), Run("SIG", 0, 0.25, kink, 0, False, False), [], kink) == \
+        [(5, 1), (8.1, 4.1), (8.1, 8)]
+    pcb = Pcb()
+    _two_parts(pcb)
+    pcb.trace("SIG", [(5, 4), (9, 4, 0, 0.25), (9, 12, 0, 0.25), (12, 12, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    assert _gates(board)["PCB-ANGLES"][0] == "FAIL"
+    assert _gates(apply(board, clean(board)))["PCB-ANGLES"][0] == "PASS"

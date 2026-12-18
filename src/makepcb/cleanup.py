@@ -1,7 +1,8 @@
 """Clean routed copper, for any CAD makePCB reads: a run of trace is laid again as the cheapest chain of 0, 45 and
 90 degree segments through its own old points, few bends, no turn sharper than 90 degrees. A run that ends on a pad
 enters it square to an edge and ends at its centre; one that ends in a via's ring off its centre ends at the centre,
-its last bend outside the ring (PCB-ANGLES, PCB-JOGS, PCB-PADENTRY, PCB-VIAJOINT). Every new segment keeps the fab's
+its last bend outside the ring (PCB-ANGLES, PCB-JOGS, PCB-PADENTRY, PCB-VIAJOINT). A 90 degree corner left inside a run
+is cut by a 45 degree piece where one fits (`chamfer`; PCB-ANGLES fails a 90 degree corner). Every new segment keeps the fab's
 limits to other nets' copper, pads, holes and the board edge (PCB-FABLIMITS); a run with nothing better keeps its old
 geometry.
 
@@ -42,6 +43,8 @@ OLD = 5.0            # an old segment off the 0/45/90 directions, kept only when
 REACH = 14           # a new connection skips at most this many old points
 MARGIN = 0.003       # over each limit: CAD files round coordinates to 0.1 um or coarser
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+CUTS = (0.5, 0.4, 0.3, 0.25, 0.2, 0.15, 0.1)   # mm a 90 degree corner is cut back along each piece: the largest that fits
+KEEP = 0.05          # mm each piece keeps past a cut, in its own direction (a pad's square entry stays square)
 
 
 def _key(p: Point) -> tuple[float, float]:
@@ -261,7 +264,8 @@ def runs(board: Board) -> tuple[list[Run], set[tuple[str, int, tuple[float, floa
     vias = {(p.net, _key(p.at)) for p in board.pads if p.via}
     # a run stays inside one trace: where two traces meet, each is the CAD's own object
     stop = {node for node, segs in ends.items() if len(segs) != 2 or (node[0], node[2]) in vias
-            or board.segments[segs[0]].trace != board.segments[segs[1]].trace}
+            or board.segments[segs[0]].trace != board.segments[segs[1]].trace
+            or board.segments[segs[0]].width != board.segments[segs[1]].width}   # a run has one width
     for p in board.pads:            # a run stops at the centre of a pad it passes
         if not p.via and p.net:
             for layer in (sorted({s.layer for s in board.segments}) if p.layers is None else p.layers):
@@ -511,6 +515,60 @@ def clean_run(space: FabSpace, run: Run, pads: list[Pad]) -> list[Point] | None:
     return simple
 
 
+def chamfer(space: FabSpace, run: Run, pads: list[Pad], points: list[Point]) -> list[Point]:
+    """The points with each inner 90 degree corner C, between pieces along u and v, cut to C - k*u -> C + k*v with the
+    largest k of CUTS that leaves each piece KEEP, keeps the fab's limits and puts neither bend on a pad or via of the
+    net (a bend in a pad crosses its edge at 45 degrees, PCB-PADENTRY). With no room: a piece shorter than a cut (a kink)
+    goes, the piece before it running on to meet the piece after it at 45 degrees; a piece that ends the run in a via of
+    the net goes into it at 45 degrees from the bend set back by its length (PCB-VIAJOINT); else the corner stays.
+    Both ways along the run, so a kink on either side of its corner goes."""
+    half = run.width / 2
+    free = lambda q: all(distance(Shape((q,), half), p.shape) > 0.01 for p in pads if p.on(run.layer))  # noqa: E731
+    clear = lambda *qs: all(space.segment_ok(Shape((a, b), half), run.layer, run.net)  # noqa: E731
+                            for a, b in zip(qs, qs[1:]))
+    vias = [p.at for p in pads if p.via]
+    unit = lambda a, b: ((b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b))  # noqa: E731
+    along = lambda p, q, u: (q[0] - p[0]) * u[0] + (q[1] - p[1]) * u[1]  # noqa: E731
+
+    def one_way(points: list[Point]) -> list[Point]:
+        out = [points[0]]
+        for i, (c, b) in enumerate(zip(points[1:-1], points[2:])):
+            a = out[-1]
+            lin, lout = math.dist(a, c), math.dist(c, b)
+            if lin < 1e-6 or lout < 1e-6 or abs(along((0, 0), unit(a, c), unit(c, b))) > 0.01:
+                out.append(c)        # not a right angle
+                continue
+            u, v = unit(a, c), unit(c, b)
+            for k in CUTS:
+                q1 = (round(c[0] - k * u[0], 4), round(c[1] - k * u[1], 4))
+                q2 = (round(c[0] + k * v[0], 4), round(c[1] + k * v[1], 4))
+                if k <= min(lin, lout) - KEEP and clear(q1, q2) and free(q1) and free(q2):
+                    out += [q1, q2]
+                    break
+            else:
+                if lin < CUTS[-1] + KEEP and len(out) > 1:
+                    p0 = out[-2]
+                    w = unit(p0, a)
+                    den = w[0] * v[1] - w[1] * v[0]
+                    if abs(den) > 1e-9 and along((0, 0), w, v) > math.cos(math.radians(46)):
+                        s = ((b[0] - a[0]) * v[1] - (b[1] - a[1]) * v[0]) / den
+                        x = (round(a[0] + s * w[0], 4), round(a[1] + s * w[1], 4))
+                        if along(p0, x, w) > KEEP and along(x, b, v) > KEEP and clear(p0, x, b) and free(x):
+                            out[-1] = x    # the kink's piece and its corner go
+                            continue
+                for end, way, rest, last in ((b, u, lin, i == len(points) - 3), (a, (-v[0], -v[1]), lout, i == 0)):
+                    d = math.dist(c, end)
+                    q = (round(c[0] - d * way[0], 4), round(c[1] - d * way[1], 4))
+                    if (last and d <= rest - KEEP and any(math.dist(end, w) < 1e-3 for w in vias)
+                            and clear(q, end) and free(q)):
+                        c = q
+                        break
+                out.append(c)
+        return out + points[-1:]
+
+    return one_way(one_way(points)[::-1])[::-1]
+
+
 def _segment_keys(board: Board) -> set[tuple[int, tuple[float, float], tuple[float, float]]]:
     return {(s.layer, *sorted((_key(s.a), _key(s.b)))) for s in board.segments}
 
@@ -531,6 +589,7 @@ def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None =
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     space = FabSpace(board, spec if isinstance(spec, dict) else {})
+    bare = FabSpace(board, spec if isinstance(spec, dict) else {})   # the copper as it is, and the corners cut
     keep = _segment_keys(frozen) if frozen is not None else set()
     pairs = _pair_nets(board)
     pads: dict[str, list[Pad]] = defaultdict(list)
@@ -546,7 +605,7 @@ def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None =
         if p.via and p.drilled and p.net:
             for layer in {s.layer for s in board.segments}:
                 touch[(p.net, layer)].append(p.at)
-    edits = []
+    edits, cuts, relaid = [], [], set()
     for r in found:
         if r.net in pairs or len(r.points) < 2:
             continue
@@ -554,23 +613,42 @@ def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None =
             continue
         if any((r.layer, *sorted((_key(a), _key(b)))) in keep for a, b in zip(r.points, r.points[1:])):
             continue
-        shapes = [Shape((a, b), r.width / 2) for a, b in zip(r.points, r.points[1:])]
+        on = lambda q, pts: any(distance(Shape((q,)), Shape((a, b), r.width / 2)) <= 0.0  # noqa: E731
+                                for a, b in zip(pts, pts[1:]))
         ends = (r.points[0], r.points[-1])
-        if any(min(math.dist(q, e) for e in ends) > 1e-3 and any(distance(Shape((q,)), s) <= 0.0 for s in shapes)
-               for q in touch[(r.net, r.layer)]):
-            continue
-        new = clean_run(space, r, pads[r.net])
-        if new is None:
+        touched = [q for q in touch[(r.net, r.layer)] if min(math.dist(q, e) for e in ends) > 1e-3 and on(q, r.points)]
+        keeps = lambda pts: all(on(q, pts) for q in touched)  # noqa: E731
+        edit = lambda new: {"net": r.net, "layer": board.layer_name(r.layer), "width": r.width,  # noqa: E731
+                            "old": [list(p) for p in r.points], "new": [list(p) for p in new]}
+        # copper of the net met between the run's points: the run keeps its shape, its corners cut where that
+        # copper still meets the new piece
+        laid = None if touched else clean_run(space, r, pads[r.net])
+        cut = chamfer(bare, r, pads[r.net], r.points)
+        if cut != r.points and keeps(cut):
+            cuts.append(edit(cut))
+            if laid is not None:
+                relaid.add((r.net, board.layer_name(r.layer), str(cuts[-1]["old"])))
+            for a, b in zip(cut, cut[1:]):
+                bare.add(r.layer, Shape((a, b), r.width / 2), r.net, "trace")
+        new = chamfer(space, r, pads[r.net], laid or r.points)
+        if new == r.points or not keeps(new):
             continue
         for a, b in zip(new, new[1:]):
             space.add(r.layer, Shape((a, b), r.width / 2), r.net, "trace")
-        edits.append({"net": r.net, "layer": board.layer_name(r.layer), "width": r.width,
-                      "old": [list(p) for p in r.points], "new": [list(p) for p in new]})
-    plan = _verify(before, edits, rounds)
+        edits.append(edit(new))
     # Reusing the preview makes the objective strictly decreasing: never offer
     # a second pass that merely trades one drawing defect for another.
+    plan = _verify(before, edits, rounds)
     if plan.edits and plan.after.score >= before.score:
-        return Plan(before, before, [])
+        plan = Plan(before, before, [])
+    # the 90 degree corners of the runs left as they were still get cut (all of them when no run is laid again)
+    key = lambda e: (e["net"], e["layer"], str(e["old"]))  # noqa: E731
+    taken = {key(e) for e in plan.edits}
+    rest = [c for c in cuts if key(c) not in taken and (not plan.edits or key(c) in relaid)]
+    if rest:
+        more = _verify(before, plan.edits + rest, rounds)
+        if more.edits and more.after.score < plan.after.score:
+            plan = more
     return plan
 
 
