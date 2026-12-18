@@ -191,6 +191,15 @@ def test_a_trace_ending_in_the_air_is_a_stub_one_tapping_its_pour_is_not(tmp_pat
     assert stub(pcb.write(tmp_path)).status == "PASS"
 
 
+def test_a_stub_whose_last_segment_is_shorter_than_the_trace_is_wide_is_still_a_stub(tmp_path: Path) -> None:
+    from makepcb.synthetic import base_board
+
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (11, 12, 0, 0.25), (11.05, 12.05, 0, 0.25)])   # the end sits on the segment before
+    gate = stub(pcb.write(tmp_path))
+    assert gate.status == "FAIL" and len(gate.findings) == 1
+
+
 def test_a_via_in_a_test_point_fails_the_via_in_pad_gate(tmp_path: Path) -> None:
     """A probe lands on a test point's pad; a via in it puts a hole there (the KVM board's CC_BP)."""
     from makepcb.synthetic import Pcb
@@ -234,3 +243,4 @@ def test_a_supply_capacitor_far_from_its_pin_or_without_a_ground_via_fails(tmp_p
     assert gate.status == "FAIL"
     assert "+5V pad 3.55 mm from the nearest pin it can serve (U1 pad 1)" in text(gate)
     assert "no ground via within 1 mm of the ground pad" in text(gate)
+

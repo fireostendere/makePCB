@@ -1773,7 +1773,9 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
                         if p.pattern in sch.patterns), {})
         for pin in part.pins:
             if pin.net:
-                sch_nets[root(pin.net)].add((part.refdes, pattern.get(pin.pad) or pin.number))
+                # "25@" is pad number 25 on several pads (a connector's shell tabs)
+                sch_nets[root(pin.net)].add(
+                    (part.refdes, (pattern.get(pin.pad) or pin.number).rstrip("@")))
     board_values = dict(board.parts)
     for refdes, count in sorted(Counter(r for r, _ in board.parts).items()):
         if count > 1:
@@ -1784,7 +1786,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     board_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for pad in board.pads:
         if pad.part and pad.net:
-            board_nets[pad.net].add((pad.owner, pad.number))
+            board_nets[pad.net].add((pad.owner, pad.number.rstrip("@")))
     swapped = _swap_unpolarized(sch_nets, board_nets)
     netted = {owner for pads in board_nets.values() for owner, _ in pads}
     board_only = sorted(set(board_values) - set(sch_values))
@@ -1801,7 +1803,8 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     # A board pad that no schematic pin stands for (the partner pad of a flow-through line,
     # which the part joins inside itself) takes its net from the part, not from the drawing.
     drawn = {pad for pads in sch_nets.values() for pad in pads}
-    drawn |= {(part.refdes, (sch.patterns.get(part.pattern, ("", {}))[1].get(pin.pad) or pin.number))
+    drawn |= {(part.refdes,
+               (sch.patterns.get(part.pattern, ("", {}))[1].get(pin.pad) or pin.number).rstrip("@"))
               for part in sch.parts.values() if not part.port and not part.hierarchy
               for pin in part.pins}
 
@@ -2185,9 +2188,17 @@ def stub(layout: Layout) -> GateResult:
 
     ends = 0
     for trace_id, segs in traces.items():
-        for end, seg in ((segs[0].a, segs[0]), (segs[-1].b, segs[-1])):
+        for end, seg, chain in ((segs[0].a, segs[0], segs), (segs[-1].b, segs[-1], segs[::-1])):
             ends += 1
             tip = Shape((end,), seg.width / 2.0)
+            # the trace's own copper within a width of the end is the end itself: a last segment shorter than
+            # the trace is wide leaves the one before it under the tip
+            own, run = [], 0.0
+            for s in chain:
+                own.append(s)
+                run += math.dist(s.a, s.b)
+                if run > seg.width:
+                    break
             items, grid = layout.layers[seg.layer]
             landed = False
             for j in grid.near(tip.box, 0.05):
@@ -2195,7 +2206,7 @@ def stub(layout: Layout) -> GateResult:
                 if c.net != seg.net or c.ref is seg:
                     continue
                 if c.kind == "trace" and c.ref.trace == trace_id:
-                    if end in (c.ref.a, c.ref.b):
+                    if end in (c.ref.a, c.ref.b) or any(c.ref is s for s in own):
                         continue                    # its own neighbour segment
                 if c.kind == "via" and c.ref.trace == trace_id and not via_meets(c.ref, trace_id):
                     continue                        # its own via, and nothing else meets it
@@ -3472,7 +3483,7 @@ SUPPLY_NET = re.compile(r"^\+|^(VCC|VDD|VBUS|VIN|VBAT|AVDD|DVDD)", re.I)
 def decoupling(board: Board, rules: Path | None = None) -> GateResult:
     """Every capacitor between a supply net and ground (RefDes C, two pads) stands at a pin it serves: its supply pad
     within DECOUPLING_MM (a through-hole one BULK_DECOUPLING_MM) of a pad of the same net of a part with three pads or
-    more (an IC, a transistor, a connector), and a ground via within DECOUPLING_VIA_MM of its ground pad. A supply net
+    more (an IC, a transistor, a connector) or of an inductor, and a ground via within DECOUPLING_VIA_MM of its ground pad. A supply net
     is one the rules file gives a current, or one named so (+..., VCC, VDD, VBUS, VIN, VBAT). The owner, 2026-12-16,
     on a 10 uF input capacitor 4.4 mm from its USB power switch on a 0.2 mm trace: "все вот такие конденсаторы хуй
     знает где"."""
@@ -3494,7 +3505,9 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
         hot = [p for p in pads if p.net and not is_ground(p.net)]
         if len(gnd) != 1 or len(hot) != 1 or not supply(hot[0].net):
             continue
-        pins = [q for owner, qs in parts.items() if owner != ref and len(qs) >= 3 for q in qs if q.net == hot[0].net]
+        # an IC, a transistor or a connector; an inductor too: a regulator's output capacitor belongs at its coil
+        pins = [q for owner, qs in parts.items() if owner != ref and (len(qs) >= 3 or re.fullmatch(r"L\d+", owner))
+                for q in qs if q.net == hot[0].net]
         if not pins:
             continue
         judged += 1

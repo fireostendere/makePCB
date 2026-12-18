@@ -18,7 +18,7 @@ from typing import Any
 
 from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets
 from .board_reader import Board, Pad
-from .geom import Shape, box_of, distance
+from .geom import Shape, box_of, distance, point_in_polygon
 
 COURTYARD = 0.25
 
@@ -129,6 +129,9 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                        for q in moved for v in vias if near(v.shape.box)):
                     continue
                 if any(distance(q.shape, Shape((a, b))) < edge for q in moved for a, b in edges):
+                    continue
+                # clear of the edge is not enough: a part wholly outside the outline is clear of it too
+                if edges and not all(point_in_polygon(q.at, board.outline) for q in moved):
                     continue
                 if any(s.net != q.net and distance(q.shape, s.shape) < space for q in moved for s in fixed
                        if near(s.shape.box)):

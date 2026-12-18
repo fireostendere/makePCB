@@ -66,3 +66,16 @@ def test_place_keeps_parts_off_copper_left_on_the_board(tmp_path: Path) -> None:
     assert unplaced == [] and edits
     trace = next(s for s in after.segments if s.net == "X")
     assert all(distance(p.shape, trace.shape) >= 0.09 for p in after.pads if p.owner == "R1")
+
+
+def test_no_free_place_lies_outside_the_outline(tmp_path: Path) -> None:
+    pcb = Pcb()                                                         # a 20 x 20 mm board
+    pcb.comp("C1", "Chip", (10, 10), {1: "VCC", 2: "GND"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    xs, ys = [p[0] for p in board.outline], [p[1] for p in board.outline]
+    found = free_places(board, "C1", (max(xs) + 3.0, 10.0), 6.0, step=0.5)   # asked for beyond the edge
+    assert found
+    for place in found:
+        for pad in apply(board, [place]).pads:
+            if pad.owner == "C1":
+                assert min(xs) < pad.at[0] < max(xs) and min(ys) < pad.at[1] < max(ys)

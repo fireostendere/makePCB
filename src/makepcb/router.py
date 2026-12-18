@@ -1323,7 +1323,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
           log: Any = None, max_tries: int = 8, guard: PairGuard | None = None,
           patience: int = 120, short_first: bool = False, pairs: bool = False,
-          search: Search | None = None) -> tuple[list[Route], list[str]]:
+          search: Search | None = None, partial: bool = False) -> tuple[list[Route], list[str]]:
     """Routes joining the pieces of these nets inside the box, and the nets left in pieces. Nets that cannot all
     fit take each other up in turn; after `patience` rounds without fewer nets waiting, the state with the fewest
     is returned. `policies`: a policy per net; None: `supply_policies` (pass {} for one width for every net).
@@ -1334,7 +1334,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     pairs it passed PCB-DIFFPAIR on 8 against 9 without (the routes from the pads to the lines are not matched).
     Search controls retry suppression and local-to-full escalation; ordinary nets cannot rip up
     priority nets. Nets within the same priority class still negotiate with one another. With a log, the router
-    also reports fine-pitch via checks before routing each affected net."""
+    also reports fine-pitch via checks before routing each affected net.
+    `partial`: a net with a piece no way leads to keeps the routes of its other pieces (it is still returned as
+    left in pieces, and `log` names the piece); only where nothing was laid across another net's route. Without
+    it one walled-in decoupling capacitor leaves a supply net of thirty pads with no route at all."""
     search = search or Search()
     _check_limits(budget, max_tries)
     if rounds is None:
@@ -1695,6 +1698,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     ends = [pad_of[n] for n in g if n in pad_of]
                     stuck.append(("no free entry at " if not start else "no way from ") + (", ".join(
                         f"{p.owner}.{p.number} ({p.at[0]:.2f}, {p.at[1]:.2f})" for p in ends[:3]) or "a trace"))
+                    if partial and not negotiate:
+                        continue           # the other pieces still get their routes
                     return False, done
                 if direct is not None:
                     raw = r = direct
@@ -1750,7 +1755,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 for c in cells:
                     if occ is not None and occ[c]:     # a cell taken from another net: fought over
                         hist[c] += history
-            return True, done
+            return not stuck, done
 
         pads_of_net = [p for p in current.pads if p.net == net]
         probes = [p for p in pads_of_net if p.part and p.layers and len(p.layers) == 1 and (p.owner, p.number) in fine
@@ -1765,15 +1770,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             stats["pads-checked"] = len(probes)
         stuck: list[str] = []
         ok, new_routes = attempt(False)
+        kept = new_routes if partial else []       # laid round every other route: they cross nothing
         if not ok and any(net in priority or r.net not in priority for r in others):
             stats["negotiated"] += 1
+            stuck.clear()
             ok, new_routes = attempt(True)
         if ok and any(_crosses(r, fixed, pol.via_pad / 2, m.space)
                       for n, _ in reserved for fixed in routed[n] for r in new_routes):
             stuck.append("would cross a priority net")
             ok = False
         tries[net] += 1
-        routed[net] = new_routes if ok else []
+        routed[net] = new_routes if ok else kept
         gone.discard(net)
         detail = ", ".join(f"{k}={v}" for k, v in stats.items())
         if not ok:
@@ -1786,7 +1793,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 gone.add(net)
                 reason = "max_tries" if tries[net] >= max_tries else "defer unchanged"
             if log is not None:
-                log(f"{it:4d} {net:16s} FAIL: {stuck[-1]}, width={pol.width:g}, {reason}, {detail}, queue {len(queue)}")
+                log(f"{it:4d} {net:16s} FAIL: {'; '.join(dict.fromkeys(stuck))}, width={pol.width:g}, {reason}, {detail}"
+                    + (f", {len(kept)} route(s) kept" if kept else "") + f", queue {len(queue)}")
             continue
         copper[net] = tuple((r.width, tuple(r.points), tuple(r.layers), tuple(r.vias), r.via_pad, r.via_drill)
                             for r in new_routes)
