@@ -108,3 +108,11 @@ def test_a_net_through_a_hierarchy_block_is_one_net(tmp_path: Path) -> None:
     gate = next(g for g in run_gates(pcb.write(tmp_path), schematic=sch.write(tmp_path))
                 if g.id == "PCB-NETLIST")
     assert gate.status == "PASS", [f.message for f in gate.findings]
+
+
+def test_a_terminal_on_several_pads_is_numbered_with_an_at_sign(tmp_path: Path) -> None:
+    """DipTrace numbers the pads of one terminal "2@" (a connector's shell tabs): pad 2 of the schematic."""
+    board = base_board().write(tmp_path)
+    text = board.read_text(encoding="utf-8")
+    board.write_text(text.replace("<Number>2</Number>", "<Number>2@</Number>"), encoding="utf-8")
+    assert gate(board, "PCB-NETLIST", schematic=board_schematic().write(tmp_path)).status == "PASS"

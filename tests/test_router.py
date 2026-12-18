@@ -296,6 +296,28 @@ def test_a_route_goes_round_a_route_keepout(tmp_path: Path) -> None:
         outside = (max(ax, bx) <= 9 - half or min(ax, bx) >= 11 + half or max(ay, by) <= 4 - half or min(ay, by) >= 12 + half)
         assert outside, (s.a, s.b)
 
+
+def test_partial_keeps_the_routes_of_a_net_with_one_walled_in_pad(tmp_path: Path) -> None:
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "SIG"}, silk=None)     # SIG at (5, 4)
+    pcb.comp("R2", "Chip", (13, 4), {1: "SIG", 2: "B"}, silk=None)    # SIG at (12, 4)
+    pcb.comp("R5", "Chip", (10, 15), {1: "SIG", 2: "Z"}, silk=None)   # SIG at (9, 15): inside a ring on both layers
+    ring = [(7.5, 13.5), (12.5, 13.5), (12.5, 16.5), (7.5, 16.5), (7.5, 13.5)]
+    for layer in (0, 1):
+        pcb.trace("W", [ring[0], *((x, y, layer, 0.25) for x, y in ring[1:])])
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3)
+    box = (0.5, 0.5, 19.5, 19.5)
+    routes, left = route(board, ["SIG"], box, policy=pol, max_tries=1)
+    assert left == ["SIG"] and routes == []                 # all or nothing
+    lines: list[str] = []
+    routes, left = route(board, ["SIG"], box, policy=pol, max_tries=1, partial=True, log=lines.append)
+    assert left == ["SIG"] and len(routes) == 1             # R1 to R2 is laid, R5 is named
+    assert "R5.1" in lines[-1] and "1 route(s) kept" in lines[-1]
+    after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+    assert after["PCB-CLEARANCE"][0] == "PASS"
+
+
 def test_a_bend_inside_a_vias_pad_slides_out_so_the_trace_goes_straight_into_the_centre(tmp_path: Path) -> None:
     from makepcb.board_gates import JLCPCB_LIMITS
     from makepcb.cleanup import FabSpace
