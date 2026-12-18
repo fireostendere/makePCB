@@ -3554,6 +3554,12 @@ DECOUPLING_MM = 2.0        # a surface-mount capacitor's supply pad to the pin i
                            # caps within 2 mm of IC power pins. Via to ground within 1 mm of cap ground pad.")
 BULK_DECOUPLING_MM = 25.0  # a through-hole (electrolytic) one (RAG "adc-dac": "10-100uF electrolytic within 25mm")
 DECOUPLING_VIA_MM = 1.0    # its ground pad to a ground via or ground through-hole pad
+# Owner, 2026-12-18, on hand soldering with 1 mm between parts: the capacitor nearest the pin keeps DECOUPLING_MM; one
+# that feeds it along the supply trace (the 10 uF behind the 100 nF) may stand up to CHAIN_DECOUPLING_MM off the pin
+CHAIN_DECOUPLING_MM = 4.0
+# Owner, 2026-12-18: on a trace carrying LARGE_CURRENT_A or more (the house threshold of solid pour joints) a capacitor
+# is on the trace when its pad lies on the wide trace itself, no branch: a 0603 pad cannot take the trace in series
+LARGE_CURRENT_A = 1.0
 SUPPLY_NET = re.compile(r"^\+|^(VCC|VDD|VBUS|VIN|VBAT|AVDD|DVDD)", re.I)
 
 
@@ -3580,6 +3586,29 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
     for item in [*board.pads, *board.segments]:
         if item.net:
             nets[item.net].append(item)
+    currents: dict[str, float] = {}
+    copper_oz, rise = DEFAULT_COPPER_OZ, DEFAULT_TEMPERATURE_RISE_C
+    if rules is not None and named:
+        try:
+            currents, copper_oz, rise, _feeds = _rules(rules)
+        except ValueError:      # PCB-WIDTH fails a rules file it cannot trust; here it gives no currents
+            pass
+
+    def amperes(net: str) -> float:
+        return max((a for n, a in currents.items() if n == net or fnmatch.fnmatchcase(net, n)), default=0.0)
+
+    def on_wide_trace(cap: Pad) -> bool:
+        """The pad lies on a trace of a net of LARGE_CURRENT_A or more, as wide as that current asks, that runs on
+        past it: neither end of the trace's segment inside the pad (no branch into it)."""
+        amps = amperes(cap.net or "")
+        if amps < LARGE_CURRENT_A:
+            return False
+        wide = ipc2221_width_mm(amps, copper_oz, rise)
+        return any(s.width >= wide - 1e-9 and distance(s.shape, cap.shape) <= 0.0
+                   and not any(distance(Shape((end,), 0.0), cap.shape) <= 0.0 for end in (s.a, s.b))
+                   for s in nets[cap.net or ""] if isinstance(s, Segment)
+                   and (cap.layers is None or s.layer in cap.layers))
+
     judged = 0
     for ref, pads in sorted(parts.items()):
         if not re.fullmatch(r"C\d+", ref) or len(pads) != 2:
@@ -3597,10 +3626,19 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
         limit = BULK_DECOUPLING_MM if hot[0].through else DECOUPLING_MM
         gap, pin = min(((distance(hot[0].shape, q.shape), q) for q in pins), key=lambda found: found[0])
         where = board.layer_name(next(iter(hot[0].layers))) if hot[0].layers else "board"
+        if gap > limit and not hot[0].through and gap <= CHAIN_DECOUPLING_MM:
+            # behind a nearer capacitor at that pin on the supply trace: fed through it, its pad not reached from the
+            # pin but through that capacitor's
+            copper = nets[hot[0].net]
+            nearer = [q for owner, qs in parts.items() if owner != ref and re.fullmatch(r"C\d+", owner) and len(qs) == 2
+                      for q in qs if q.net == hot[0].net and distance(q.shape, pin.shape) <= DECOUPLING_MM]
+            if any(_reaches(copper, pin, hot[0], None) and not _reaches(copper, pin, hot[0], q) for q in nearer):
+                limit = CHAIN_DECOUPLING_MM
         if gap > limit:
             gate.add(Finding(where, (ref, hot[0].net, pin.label), f"{hot[0].net} pad {gap:.2f} mm from the nearest pin it "
                              f"can serve ({pin.label}): put the capacitor at that pin", hot[0].at, gap, limit))
-        if hot[0].net not in poured and not _fed_through(board, nets[hot[0].net], hot[0], pin):
+        if hot[0].net not in poured and not _fed_through(board, nets[hot[0].net], hot[0], pin) \
+                and not on_wide_trace(hot[0]):
             gate.add(Finding(where, (ref, hot[0].net, pin.label), f"{hot[0].net} reaches {pin.label} without passing "
                              f"{ref}'s pad: route the supply into the capacitor's pad and from there on to the pin, the "
                              "capacitor on the trace, not on a branch off it", hot[0].at))
@@ -3611,6 +3649,34 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
                                  f"the ground pad (nearest {via:.2f} mm)", gnd[0].at, via, DECOUPLING_VIA_MM))
     gate.numbers.update(capacitors=judged)
     return gate.close()
+
+
+def _reaches(copper: list[Pad | Segment], start: Pad, goal: Pad, avoid: Pad | None) -> bool:
+    """Does the net's copper join start to goal without passing the avoided pad (two traces that meet inside it meet
+    through it)?"""
+    def layers(item: Pad | Segment) -> set[int] | None:
+        return {item.layer} if isinstance(item, Segment) else (None if item.layers is None else set(item.layers))
+
+    def touch(a: Pad | Segment, b: Pad | Segment) -> bool:
+        la, lb = layers(a), layers(b)
+        if la is not None and lb is not None and not la & lb:
+            return False
+        if avoid is not None and isinstance(a, Segment) and isinstance(b, Segment) \
+                and distance(a.shape, avoid.shape) <= 0.0 and distance(b.shape, avoid.shape) <= 0.0:
+            return False
+        return distance(a.shape, b.shape) <= 0.0
+
+    items = [q for q in copper if q is not avoid]
+    seen, edge = {id(start)}, [start]
+    while edge:
+        here = edge.pop()
+        if here is goal:
+            return True
+        for q in items:
+            if id(q) not in seen and touch(here, q):
+                seen.add(id(q))
+                edge.append(q)
+    return False
 
 
 def _fed_through(board: Board, copper: list[Pad | Segment], cap: Pad, pin: Pad) -> bool:
