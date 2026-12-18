@@ -18,6 +18,8 @@
   the part's other pins onto that link) and brings the rest of the supply to the
   farthest capacitor only.
 
+- Router: copper laid at a capacitor's pins counts as a chain laid before only
+  when it reaches the capacitor (else the pins' copper was left out of the net).
 - Pairs by name (gates, router, impact): a tail after the mark counts too,
   ESP_DP_SER / ESP_DM_SER (owner, 2026-12-18); one `named_pairs` for all five places.
 - PCB-DECOUPLING (owner, 2026-12-18): a capacitor fed through a nearer one at the

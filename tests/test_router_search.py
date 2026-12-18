@@ -212,3 +212,22 @@ def test_a_capacitor_laid_before_at_its_pin_keeps_the_supply_coming_into_it(tmp_
     plan, _nets, left = router.plan_route(board, (0, 0, 20, 20), nets=["+5V"], rules=rules)
     assert not left and not plan.rejected
     assert not [f for f in decoupling(apply(board, plan.edits), rules).findings if "without" in f.message]
+
+
+def test_copper_laid_at_a_pin_short_of_its_capacitor_is_still_joined(tmp_path):
+    """Run m28: J8's VBUS pins ran to their vias before the router, C51 beside them unjoined. The pins' copper was taken
+    for a chain laid up to C51, given a net of its own, and never joined: UP_VBUS in two pieces."""
+    from makepcb.board_gates import Layout, unrouted
+    from makepcb.cleanup import apply
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"}, silk=None)
+    pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"}, silk=None)
+    pcb.comp("R5", "Chip", (16, 16), {1: "X", 2: "+5V"}, silk=None)
+    pcb.via("GND", (4.3, 10.25))
+    pcb.via("+5V", (8.35, 13.0))
+    pcb.trace("+5V", [(8.35, 10.25), (8.35, 13.0, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 20), nets=["+5V"])
+    assert not left and not plan.rejected
+    after = apply(board, plan.edits)
+    assert not [f for f in unrouted(Layout(after)).findings if "+5V" in str(f.objects)]
