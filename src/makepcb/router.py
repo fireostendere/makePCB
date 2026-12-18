@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fnmatch
 import heapq
 import math
+import re
 import sys
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -32,9 +34,9 @@ from typing import Any
 import numpy as np
 
 from .board_gates import JLCPCB_LIMITS, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
-from .board_reader import Board, Pad, read_board
+from .board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
-from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, turn
+from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, links, turn
 from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
 from .geom import Point, Shape, distance
 from .route_guides import read_guides
@@ -2153,6 +2155,129 @@ def _edit(r: Route, pol: Policy, board: Board | None = None) -> dict[str, Any]:
             "points": [list(p) for p in pts], "layers": layers, "vias": [list(p) for p in r.vias]}
 
 
+def _straight(path: list[Point]) -> list[Point] | None:
+    """The path without repeated or in-line points; None when it turns back or more than 45 degrees anywhere."""
+    pts: list[Point] = []
+    for p in path:
+        if pts and math.dist(p, pts[-1]) < 1e-3:
+            continue
+        if len(pts) >= 2:
+            ux, uy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+            vx, vy = p[0] - pts[-1][0], p[1] - pts[-1][1]
+            cos = (ux * vx + uy * vy) / math.hypot(ux, uy) / math.hypot(vx, vy)
+            if cos > 1 - 1e-9:
+                pts[-1] = p
+                continue
+            if cos < math.cos(math.radians(45)) - 1e-6:
+                return None
+        pts.append(p)
+    return pts
+
+
+def _decoupling_chains(board: Board, nets: list[str], rules: Path | None, policy: Policy,
+                       spec: dict[str, Any]) -> tuple[list[dict[str, Any]], Board]:
+    """Supply capacitors on the supply trace (PCB-DECOUPLING): per part and supply net, the capacitors whose supply pad
+    stands within DECOUPLING_MM of a pin of the part, still bare of copper with the part's pins of the net, are chained
+    farthest -> ... -> nearest -> the nearest pin, the part's other pins of the net to that pin, square into the pads,
+    each link the shortest 0/45 way that keeps the fab's limits. Returns those edits, laid after the rest, and the board
+    to route the rest on: the chain's pads but the farthest capacitor's under a net of their own, and the chain's
+    links a keep-out the fab's gap wide (all but the farthest capacitor's own pad), so the rest of the supply comes to
+    the farthest capacitor and to nothing else of the chain. A part whose chain cannot be laid so is left to the
+    router as it is."""
+    from .board_gates import DECOUPLING_MM, SUPPLY_NET, is_ground
+    named = list((_rules_data(rules).get("nets") or {}).keys())
+    supply = lambda n: bool(SUPPLY_NET.match(n)) or any(fnmatch.fnmatchcase(n, x) for x in named)  # noqa: E731
+    parts: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if p.owner and not p.via:
+            parts[p.owner].append(p)
+    bare = lambda p: not any(distance(p.shape, s.shape) <= 0.0 for s in board.segments if s.net == p.net)  # noqa: E731
+    groups: dict[tuple[str, str], list[Pad]] = defaultdict(list)
+    for ref, pads in parts.items():
+        hot = [p for p in pads if p.net and not is_ground(p.net)]
+        if not (re.fullmatch(r"C\d+", ref) and len(pads) == 2 and len(hot) == 1 and hot[0].net in nets
+                and supply(hot[0].net) and any(is_ground(p.net) for p in pads) and not hot[0].through):
+            continue
+        pins = [q for owner, qs in parts.items() if owner != ref and (len(qs) >= 3 or re.fullmatch(r"L\d+", owner))
+                for q in qs if q.net == hot[0].net]
+        if pins:
+            gap, pin = min(((distance(hot[0].shape, q.shape), q) for q in pins), key=lambda found: found[0])
+            if gap <= DECOUPLING_MM:
+                groups[(pin.owner, hot[0].net)].append(hot[0])
+    space = FabSpace(board, spec)
+    edits: list[dict[str, Any]] = []
+    masked: dict[int, str] = {}          # id of a pad -> its net of its own while the rest is routed
+    keep: list[tuple[frozenset[int] | None, Shape]] = []
+    for (owner, net), caps in sorted(groups.items()):
+        pins = [q for q in parts[owner] if q.net == net]
+        if not all(bare(p) for p in [*pins, *caps]):
+            continue
+        layers = set.intersection(*(set(p.layers) if p.layers is not None else set(board.layers) for p in [*pins, *caps]))
+        if not layers:
+            continue
+        layer = min(layers)
+        caps = sorted(caps, key=lambda c: -min(distance(c.shape, q.shape) for q in pins))
+        nearest = min(pins, key=lambda q: distance(q.shape, caps[-1].shape))
+        wanted = list(zip([*caps], [*caps[1:], nearest])) + [(q, None) for q in pins if q is not nearest]
+        want = supply_policies(board, [net], rules, policy).get(net, policy).width
+        laid: list[tuple[float, list[Point], Point]] = []
+        for a, b in wanted:
+            best = None
+            for width in sorted({want, 0.5, 0.4, 0.3, policy.width}, reverse=True):
+                if width > want + 1e-9:
+                    continue
+                for e1, _d in entries(a, width):
+                    if b is not None:
+                        ways = [[a.at, *way, b.at] for e2, _d2 in entries(b, width) for way in links(e1, e2)]
+                    else:
+                        # another pin of the part: a T at 45 degrees or square onto the link past the nearest capacitor
+                        ways = []
+                        last = laid[len(caps) - 1][1]
+                        for p0, p1 in zip(last, last[1:]):
+                            for dx, dy in DIRS:
+                                n = math.hypot(dx, dy)
+                                ux, uy = dx / n, dy / n
+                                sx, sy = p1[0] - p0[0], p1[1] - p0[1]
+                                den = ux * sy - uy * sx
+                                if abs(den) < 1e-9:
+                                    continue
+                                t = ((p0[0] - e1[0]) * sy - (p0[1] - e1[1]) * sx) / den
+                                v = ((p0[0] - e1[0]) * uy - (p0[1] - e1[1]) * ux) / den
+                                if t > 1e-6 and 0.0 <= v <= 1.0:
+                                    ways.append([a.at, e1, (round(e1[0] + t * ux, 4), round(e1[1] + t * uy, 4))])
+                    for way in ways:
+                        path = _straight(way)
+                        if path is None or any(not space.segment_ok(Shape((p, q), width / 2), layer, net)
+                                               for p, q in zip(path, path[1:])):
+                            continue
+                        cost = sum(math.dist(p, q) for p, q in zip(path, path[1:])) + 0.4 * (len(path) - 2)
+                        if best is None or cost < best[0]:
+                            best = (cost, width, path, e1)
+                if best is not None:
+                    break
+            if best is None:
+                break
+            laid.append(best[1:])
+        if len(laid) != len(wanted):
+            continue
+        for k, (width, path, e1) in enumerate(laid):
+            edits.append({"op": "add", "net": net, "width": width,
+                          "via": {"pad": policy.via_pad, "drill": policy.via_drill},
+                          "points": [list(p) for p in path], "layers": [board.layer_name(layer)] * (len(path) - 1),
+                          "vias": []})
+            for p, q in zip(path, path[1:]):
+                space.add(layer, Shape((p, q), width / 2), net, "trace")
+            # the farthest capacitor's own pad stays open to the rest: its link is kept out from where it leaves it
+            ways = [e1, *path[1:]] if k == 0 else path
+            keep += [(frozenset({layer}), Shape((p, q), width / 2 + space.space)) for p, q in zip(ways, ways[1:])
+                     if math.dist(p, q) > 1e-6]
+        masked.update({id(p): f"{net}@{owner}" for p in [*pins, *caps[1:]]})
+    if not edits:
+        return [], board
+    pads = [dataclasses.replace(p, net=masked[id(p)]) if id(p) in masked else p for p in board.pads]
+    return edits, dataclasses.replace(board, pads=pads, keepouts=[*board.keepouts, *keep])
+
+
 def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
                rules: Path | None = None, width: float | None = None, search: Search | None = None,
                budget: int = 400_000, max_tries: int = 8, log: Any = None) -> tuple[Plan, list[str], list[str]]:
@@ -2179,9 +2304,11 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     if not nets:
         return guarded_route(before, before, [], box, [], [], width), [], []
     policy = Policy(width=width)
-    routes, left = route(board, nets, box, rules=rules, policy=policy, search=search, budget=budget,
+    spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
+    chains, work = _decoupling_chains(board, nets, rules, policy, spec if isinstance(spec, dict) else {})
+    routes, left = route(work, nets, box, rules=rules, policy=policy, search=search, budget=budget,
                          max_tries=max_tries, log=log)
-    edits = [_edit(r, policy, board) for r in routes]
+    edits = [_edit(r, policy, board) for r in routes] + chains
     after = Snapshot(apply(board, edits), rules) if edits else before
     plan = guarded_route(before, after, edits, box, nets, left, width)
     if plan.rejected:

@@ -157,3 +157,27 @@ def test_run_flood_matches_reference_cell_flood():
                     reached.add(cell)
                     todo.append(cell)
         assert router._reachable(free, starts, goal, via, [0, 2]) == bool(reached.intersection(goals))
+
+
+def test_a_supply_runs_into_its_capacitors_and_on_to_the_pins(tmp_path):
+    """Reviewer, 2026-12-18: "а чо он не кладет конденсаторы прям на дорожки?". The router chains C2 -> C1 -> U1 pad 1
+    (U1 pad 2 onto that) and brings the rest of +5V to C2 only: PCB-DECOUPLING passes."""
+    from makepcb import router
+    from makepcb.board_gates import decoupling
+    from makepcb.cleanup import apply
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 2: "+5V", 9: "GND"}, silk=None)
+    pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"}, silk=None)
+    pcb.comp("C2", "Chip", (6.0, 12.0), {1: "GND", 2: "+5V"}, silk=None)
+    pcb.comp("R5", "Chip", (16, 4), {1: "X", 2: "+5V"}, silk=None)
+    pcb.via("GND", (4.3, 10.25))
+    pcb.via("GND", (4.3, 12.0))
+    board = read_board(pcb.write(tmp_path))
+    rules = tmp_path / "rules.json"
+    rules.write_text('{"nets": {"+5V": 0.5}}')
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 20), nets=["+5V"], rules=rules)
+    assert not left and not plan.rejected
+    assert [e["points"] for e in plan.edits[1:]] == [[[7.0, 12.0], [7.0, 10.25]], [[7.0, 10.25], [8.35, 10.25]],
+                                                     [[8.35, 9.75], [8.35, 10.25]]]
+    assert plan.edits[0]["points"][-1] == [7.0, 12.0]          # the rest of the supply comes to C2
+    assert not decoupling(apply(board, plan.edits), rules).findings

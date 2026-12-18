@@ -13,7 +13,15 @@
   by default.
 
 - PCB-DECOUPLING: the supply runs into the capacitor's pad and on to the pin, the
-  capacitor on the trace, not on a branch off it.
+  capacitor on the trace, not on a branch off it. The router lays it so: per part
+  and supply net it chains the capacitors at the part (farthest -> nearest -> pin,
+  the part's other pins onto that link) and brings the rest of the supply to the
+  farthest capacitor only.
+
+- `python -m makepcb.placement <board> --out edits.json [--rules]` (legalize): moves
+  the smaller part of each pair PCB-SPACING fails to the nearest place that keeps
+  the gaps, a part under another's body out from under it, a supply capacitor
+  within reach of its pin.
 
 - PCB-REFDES and PCB-SILK read a positioned marking as DipTrace draws it: the
   offset in the board's frame and the letters at the marking's own angle, whatever

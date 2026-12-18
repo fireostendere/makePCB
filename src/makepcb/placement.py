@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
+from pathlib import Path
 from typing import Any
 
-from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, hand_gap
+from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data, hand_gap
 from .board_reader import Board, Pad
 from .geom import Shape, box_of, distance, point_in_polygon
 
@@ -269,3 +271,117 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
             log(f"{ref}: {total[ref]['dx']:+.2f}, {total[ref]['dy']:+.2f}, turned {pick['rotate']:.0f}")
     moves = [e for e in total.values() if abs(e["dx"]) > 1e-6 or abs(e["dy"]) > 1e-6 or e["rotate"]]
     return board, moves, unplaced
+
+
+def legalize(board: Board, rules: Path | None = None, *, radius: float = 3.0, step: float = 0.1,
+             passes: int = 4, log: Any = None) -> tuple[Board, list[dict[str, Any]], list[tuple[str, ...]]]:
+    """Move parts until PCB-SPACING passes: of each pair too close for its assembly (hand soldering by default) the
+    part with fewer pads, never one with more than four or a connector or module, goes to the nearest free place
+    within `radius`, turned as it is; a part under another's body comes out from under it; a supply capacitor stays
+    within PCB-DECOUPLING's reach of the pin it serves. Returns the board, one move edit per part moved (from where it
+    was) and the pairs left as they were."""
+    from .board_gates import DECOUPLING_MM, bodies, hand_assembly, is_ground, spacing
+    from .cleanup import apply
+    data = _rules_data(rules) if rules is not None else {}
+    hand = hand_assembly(data)
+    spec = data.get("fab", JLCPCB_LIMITS)
+    pads_of = lambda b, r: [p for p in b.pads if p.owner == r and not p.via]  # noqa: E731
+    home = {}
+    boxes = bodies(board)
+    side_of = {board.layer_name(k): k for k in board.layers}
+
+    def under_body(b: Board, ref: str) -> bool:
+        mine = pads_of(b, ref)
+        side = _side(mine, b)
+        return any(r != ref and side_of.get(s) in side and any(x0 < p.at[0] < x1 and y0 < p.at[1] < y1 for p in mine)
+                   for r, (s, (x0, y0, x1, y1)) in boxes.items())
+
+    def serves(b: Board, ref: str) -> tuple[Pad, float] | None:
+        """A supply capacitor's supply pad and how far it may stand from its nearest pin, None for other parts."""
+        mine = pads_of(b, ref)
+        hot = [p for p in mine if p.net and not is_ground(p.net)]
+        if not (ref.startswith("C") and len(mine) == 2 and len(hot) == 1 and any(is_ground(p.net) for p in mine)):
+            return None
+        return hot[0], DECOUPLING_MM
+
+    def pin_gap(b: Board, ref: str) -> float:
+        hot, _ = serves(b, ref)
+        counts: dict[str, int] = {}
+        for p in b.pads:
+            if p.owner and not p.via:
+                counts[p.owner] = counts.get(p.owner, 0) + 1
+        return min((distance(hot.shape, q.shape) for q in b.pads if q.net == hot.net and q.owner != ref and not q.via
+                    and (counts.get(q.owner, 0) >= 3 or q.owner.startswith("L"))), default=0.0)
+
+    left: list[tuple[str, ...]] = []
+    for _ in range(passes):
+        findings = [f for f in spacing(board, rules).findings if f.where != "rules"]
+        if not findings:
+            break
+        moved, left = set(), []
+        for f in findings:
+            if "body" in f.message:
+                candidates = [f.objects[0]]
+            else:
+                counts = {r: len(pads_of(board, r)) for r in f.objects}
+                # the smaller part first, the other if the smaller finds no place
+                candidates = sorted((r for r in f.objects if counts[r] <= 4 and hand_gap(board, r) == hand_gap(board)),
+                                    key=lambda r: (counts[r], r))
+            if any(r in moved for r in f.objects):
+                continue           # judged again next pass, from where the part now stands
+            for ref in candidates:
+                reach = serves(board, ref)
+                limit = max(reach[1], pin_gap(board, ref)) if reach else None
+                here = centre(pads_of(board, ref))
+                found = sorted(free_places(board, ref, here, radius, step=step, angles=(0.0,), spec=spec, hand=hand),
+                               key=lambda e: e["distance"])
+                for e in found:
+                    trial = apply(board, [{k: v for k, v in e.items() if k not in ("distance", "in_the_way")}])
+                    if under_body(trial, ref) or (limit is not None and pin_gap(trial, ref) > limit + 1e-6):
+                        continue
+                    board = trial
+                    home.setdefault(ref, here)
+                    moved.add(ref)
+                    if log is not None:
+                        log(f"{ref}: {e['dx']:+.2f}, {e['dy']:+.2f} ({', '.join(f.objects)})")
+                    break
+                if ref in moved:
+                    break
+            else:
+                left.append(f.objects)
+        if not moved:
+            break
+    edits = []
+    for ref, was in home.items():
+        now = centre(pads_of(board, ref))
+        edits.append({"op": "move", "ref": ref, "rotate": 0.0, "about": list(was),
+                      "dx": round(now[0] - was[0], 4), "dy": round(now[1] - was[1], 4)})
+    return board, edits, left
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import json
+    import sys
+    from .board_reader import read_board
+    parser = argparse.ArgumentParser(prog="makepcb.placement", description="Move parts until PCB-SPACING passes "
+                                     "(hand soldering by default; the rules file's \"assembly\": \"machine\" for "
+                                     "machine assembly): writes the move edits.")
+    parser.add_argument("board", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--rules", type=Path)
+    parser.add_argument("--radius", type=float, default=3.0, help="mm a part may move (default 3)")
+    args = parser.parse_args(argv)
+    try:
+        _board, edits, left = legalize(read_board(args.board), args.rules, radius=args.radius,
+                                       log=lambda line: print(line, file=sys.stderr))
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    args.out.write_text(json.dumps({"schema": "makepcb.edits.v1", "edits": edits, "left": left}, indent=1))
+    print(f"{len(edits)} parts moved, {len(left)} pairs left: {left}")
+    return 0 if not left else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

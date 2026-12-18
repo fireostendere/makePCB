@@ -95,3 +95,17 @@ def test_no_free_place_lies_outside_the_outline(tmp_path: Path) -> None:
         for pad in apply(board, [place]).pads:
             if pad.owner == "C1":
                 assert min(xs) < pad.at[0] < max(xs) and min(ys) < pad.at[1] < max(ys)
+
+
+def test_legalize_moves_the_smaller_part_until_a_soldering_iron_fits(tmp_path: Path) -> None:
+    """R3 stands 0.3 mm from U1's pads: legalize moves R3 (fewer pads), not U1, and PCB-SPACING passes after."""
+    from makepcb.board_gates import spacing
+    from makepcb.placement import legalize
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "A", 2: "B", 9: "GND"}, silk=None)
+    pcb.comp("R3", "Chip", (6.6, 10), {1: "A", 2: "C"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    assert spacing(board).status == "FAIL"
+    after, edits, left = legalize(board)
+    assert [e["ref"] for e in edits] == ["R3"] and not left
+    assert spacing(after).status == "PASS"
