@@ -261,3 +261,42 @@ def test_the_supply_runs_into_the_capacitor_and_on_to_the_pin(tmp_path: Path) ->
     assert "without passing" not in text(decoupling(board(inline=True)))
     gate = decoupling(board(inline=False))
     assert gate.status == "FAIL" and "+5V reaches U1 pad 1 without passing C1's pad" in text(gate)
+
+
+def test_a_bigger_capacitor_behind_the_nearest_one_may_stand_further(tmp_path: Path) -> None:
+    """Owner, 2026-12-18: with 1 mm for the iron the 10 uF behind the 100 nF stands past 2 mm. Fed through the
+    nearer capacitor it may stand up to 4 mm off; alone at that distance it fails."""
+    def board(chained: bool) -> Path:
+        pcb = Pcb()
+        pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"})
+        pcb.comp("C2", "Chip", (6.0, 13.5), {1: "GND", 2: "+5V"})      # +5V pad at (7, 13.5), past 2 mm off pin 1
+        pcb.comp("R5", "Chip", (8, 16), {1: "X", 2: "+5V"})
+        pcb.via("GND", (4.3, 13.5))
+        pcb.trace("+5V", [(9, 16), (7, 16, 0, 0.5), (7, 13.5, 0, 0.5)])
+        if chained:
+            pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"})
+            pcb.via("GND", (4.3, 10.25))
+            pcb.trace("+5V", [(7, 13.5), (7, 10.25, 0, 0.5)])
+            pcb.trace("+5V", [(7, 10.25), (8.35, 10.25, 0, 0.5)])
+        else:
+            pcb.trace("+5V", [(7, 13.5), (8.35, 13.5, 0, 0.5), (8.35, 10.25, 0, 0.5)])
+        return pcb.write(tmp_path)
+    assert "from the nearest pin" not in text(decoupling(board(chained=True)))
+    assert "+5V pad 2.68 mm from the nearest pin" in text(decoupling(board(chained=False)))
+
+
+def test_a_capacitor_on_a_wide_high_current_trace_is_on_it(tmp_path: Path) -> None:
+    """Owner, 2026-12-18: 3 A cannot pass a 0603 pad in series; its pad lying on the wide trace counts as on it. At
+    0.5 A the same pad off a 1.4 mm trace that runs past it is a branch."""
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"})
+    pcb.comp("C1", "Chip", (6.0, 10.75), {1: "GND", 2: "+5V"})
+    pcb.comp("R5", "Chip", (2, 10.25), {1: "X", 2: "+5V"})
+    pcb.via("GND", (4.3, 11.9))
+    pcb.trace("+5V", [(3, 10.25), (8.35, 10.25, 0, 1.4)])
+    path = pcb.write(tmp_path)
+    for amps, passes in ((3.0, True), (0.5, False)):
+        rules = tmp_path / f"rules{amps}.json"
+        rules.write_text(f'{{"nets": {{"+5V": {amps}}}}}')
+        gate = next(g for g in run_gates(path, rules=rules) if g.id == "PCB-DECOUPLING")
+        assert ("without passing" not in text(gate)) == passes, amps

@@ -18,6 +18,9 @@
   the part's other pins onto that link) and brings the rest of the supply to the
   farthest capacitor only.
 
+- PCB-DECOUPLING (owner, 2026-12-18): a capacitor fed through a nearer one at the
+  same pin may stand up to 4 mm off it; on a trace of 1 A or more a capacitor whose
+  pad lies on the wide trace, which runs on past it, counts as on the trace.
 - Router: no 0.2 mm fall-back for a whole route (an ordinary signal stays at the
   signal width; one narrow net had the route guard turn down the whole plan), and a
   capacitor chain laid before the router keeps the rest of the supply coming into
