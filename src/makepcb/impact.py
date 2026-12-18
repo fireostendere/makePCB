@@ -17,7 +17,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from .board_gates import DIFFPAIR_SUFFIXES, Layout, _islands, _pieces
+from .board_gates import Layout, _islands, _pieces, named_pairs
 from .electrical_gates import _rules_data
 from .board_reader import Board, Pour, read_board
 from .geom import Box, Grid, Shape, box_gap, box_of, box_union
@@ -98,10 +98,7 @@ def _fill_key(p: Pour) -> tuple | None:
 
 def _inferred_pairs(board: Board) -> set[tuple[str, str]]:
     names = {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
-    return {(p, n) for p, n, _ in board.diff_pairs} | {
-        (p, p[:-len(pos)] + neg) for p in names for pos, neg in DIFFPAIR_SUFFIXES
-        if p.endswith(pos) and p[:-len(pos)] + neg in names
-    }
+    return {(p, n) for p, n, _ in board.diff_pairs} | set(named_pairs(names))
 
 
 def _rules_sha(path: Path | None) -> str | None:
