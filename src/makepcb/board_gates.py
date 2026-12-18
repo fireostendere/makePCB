@@ -756,14 +756,34 @@ def stale_fill(board: Board) -> dict[str, int]:
     return stale
 
 
-SOLID_JOINT_PARTS = re.compile(r"(C|D)\d")     # capacitors and diodes by RefDes
+# protection parts by the part number in their value: TVS diodes (SMAJ/SMBJ/SMCJ, P6KE, 1.5KE, ...) and ESD arrays
+PROTECTION_PARTS = re.compile(r"^(SM[ABCF]J|SMF\d|P[46]KE|1\.?5KE|PESD|TPD\d|USBLC|SRV0|PRTR|RCLAMP|LESD|SP0\d|NUP\d)"
+                              r"|\b(TVS|ESD)", re.IGNORECASE)
 
 
-def pour(layout: Layout, stale: dict[str, int] | None = None) -> GateResult:
+def solid_joints(board: Board, rules_data: dict[str, Any]) -> dict[tuple[str, str], str]:
+    """(RefDes, pad number) -> why the pad joins its pour solid, not by thermal spokes: every pad of a protection part
+    (owner, 2026-12-18: "защитный диод должен быть без термобарьера": a spoke is a neck the surge current burns through),
+    and the rules file's `solid_pour_joints` ({"D11": why, "J1.A12": why}: a part or one of its pads that its data
+    sheet says to join solid, or that a large current runs through, even in theory: from 1 A, house)."""
+    found = {(pad.owner, pad.number): f"{pad.owner} is a protection part ({value})"
+             for pad in board.pads if pad.part for refdes, value in board.parts
+             if refdes == pad.owner and PROTECTION_PARTS.search(value)}
+    for name, why in (rules_data.get("solid_pour_joints") or {}).items():
+        ref, _, number = name.partition(".")
+        found.update({(pad.owner, pad.number): str(why) for pad in board.pads
+                      if pad.part and pad.owner == ref and number in ("", pad.number)})
+    return found
+
+
+def pour(layout: Layout, stale: dict[str, int] | None = None, rules: Path | None = None) -> GateResult:
     """`stale`: stale_fill of the board as saved, when the gates judge copper computed here."""
     board = layout.board
-    gate = GateResult("PCB-POUR", "poured GND planes on both outer layers, thermals on "
-                      "through-hole pads")
+    gate = GateResult("PCB-POUR", "poured GND planes on both outer layers, thermal spokes on the pads they join "
+                      "(solid where a protection part, the data sheet or a large current asks for it)")
+    data = _rules_data(rules)
+    solid = solid_joints(board, data)
+    exposed = {(p.owner, p.number) for _, p in _thermal_pads(board, data)}   # joined solid by design, their vias too
     outer = list(dict.fromkeys([board.layers[0], board.layers[-1]])) if board.layers else []
     holes = sum(1 for pad in board.pads if pad.through and not pad.via and is_ground(pad.net))
     poured = 0
@@ -782,17 +802,34 @@ def pour(layout: Layout, stale: dict[str, int] | None = None) -> GateResult:
                 gate.add(Finding(board.layer_name(layer), (item.net or "",),
                                  f"through-hole pads join the pour '{item.spoke or 'unset'}', "
                                  "not by thermal spokes", measured=float(holes)))
-            # a spoke is a neck in the path of the current a capacitor or a protection part is there to carry
-            # (owner, 2026-12-16, on a TVS diode: "отгорит дорожка к защите"; on a capacitor: "не надо добавлять
-            # сопротивление конденсатору")
-            necked = sorted({pad.owner for pad in board.pads if pad.net == item.net and not pad.via
-                             and not pad.through and pad.on(layer) and SOLID_JOINT_PARTS.match(pad.owner)
-                             and point_in_polygon(pad.at, item.outline)})
-            if necked and "spoke" in item.smd_spoke.casefold():
+            # thermal spokes by default, so the joint solders; solid where a spoke would be a neck in a current's path
+            # (owner, 2026-12-18: "по умолчанию они должны быть везде, но в некоторых случаях - нет"; this replaces
+            # 2026-12-16's solid joints for every capacitor and diode)
+            necked, solid_by_default = [], []
+            for pad in board.pads:
+                if (pad.net != item.net or not pad.part or pad.through or not pad.on(layer)
+                        or not point_in_polygon(pad.at, item.outline)):
+                    continue
+                joint = pad.pour_joints.get(layer, pad.pour_joints.get(-1)) or item.smd_spoke
+                if joint == "none":
+                    continue
+                key = (pad.owner, pad.number)
+                if key in solid and "spoke" in joint.casefold():
+                    necked.append(pad)
+                elif key not in solid and key not in exposed and "spoke" not in joint.casefold():
+                    solid_by_default.append(pad)
+            for pad in necked:
+                gate.add(Finding(board.layer_name(layer), (pad.label, item.net or ""),
+                                 f"joins the pour by spokes ('{pad.pour_joints.get(layer, pad.pour_joints.get(-1)) or item.smd_spoke}'):"
+                                 f" join it solid (DipTrace: the pad's own thermal setting, Connect Yes, Direct), "
+                                 f"{solid[(pad.owner, pad.number)]}", pad.at))
+            if solid_by_default:
+                names = sorted({f"{p.owner}.{p.number}" for p in solid_by_default})
                 gate.add(Finding(board.layer_name(layer), (item.net or "",),
-                                 f"{len(necked)} capacitor(s) and diode(s) ({', '.join(necked[:5])}"
-                                 f"{', ...' if len(necked) > 5 else ''}) join the pour by spokes "
-                                 f"('{item.smd_spoke}'): join surface-mount pads solid", measured=float(len(necked))))
+                                 f"{len(names)} surface-mount pad(s) ({', '.join(names[:5])}{', ...' if len(names) > 5 else ''})"
+                                 " join the pour solid: thermal spokes are the default; a pad its data sheet or a large "
+                                 "current (from 1 A) asks to join solid goes in the rules file's solid_pour_joints, "
+                                 "with why", measured=float(len(names))))
     if stale is None:
         stale = stale_fill(board)
     for where, count in sorted(stale.items()):
@@ -3789,7 +3826,7 @@ def run_board_gates(
     board = refill_pours(saved) if why else saved
     board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
-    return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale),
+    return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale, rules),
             stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),

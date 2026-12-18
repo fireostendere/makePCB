@@ -320,9 +320,12 @@ class Pcb:
              nets: dict[int, str], *, angle: float = 0.0, side: str = "Top",
              silk: tuple[float, float] | None = (0.0, 2.0), font: float = 3.0,
              mark: str = 'Align="Position" Angle="0"', value: str = "",
-             internal: dict[int, int] | None = None) -> None:
+             internal: dict[int, int] | None = None, solid: tuple[int, ...] = ()) -> None:
+        """`solid`: pads joined to every pour solid by their own thermal setting (DipTrace <CustomSpokes>)."""
+        spokes = '<CustomSpokes><CustomSpoke Lay="-1" Type="1" Spoke="0" Width="0.3"/></CustomSpokes>'
         pads = "".join(f'<Pad Id="{pad}" NetId="{self._net(net)}" '
-                       f'InternalConnection="{(internal or {}).get(pad, -1)}"/>'
+                       f'InternalConnection="{(internal or {}).get(pad, -1)}"'
+                       + (f'>{spokes}</Pad>' if pad in solid else '/>')
                        for pad, net in nets.items())
         x, y = silk or (0.0, 0.0)
         self.components.append(

@@ -1,6 +1,11 @@
 # Release notes
 
-## Unreleased
+## 0.2.0
+
+- PCB-POUR: thermal spokes are the default on SMD pads; protection parts (TVS, ESD
+  arrays) and the pads the rules file's `solid_pour_joints` names (data sheet, 1 A or
+  more) must join solid by their own DipTrace thermal setting, which the board reader
+  now reads (`Pad.pour_joints`). Replaces solid joints for every capacitor and diode.
 
 - Check a SHA-pinned firmware pin contract at schematic and PCB stages via
   CLI, MCP and project handoff. Keep static FW-PINS evidence separate from

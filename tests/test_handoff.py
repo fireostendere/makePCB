@@ -221,7 +221,7 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     assert report["status"] == "BLOCKED" and report["stage"] == "board"
     assert {gate["id"]: gate["status"] for gate in report["design_gates"]} == {
         "PCB-UNROUTED": "PASS", "PCB-ANGLES": "FAIL", "PCB-WIDTH": "FAIL", "PCB-VIAS": "PASS",
-        "PCB-POUR": "FAIL", "PCB-STITCH": "PASS", "PCB-SILK": "REMARK", "PCB-DIFFPAIR": "FAIL", "PCB-REFPLANE": "PASS",
+        "PCB-POUR": "PASS", "PCB-STITCH": "PASS", "PCB-SILK": "REMARK", "PCB-DIFFPAIR": "FAIL", "PCB-REFPLANE": "PASS",  # POUR: SMD spokes are the default since 2026-12-18
         "PCB-CLEARANCE": "PASS", "PCB-FAB": "PASS", "PCB-FABLIMITS": "FAIL", "PCB-LANDPATTERN": "FAIL",
         "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
         "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-PIN1": "REMARK", "PCB-POUREDGE": "PASS",
