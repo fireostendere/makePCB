@@ -509,9 +509,10 @@ def test_every_refdes_is_on_its_silk_readable_and_clear_of_pads(tmp_path: Path) 
     assert "RefDes is not on the silk of its side" in text(result)
 
 
-def test_a_positioned_refdes_turns_with_its_part(tmp_path: Path) -> None:
-    """DipTrace draws a marking's offset in the part's frame and adds the part's angle to the text's, on the bottom
-    side too; Vert="Bottom" is the descent line, 0.243 mm/pt under the middle of the letters (its own PDF, 2026-12-08)."""
+def test_a_positioned_refdes_keeps_the_board_frame_of_a_turned_part(tmp_path: Path) -> None:
+    """DipTrace draws a marking at its offset in the board's frame and its letters at the marking's own angle, whatever
+    the part's angle, on the bottom side too; Vert="Bottom" is the descent line, 0.243 mm/pt under the middle of the
+    letters (its own PDF of Rev I run-m27: 149 texts, 90 on turned parts)."""
     from makepcb.board_reader import read_board
     pcb = base_board()
     pcb.comp("Q1", "Chip", (10, 30), {1: "A", 2: "B"}, angle=math.pi / 2, silk=(2.0, 0.0))
@@ -522,8 +523,8 @@ def test_a_positioned_refdes_turns_with_its_part(tmp_path: Path) -> None:
     path.write_text(path.read_text().replace('Vert="Center" X="0.0" Y="-2.0"', 'Vert="Bottom" X="0.0" Y="-2.0"'))
     marks = {t.owner: t for t in read_board(path).texts if t.owner == t.text}
     centre = {r: [round(c, 3) for c in marks[r].shape.centre()] for r in ("Q1", "Q2", "Q3")}
-    assert centre == {"Q1": [10.0, 32.0], "Q2": [20.0, 28.0], "Q3": [30.0, round(28.0 + 0.243 * 3, 3)]}
-    assert math.isclose(marks["Q1"].angle, math.pi / 2) and math.isclose(marks["Q2"].angle, 1.5 * math.pi, rel_tol=1e-6)
+    assert centre == {"Q1": [12.0, 30.0], "Q2": [20.0, 32.0], "Q3": [30.0, round(28.0 + 0.243 * 3, 3)]}
+    assert marks["Q1"].angle == 0.0 and math.isclose(marks["Q2"].angle, math.pi / 2, rel_tol=1e-6)
 
 
 # ------------------------------------------------------------------------- PCB-PAIRFANOUT

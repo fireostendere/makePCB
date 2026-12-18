@@ -660,19 +660,19 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                 layer = f"{'Bottom' if under else 'Top'} {kind}"
                 placed = mark.get("Align") == "Position"
                 size = marking_size(value, points or 0.0)
-                # DipTrace draws a positioned marking in its part's frame: the offset turns with the part
-                # and the text's angle is the part's plus the marking's, on the bottom side too (not
-                # mirrored); Vert="Bottom" is the font's descent line, the middle of the letters
-                # text.MARK_DESCENT_MM_PER_PT above it (DipTrace's own PDF of a refilled board, 2026-12-08)
+                # DipTrace draws a positioned marking at its offset in the board's frame and its letters at
+                # the marking's own angle, whatever the part's angle (its own PDF of Rev I run-m27: 149 of
+                # 149 texts, 90 of them on turned parts, 0.0-0.6 mm off; the part's frame was 2-13 mm off);
+                # Vert="Bottom" is the font's descent line, text.MARK_DESCENT_MM_PER_PT under the letters' middle
                 spin, vert = _f(mark, "Angle"), mark.get("Vert") or "Center"
-                anchor = (_f(mark, "X"), _f(mark, "Y"))
+                anchor = (at[0] + _f(mark, "X"), at[1] + _f(mark, "Y"))
                 if vert == "Bottom":  # Top is measured on a schematic only, so it keeps the plain box here
                     anchor, vert = marking_anchor(anchor, vert, points or 0.0, spin), "Center"
-                corners = [transform(p, at=at, angle=angle) for p in text_corners(
-                    anchor, size, mark.get("Horz") or "Center", vert, spin)] if placed else [at]
+                corners = text_corners(anchor, size, mark.get("Horz") or "Center", vert,
+                                       spin) if placed else [at]
                 texts.append(BoardText(layer, refdes, value, Shape(tuple(corners), filled=placed),
                                        HEIGHT_MM_PER_PT * points if points else None,
-                                       angle + spin, _mirrored(mark), placed))
+                                       spin, _mirrored(mark), placed))
 
     segments: list[Segment] = []
     turns: list[Turn] = []
