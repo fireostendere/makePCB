@@ -2210,9 +2210,17 @@ def _decoupling_chains(board: Board, nets: list[str], rules: Path | None, policy
     edits: list[dict[str, Any]] = []
     masked: dict[int, str] = {}          # id of a pad -> its net of its own while the rest is routed
     keep: list[tuple[frozenset[int] | None, Shape]] = []
+    renamed: dict[int, str] = {}          # id of a segment or via pad already laid -> the chain's net of its own
     for (owner, net), caps in sorted(groups.items()):
         pins = [q for q in parts[owner] if q.net == net]
         if not all(bare(p) for p in [*pins, *caps]):
+            # laid before (a pre-route): when the copper from the pins, short of the farthest capacitor's pad, reaches
+            # no other part, the rest of the supply may come to that capacitor only
+            caps = sorted(caps, key=lambda c: -min(distance(c.shape, q.shape) for q in pins))
+            island = _island(board, net, pins, caps[0])
+            if island is not None:
+                own = f"{net}@{owner}"
+                renamed.update({id(item): own for item in island})
             continue
         layers = set.intersection(*(set(p.layers) if p.layers is not None else set(board.layers) for p in [*pins, *caps]))
         if not layers:
@@ -2274,10 +2282,44 @@ def _decoupling_chains(board: Board, nets: list[str], rules: Path | None, policy
             keep += [(frozenset({layer}), Shape((p, q), width / 2 + space.space)) for p, q in zip(ways, ways[1:])
                      if math.dist(p, q) > 1e-6]
         masked.update({id(p): f"{net}@{owner}" for p in [*pins, *caps[1:]]})
-    if not edits:
+    if not edits and not renamed:
         return [], board
+    masked.update(renamed)
     pads = [dataclasses.replace(p, net=masked[id(p)]) if id(p) in masked else p for p in board.pads]
-    return edits, dataclasses.replace(board, pads=pads, keepouts=[*board.keepouts, *keep])
+    segments = [dataclasses.replace(s, net=renamed[id(s)]) if id(s) in renamed else s for s in board.segments]
+    return edits, dataclasses.replace(board, pads=pads, segments=segments, keepouts=[*board.keepouts, *keep])
+
+
+def _island(board: Board, net: str, pins: list[Pad], stop: Pad) -> list[Pad | Segment] | None:
+    """The net's copper reached from the pins without passing the stop pad (two traces that meet inside it meet
+    through it), when that copper holds pads of no other part than the pins' and capacitors'; else None."""
+    def layers(item: Pad | Segment) -> set[int] | None:
+        return {item.layer} if isinstance(item, Segment) else (None if item.layers is None else set(item.layers))
+
+    def touch(a: Pad | Segment, b: Pad | Segment) -> bool:
+        la, lb = layers(a), layers(b)
+        if la is not None and lb is not None and not la & lb:
+            return False
+        if isinstance(a, Segment) and isinstance(b, Segment) and distance(a.shape, stop.shape) <= 0.0 \
+                and distance(b.shape, stop.shape) <= 0.0:
+            return False
+        return distance(a.shape, b.shape) <= 0.0
+
+    items: list[Pad | Segment] = [p for p in board.pads if p.net == net and p is not stop]
+    items += [s for s in board.segments if s.net == net]
+    seen, edge = {id(p) for p in pins}, list(pins)
+    out: list[Pad | Segment] = list(pins)
+    while edge:
+        here = edge.pop()
+        if isinstance(here, Pad) and not here.via and here.owner != pins[0].owner \
+                and not re.fullmatch(r"C\d+", here.owner or ""):
+            return None
+        for q in items:
+            if id(q) not in seen and touch(here, q):
+                seen.add(id(q))
+                edge.append(q)
+                out.append(q)
+    return out
 
 
 def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,

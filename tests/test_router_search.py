@@ -193,3 +193,22 @@ def test_an_ordinary_signal_is_never_laid_narrower_than_the_signal_width(tmp_pat
     plan, _nets, left = router.plan_route(board, (0, 0, 20, 10), nets=["A"])
     assert not plan.rejected and not left
     assert {e["width"] for e in plan.edits} == {0.25}
+
+
+def test_a_capacitor_laid_before_at_its_pin_keeps_the_supply_coming_into_it(tmp_path):
+    """Run m28: C76 was laid into U18's VCC pin before the router, which then brought +3V3 to the pin itself. The rest
+    of the supply now comes to the capacitor."""
+    from makepcb.board_gates import decoupling
+    from makepcb.cleanup import apply
+    pcb = Pcb()
+    pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"}, silk=None)
+    pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"}, silk=None)
+    pcb.comp("R5", "Chip", (16, 14), {1: "X", 2: "+5V"}, silk=None)
+    pcb.via("GND", (4.3, 10.25))
+    pcb.trace("+5V", [(7.0, 10.25), (8.35, 10.25, 0, 0.25)])
+    board = read_board(pcb.write(tmp_path))
+    rules = tmp_path / "rules.json"
+    rules.write_text('{"nets": {"+5V": 0.5}}')
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 20), nets=["+5V"], rules=rules)
+    assert not left and not plan.rejected
+    assert not [f for f in decoupling(apply(board, plan.edits), rules).findings if "without" in f.message]
