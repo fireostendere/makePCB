@@ -1653,8 +1653,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 # as wide as the narrowest pads of the two pieces let a trace in, before the fine widths
                 sides = [x for x in (_narrow_side(pad_of[n]) for n in (*g, *tree_nodes) if n in pad_of)
                          if base.width <= x < pol.width]
+                # (no 0.2 mm fall-back for the whole way: an ordinary signal runs at the board's one signal width,
+                # PCB-WIDTH, and the route guard turns down the whole plan for one net laid narrower; 2026-12-18)
                 for w in sorted({x for x in (pol.width, *((max(sides), min(sides)) if sides else ()),
-                                             min(pol.width, 0.2), min(pol.width, base.width))
+                                             min(pol.width, base.width))
                                  if x >= pol.min_width}, reverse=True):
                     fw = f if w == pol.width else _free_for(w, negotiate)
                     start_dir: dict[tuple[int, int, int], int] = {}

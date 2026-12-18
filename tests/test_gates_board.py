@@ -763,7 +763,9 @@ def test_an_arc_in_a_trace_is_measured_along_the_arc(tmp_path: Path) -> None:
     path = _pair(ROUND).write(tmp_path)
     assert gate(path, "PCB-DIFFPAIR").numbers["lengths_mm"] == {"USB_DP / USB_DM": [4.0, round(3 + math.pi / 2, 3)]}
     assert gate(path, "PCB-ANGLES").status == "PASS"
-    segs = [s for s in read_board(path).segments if s.net == "USB_DM"]
+    board = read_board(path)
+    assert board.path == path                    # (run m28: the arc's chords took the board's path's name)
+    segs = [s for s in board.segments if s.net == "USB_DM"]
     assert max(s.shape.box[3] for s in segs) == pytest.approx(18.0 + 0.125, abs=2e-3)     # the copper bulges with the arc
     (leave, back, added, _seg), = board_gates._bumps(segs)
     assert (leave, back) == ((10.5, 17.5), (11.5, 17.5)) and added == pytest.approx(math.pi / 2 - 1)

@@ -126,7 +126,7 @@ def test_cli_local_limits_include_weighted_retry_and_leave_source_alone(tmp_path
             "--local-budget", "5", "--verbose", "--unchanged-attempts", "1"]
     assert router.main(args) == 0
     captured = capsys.readouterr()
-    assert "expanded=20" in captured.err and "budget=4" in captured.err and "full=" not in captured.err
+    assert "expanded=10" in captured.err and "budget=2" in captured.err and "full=" not in captured.err
     assert "left in pieces: ['SIG']" in captured.out and json.loads(out.read_text())["edits"] == []
     assert board.read_bytes() == original
     assert router.main([*args, "--local-margin", "nan"]) == 2
@@ -181,3 +181,15 @@ def test_a_supply_runs_into_its_capacitors_and_on_to_the_pins(tmp_path):
                                                      [[8.35, 9.75], [8.35, 10.25]]]
     assert plan.edits[0]["points"][-1] == [7.0, 12.0]          # the rest of the supply comes to C2
     assert not decoupling(apply(board, plan.edits), rules).findings
+
+
+def test_an_ordinary_signal_is_never_laid_narrower_than_the_signal_width(tmp_path):
+    """Run m28 (2026-12-18): with no way at 0.25 mm the router laid I2C_SDA at a 0.2 mm fall-back, PCB-WIDTH failed it
+    and the route guard turned down every net of the plan. Now such a net is left in pieces and the rest is kept."""
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (5, 5), {1: "A", 2: "X"}, silk=None)
+    pcb.comp("R2", "Chip", (15, 5), {1: "A", 2: "Y"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    plan, _nets, left = router.plan_route(board, (0, 0, 20, 10), nets=["A"])
+    assert not plan.rejected and not left
+    assert {e["width"] for e in plan.edits} == {0.25}
