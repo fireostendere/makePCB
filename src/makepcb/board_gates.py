@@ -566,7 +566,7 @@ def _width_layout(layout: Layout, currents: dict[str, float]) -> Layout:
 
 
 def width(layout: Layout, rules: Path | None) -> GateResult:
-    gate = GateResult("PCB-WIDTH", "power traces are wide enough for their current",
+    gate = GateResult("PCB-WIDTH", "power traces are wide enough for their current, signal traces all one width",
                       limits={"default_supply_width_mm": DEFAULT_SUPPLY_WIDTH_MM})
     currents: dict[str, float] = {}
     feeds: dict[str, _Feed] = {}
@@ -665,12 +665,52 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
                              f"{len(segs)} segment(s), {length:.1f} mm, are narrower than "
                              f"{wanted:.2f} mm (IPC-2221 for {amperes:g} A): {said}",
                              at=_mid(segs[0]), measured=segs[0].width, limit=round(wanted, 3)))
-    gate.numbers.update(power_nets=len(narrowest), rules_file=rules is not None,
+    signal = _signal_widths(board, names, ruled, data, gate)
+    gate.numbers.update(power_nets=len(narrowest), rules_file=rules is not None, signal_width_mm=signal,
                         supply_nets_without_current=undeclared,
                         pour_fill=_fill_used(board), narrowest_mm=narrowest,
                         required_mm={k: round(v, 3) for k, v in required.items()},
                         narrowest_on_the_path_mm=on_path)
     return gate.close()
+
+
+SIGNAL_WIDTH_MM = 0.25   # every ordinary signal trace (owner, 2026-12-18, from a reviewer: "толщина дорожек сигнальных разная")
+FINE_PAD_MM = 0.4        # a pin narrower than this (fine pitch) may be met by a narrower neck
+NECK_MM = 1.0            # that far from such a pin of its net
+
+
+def _signal_widths(board: Board, names: list[str], ruled: dict[str, str | None], data: dict[str, Any],
+                   gate: GateResult) -> float:
+    """Every ordinary signal net (not ground, not a supply by its name or the rules file's currents, not a differential
+    pair, whose width its impedance sets) runs at one width: the rules file's "signal_width_mm", else SIGNAL_WIDTH_MM.
+    A narrower neck within NECK_MM of a fine-pitch pin of its net (narrower than FINE_PAD_MM) is no exception."""
+    width = data.get("signal_width_mm", SIGNAL_WIDTH_MM)
+    if not isinstance(width, (int, float)) or isinstance(width, bool) or not 0 < width < 5:
+        gate.add(Finding("rules", ("signal_width_mm",), f"signal_width_mm is a width in mm, not {width!r}"))
+        return SIGNAL_WIDTH_MM
+    pairs = _pair_nets(board)
+    fine: dict[str, list[Pad]] = defaultdict(list)
+    for pad in board.pads:
+        if pad.net and not pad.via and min(pad.shape.box[2] - pad.shape.box[0], pad.shape.box[3] - pad.shape.box[1]) \
+                < FINE_PAD_MM:
+            fine[pad.net].append(pad)
+    odd: dict[str, list[Segment]] = defaultdict(list)
+    for seg in board.segments:
+        name = seg.net
+        if (seg.layer in board.plane_layers or seg.length <= 0.0 or abs(seg.width - width) < 1e-6 or ruled.get(name)
+                or is_ground(name) or SUPPLY_NAME.match(name) or name in pairs):
+            continue
+        if seg.width < width and any(distance(seg.shape, pad.shape) <= NECK_MM for pad in fine[name]):
+            continue
+        odd[name].append(seg)
+    for name, segs in sorted(odd.items()):
+        seg = max(segs, key=lambda s: (abs(s.width - width), s.length))
+        widths = ", ".join(f"{w:g}" for w in sorted({round(s.width, 3) for s in segs}))
+        gate.add(Finding(board.layer_name(seg.layer), (name, seg.label),
+                         f"signal net runs {sum(s.length for s in segs):.1f} mm at {widths} mm, not the board's one "
+                         f"signal width {width:g} mm: lay it at {width:g} mm", at=_mid(seg), measured=seg.width,
+                         limit=width))
+    return width
 
 
 # --------------------------------------------------------------------------- PCB-VIAS
@@ -3524,7 +3564,8 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
     is one the rules file gives a current, or one named so (+..., VCC, VDD, VBUS, VIN, VBAT). The owner, 2026-12-16,
     on a 10 uF input capacitor 4.4 mm from its USB power switch on a 0.2 mm trace: "все вот такие конденсаторы хуй
     знает где"."""
-    gate = GateResult("PCB-DECOUPLING", "supply capacitors stand at the pins they serve, with a ground via at hand",
+    gate = GateResult("PCB-DECOUPLING", "supply capacitors stand at the pins they serve, on the supply trace to them, "
+                      "with a ground via at hand",
                       limits={"smd_mm": DECOUPLING_MM, "through_hole_mm": BULK_DECOUPLING_MM,
                               "ground_via_mm": DECOUPLING_VIA_MM})
     named = list((_rules_data(rules).get("nets") or {}).keys())
@@ -3534,6 +3575,11 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
         if pad.owner and not pad.via:
             parts[pad.owner].append(pad)
     grounds = [p for p in board.pads if is_ground(p.net) and ((p.via and p.drilled) or (p.through and not p.via))]
+    poured = {pour.net for pour in board.pours}
+    nets: dict[str, list[Pad | Segment]] = defaultdict(list)
+    for item in [*board.pads, *board.segments]:
+        if item.net:
+            nets[item.net].append(item)
     judged = 0
     for ref, pads in sorted(parts.items()):
         if not re.fullmatch(r"C\d+", ref) or len(pads) != 2:
@@ -3554,6 +3600,10 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
         if gap > limit:
             gate.add(Finding(where, (ref, hot[0].net, pin.label), f"{hot[0].net} pad {gap:.2f} mm from the nearest pin it "
                              f"can serve ({pin.label}): put the capacitor at that pin", hot[0].at, gap, limit))
+        if hot[0].net not in poured and not _fed_through(board, nets[hot[0].net], hot[0], pin):
+            gate.add(Finding(where, (ref, hot[0].net, pin.label), f"{hot[0].net} reaches {pin.label} without passing "
+                             f"{ref}'s pad: route the supply into the capacitor's pad and from there on to the pin, the "
+                             "capacitor on the trace, not on a branch off it", hot[0].at))
         if not gnd[0].through:
             via = min((distance(gnd[0].shape, q.shape) for q in grounds if q is not gnd[0]), default=math.inf)
             if via > DECOUPLING_VIA_MM:
@@ -3563,35 +3613,128 @@ def decoupling(board: Board, rules: Path | None = None) -> GateResult:
     return gate.close()
 
 
+def _fed_through(board: Board, copper: list[Pad | Segment], cap: Pad, pin: Pad) -> bool:
+    """Does every path of the net's copper from the pin to another part's pad (not the pin's own part's, not a
+    capacitor's) pass the capacitor's pad? Two traces that meet inside that pad meet through it. True when the pin
+    reaches no such pad at all. Reviewer, 2026-12-18: "а чо он не кладет конденсаторы прям на дорожки?"."""
+    def layers(item: Pad | Segment) -> set[int] | None:
+        return {item.layer} if isinstance(item, Segment) else (None if item.layers is None else set(item.layers))
+
+    def touch(a: Pad | Segment, b: Pad | Segment) -> bool:
+        la, lb = layers(a), layers(b)
+        if la is not None and lb is not None and not la & lb:
+            return False
+        if isinstance(a, Segment) and isinstance(b, Segment) and distance(a.shape, cap.shape) <= 0.0 \
+                and distance(b.shape, cap.shape) <= 0.0:
+            return False
+        return distance(a.shape, b.shape) <= 0.0
+
+    target = lambda q: isinstance(q, Pad) and not q.via and q.owner not in (pin.owner, cap.owner, "copper shape") \
+        and not re.fullmatch(r"C\d+", q.owner)  # noqa: E731
+    items = [q for q in copper if q is not cap]
+    seen, edge = {id(pin)}, [pin]
+    while edge:
+        here = edge.pop()
+        if target(here):
+            return False
+        for q in items:
+            if id(q) not in seen and touch(here, q):
+                seen.add(id(q))
+                edge.append(q)
+    return True
+
+
 COURTYARD_MM = 0.25      # IPC-7351's courtyard excess round a land pattern, nominal density (as placement.COURTYARD)
+# Hand soldering is the default (owner, 2026-12-18: "собирай изначально под неё, если не просят под автомонтаж
+# отдельно"; R58, R59, R83 0.53 mm from the ESP32 module's pins: "паяльником не пройдешь, слишком близко"). The rules
+# file's "assembly": "machine" asks for machine assembly: the courtyards alone then, a remark.
+HAND_GAP_MM = 1.0        # pads of two parts apart, room for an iron's tip between them
+HAND_GAP_WIDE_MM = 1.5   # beside a connector's or a module's pins, which take the iron longer
+WIDE_PART = re.compile(r"^(J|P|X|CN|CON|USB)\d")
+MODULE = re.compile(r"WROOM|WROVER|MODULE|MINI-\d|PICO", re.I)
 
 
-def spacing(board: Board) -> GateResult:
-    """Two parts on one side whose courtyards overlap (each the box round the part's pads grown by COURTYARD_MM)
-    stand closer than a placer leaves them: a remark, with the gap between their nearest pads; a decoupling
-    capacitor is put against its pin on purpose, and whether a pair is one of those is not in the file."""
-    gate = GateResult("PCB-SPACING", "parts keep their courtyards apart", limits={"courtyard_mm": COURTYARD_MM})
+def hand_assembly(data: dict[str, Any]) -> bool:
+    """The board is for hand soldering unless the rules file says "assembly": "machine"."""
+    return data.get("assembly", "hand") != "machine"
+
+
+def hand_gap(board: Board, *refs: str) -> float:
+    """The room an iron needs between the pads of these parts: more beside a connector or a module."""
+    values = dict(board.parts)
+    wide = any(WIDE_PART.match(r) or MODULE.search(board.footprints.get(r, ("",))[0] + " " + values.get(r, ""))
+               for r in refs)
+    return HAND_GAP_WIDE_MM if wide else HAND_GAP_MM
+
+
+def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, float]]]:
+    """RefDes -> (side, the box of the part's assembly drawing): the body it stands with on the board."""
+    boxes: dict[str, tuple[str, list[Point]]] = {}
+    for side, shape, label in board.strokes:
+        if side.endswith(" Assy"):
+            ref = label.split(" ")[0]
+            boxes.setdefault(ref, (side.split(" ")[0], []))[1].extend(
+                [shape.box[:2], shape.box[2:]])
+    return {ref: (side, box_of(pts)) for ref, (side, pts) in boxes.items()}
+
+
+def spacing(board: Board, rules: Path | None = None) -> GateResult:
+    """No part stands under another's body on its side (a pad of it inside the box of the other's assembly drawing;
+    the owner, 2026-12-18: C46 and C50 under the USB-A sockets). For hand soldering (the default) the pads of two parts
+    keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
+    courtyards overlap (each the box round the part's pads grown by COURTYARD_MM) are a remark, with the gap between
+    their nearest pads: a decoupling capacitor is put against its pin on purpose."""
+    data = _rules_data(rules) if rules is not None else {}
+    hand = hand_assembly(data)
+    gate = GateResult("PCB-SPACING", "no part under another's body; parts far enough apart for "
+                      + ("a soldering iron" if hand else "machine assembly"),
+                      limits={"assembly": "hand" if hand else "machine"} | (
+                          {"gap_mm": HAND_GAP_MM, "gap_beside_connector_or_module_mm": HAND_GAP_WIDE_MM} if hand
+                          else {"courtyard_mm": COURTYARD_MM}))
+    if data.get("assembly", "hand") not in ("hand", "machine"):
+        gate.add(Finding("rules", ("assembly",), f'"assembly" is "hand" or "machine", not {data["assembly"]!r}'))
+    known = {ref for ref, _ in board.parts}
     parts: dict[str, list[Pad]] = defaultdict(list)
     for pad in board.pads:
-        if pad.owner and not pad.via:
+        if pad.owner in known and not pad.via:
             parts[pad.owner].append(pad)
+    sides = {ref: set(board.layers) if any(p.layers is None for p in pads) else {k for p in pads for k in p.layers or ()}
+             for ref, pads in parts.items()}
+    side_of = {name: k for k, name in ((k, board.layer_name(k)) for k in board.layers)}
+    for ref, (side, (x0, y0, x1, y1)) in sorted(bodies(board).items()):
+        layer = side_of.get(side)
+        for other, pads in sorted(parts.items()):
+            under = [p for p in pads if other != ref and layer in sides[other]
+                     and x0 < p.at[0] < x1 and y0 < p.at[1] < y1]
+            if under:
+                gate.add(Finding(side, (other, ref), f"{other} stands under {ref}'s body: move it out from under it",
+                                 under[0].at))
+    grow = 0.0 if hand else COURTYARD_MM
     yards = {}
     for ref, pads in parts.items():
         x0, y0, x1, y1 = box_of([q for p in pads for q in (p.shape.box[:2], p.shape.box[2:])])
-        side = set(board.layers) if any(p.layers is None for p in pads) else {k for p in pads for k in p.layers or ()}
-        yards[ref] = ((x0 - COURTYARD_MM, y0 - COURTYARD_MM, x1 + COURTYARD_MM, y1 + COURTYARD_MM), side)
+        yards[ref] = (x0 - grow, y0 - grow, x1 + grow, y1 + grow)
     refs = sorted(yards)
     for i, a in enumerate(refs):
-        (ax0, ay0, ax1, ay1), a_side = yards[a]
+        ax0, ay0, ax1, ay1 = yards[a]
         for c in refs[i + 1:]:
-            (cx0, cy0, cx1, cy1), c_side = yards[c]
-            if not a_side & c_side or min(ax1, cx1) - max(ax0, cx0) <= 1e-6 or min(ay1, cy1) - max(ay0, cy0) <= 1e-6:
+            cx0, cy0, cx1, cy1 = yards[c]
+            need = hand_gap(board, a, c) if hand else 0.0
+            if (not sides[a] & sides[c] or min(ax1, cx1) - max(ax0, cx0) <= -need + 1e-6
+                    or min(ay1, cy1) - max(ay0, cy0) <= -need + 1e-6):
                 continue
-            gap, p, _q = min(((distance(p.shape, q.shape), p, q) for p in parts[a] for q in parts[c]),
-                             key=lambda found: found[0])
-            gate.add(Finding(board.layer_name(min(a_side & c_side)), (a, c),
-                             f"courtyards overlap (a remark): pads {gap:.2f} mm apart", p.at, gap, 2 * COURTYARD_MM))
-    gate.blocks = False
+            gap, p, _q = min(((distance(p.shape, q.shape), p, q) for p in parts[a] for q in parts[c]
+                              if p.layers is None or q.layers is None or set(p.layers) & set(q.layers)),
+                             key=lambda found: found[0], default=(math.inf, None, None))
+            where = board.layer_name(min(sides[a] & sides[c]))
+            if hand and gap < need - CLEARANCE_ROUNDING_MM:
+                gate.add(Finding(where, (a, c), f"pads {gap:.2f} mm apart: a soldering iron needs {need:g} mm "
+                                 "between them: move the parts apart (machine assembly: the rules file's "
+                                 '"assembly": "machine")', p.at, gap, need))
+            elif not hand and p is not None:
+                gate.add(Finding(where, (a, c), f"courtyards overlap (a remark): pads {gap:.2f} mm apart",
+                                 p.at, gap, 2 * COURTYARD_MM))
+    gate.blocks = hand or any("body" in f.message or f.where == "rules" for f in gate.findings)
     gate.numbers.update(parts=len(refs))
     return gate.close()
 
@@ -3832,5 +3975,5 @@ def run_board_gates(
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
-            jogs(layout), refdes(board), pair_fanout(layout), spacing(board), decoupling(board, rules),
+            jogs(layout), refdes(board), pair_fanout(layout), spacing(board, rules), decoupling(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

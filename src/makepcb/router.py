@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import JLCPCB_LIMITS, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board, Pad, read_board
 from .pour_fill import refill
 from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, turn
@@ -2168,7 +2168,10 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
         # their MinTrace, even when the board asks for more than the fab.
         minimum = max((limits.get("MinTrace", 0.0) for layer, limits in board.sizes.items()
                        if layer not in board.plane_layers), default=0.0)
-        width = max(Policy().width, minimum, fab_min or 0.0)
+        # every ordinary signal at the board's one signal width (PCB-WIDTH), not the fab's minimum
+        signal = _rules_data(rules).get("signal_width_mm", SIGNAL_WIDTH_MM)
+        width = max(Policy().width, minimum, fab_min or 0.0,
+                    signal if isinstance(signal, (int, float)) and not isinstance(signal, bool) else SIGNAL_WIDTH_MM)
     if not math.isfinite(width) or width <= 0:
         raise ValueError("trace width must be positive and finite")
     if nets is None:

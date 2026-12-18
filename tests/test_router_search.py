@@ -126,7 +126,7 @@ def test_cli_local_limits_include_weighted_retry_and_leave_source_alone(tmp_path
             "--local-budget", "5", "--verbose", "--unchanged-attempts", "1"]
     assert router.main(args) == 0
     captured = capsys.readouterr()
-    assert "expanded=10" in captured.err and "budget=2" in captured.err and "full=" not in captured.err
+    assert "expanded=20" in captured.err and "budget=4" in captured.err and "full=" not in captured.err
     assert "left in pieces: ['SIG']" in captured.out and json.loads(out.read_text())["edits"] == []
     assert board.read_bytes() == original
     assert router.main([*args, "--local-margin", "nan"]) == 2

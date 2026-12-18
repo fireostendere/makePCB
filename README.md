@@ -14,8 +14,9 @@ uv run --extra route makepcb-route board.dipxml --box 0,0,20,20 --nets SIG --out
 Each command produces a `makepcb.edits.v1` proposal without changing the source. An empty
 `edits` array means no change: do not send it to CAD. The route command lists nets still
 open in the window; omit `--nets` to discover disconnected nets using the board rules.
-Without `--width` the router uses the largest of 0.127 mm, the signal layers’ MinTrace
-and the fab trace minimum. Specify a wider trace explicitly for high-current nets.
+Without `--width` the router uses the largest of the board's one signal width (the rules
+file's `signal_width_mm`, else 0.25 mm; PCB-WIDTH), the signal layers’ MinTrace and the
+fab trace minimum. Specify a wider trace explicitly for high-current nets.
 Cleanup compares nine copper checks on freshly poured revisions. It retries only when
 it has removed a suspect edit, at most six times. A rejected remainder is not emitted.
 Cleanup also requires a strict decrease in the total number of findings in the nine

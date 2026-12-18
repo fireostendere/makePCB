@@ -32,6 +32,22 @@ def test_a_part_on_another_finds_a_free_place_nearby(tmp_path: Path) -> None:
     assert a[0] >= b[2] or b[0] >= a[2] or a[1] >= b[3] or b[1] >= a[3]   # courtyards apart
 
 
+def test_a_free_place_keeps_room_for_a_soldering_iron_unless_machine_assembled(tmp_path: Path) -> None:
+    """Hand soldering is the default (owner, 2026-12-18): the nearest place keeps 1 mm between the two parts' pads;
+    for machine assembly the courtyards alone (0.25 mm each) set it."""
+    from makepcb.geom import distance
+    pcb = Pcb()
+    pcb.comp("C1", "Chip", (10, 10), {1: "VCC", 2: "GND"}, silk=None)
+    pcb.comp("C2", "Chip", (8.2, 10), {1: "SIG", 2: "VCC"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    gap = {}
+    for hand in (True, False):
+        best = apply(board, [free_places(board, "C2", (8.2, 10), 3.0, hand=hand)[0]])
+        gap[hand] = min(distance(p.shape, q.shape) for p in best.pads if p.owner == "C1"
+                        for q in best.pads if q.owner == "C2")
+    assert gap[True] >= 1.0 - 1e-6 and gap[False] < 1.0
+
+
 def test_place_puts_a_part_next_to_what_it_connects_to_and_clear_of_the_rest(tmp_path: Path) -> None:
     from makepcb.placement import place
     pcb = Pcb()

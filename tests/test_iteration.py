@@ -100,7 +100,7 @@ def test_route_cli_discovers_only_open_nets_and_reuses_final_connectivity(tmp_pa
     assert router.main([str(board), "--out", str(out), "--box", "0,0,20,20", "--rules", str(rules)]) == 0
     assert calls == [["SIG"]]
     edit = json.loads(out.read_text())["edits"][0]
-    assert (edit["net"], edit["width"]) == ("SIG", 0.15)  # MinTrace exceeds the default grid policy
+    assert (edit["net"], edit["width"]) == ("SIG", 0.25)  # the board's one signal width (PCB-WIDTH), above MinTrace
     # The rules warning still appears in both counts. It was never routed.
     line = next(line for line in capsys.readouterr().out.splitlines() if "PCB-UNROUTED" in line)
     assert line.split() == ["PCB-UNROUTED", "FAIL", "2", "->", "FAIL", "1"]
