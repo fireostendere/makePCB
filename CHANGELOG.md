@@ -18,6 +18,12 @@
   the part's other pins onto that link) and brings the rest of the supply to the
   farthest capacitor only.
 
+- Router: no 0.2 mm fall-back for a whole route (an ordinary signal stays at the
+  signal width; one narrow net had the route guard turn down the whole plan), and a
+  capacitor chain laid before the router keeps the rest of the supply coming into
+  the farthest capacitor, not into the pin.
+- Board reader: an arc's chords no longer overwrite `Board.path`.
+
 - `python -m makepcb.placement <board> --out edits.json [--rules]` (legalize): moves
   the smaller part of each pair PCB-SPACING fails to the nearest place that keeps
   the gaps, a part under another's body out from under it, a supply capacitor
