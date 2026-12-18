@@ -244,3 +244,20 @@ def test_a_supply_capacitor_far_from_its_pin_or_without_a_ground_via_fails(tmp_p
     assert "+5V pad 3.55 mm from the nearest pin it can serve (U1 pad 1)" in text(gate)
     assert "no ground via within 1 mm of the ground pad" in text(gate)
 
+
+
+def test_the_supply_runs_into_the_capacitor_and_on_to_the_pin(tmp_path: Path) -> None:
+    """Reviewer, 2026-12-18: "а чо он не кладет конденсаторы прям на дорожки?". The supply from R5 into U1 pad 1
+    passes C1's +5V pad: a trace straight to the pin with C1 on a branch off it fails."""
+    def board(inline: bool) -> Path:
+        pcb = Pcb()
+        pcb.comp("U1", "Qfn", (10, 10), {1: "+5V", 9: "GND"})
+        pcb.comp("C1", "Chip", (6.0, 10.25), {1: "GND", 2: "+5V"})
+        pcb.comp("R5", "Chip", (8, 4), {1: "X", 2: "+5V"})          # the supply comes from R5 pad 2 at (9, 4)
+        pcb.via("GND", (5.0, 11.6))
+        pcb.trace("+5V", [(9, 4), ((7, 10.25) if inline else (8.35, 10.25)) + (0, 0.5)])
+        pcb.trace("+5V", [(7, 10.25), (8.35, 10.25, 0, 0.5)])
+        return pcb.write(tmp_path)
+    assert "without passing" not in text(decoupling(board(inline=True)))
+    gate = decoupling(board(inline=False))
+    assert gate.status == "FAIL" and "+5V reaches U1 pad 1 without passing C1's pad" in text(gate)

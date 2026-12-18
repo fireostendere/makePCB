@@ -42,7 +42,7 @@ def test_power_fallback_cannot_publish_a_thin_supply(tmp_path, capsys):
     review = doc["review"]
     assert doc["edits"] == [] and review["rejected"]
     assert review["attempted_left"] == []
-    assert review["attempted_copper"]["VBUS"]["widths_mm"] == [0.2]
+    assert review["attempted_copper"]["VBUS"]["widths_mm"] == [0.25]   # the signal width, not the supply's
     assert review["attempted_copper"]["VBUS"]["supply_required_mm"] == 0.5
     assert review["issues"][0]["gate"] == "PCB-WIDTH"
     assert not dest.exists() and source.read_bytes() == original
@@ -91,7 +91,7 @@ def test_stale_rules_and_modified_saved_edits_are_refused(tmp_path):
     rules.write_text('{"fab":{"trace_mm":0.2}}')
     original = rules.read_bytes()
     plan, _, _ = router.plan_route(read_board(path), BOX, rules=rules)
-    assert plan.edits and plan.edits[0]["width"] == 0.2
+    assert plan.edits and plan.edits[0]["width"] == 0.25   # the signal width, above the fab's 0.2
     doc = plan.document()
     assert doc["rules_sha256"] == hashlib.sha256(original).hexdigest()
     out.write_text(json.dumps(doc))
@@ -192,7 +192,7 @@ def test_real_mcp_route_tool_reports_rejected_attempt_without_edits(tmp_path):
             payload = json.loads(result.content[0].text)
             assert payload["left"] == ["SIG"] and payload["acceptance"] is False
             assert payload["plan"]["edits"] == [] and payload["plan"]["review"]["rejected"]
-            assert payload["plan"]["review"]["issues"][0]["gate"] == "PCB-FAB"
+            assert "PCB-FAB" in {issue["gate"] for issue in payload["plan"]["review"]["issues"]}
             assert "rejected PCB-FAB" in payload["diagnostics"][-1]
 
     asyncio.run(check())

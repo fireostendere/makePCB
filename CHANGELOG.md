@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Hand soldering is the default (owner, 2026-12-18). PCB-SPACING fails pads of two
+  parts closer than 1.0 mm, 1.5 mm beside a connector or a module, and the placer
+  keeps the same gaps; `"assembly": "machine"` in the rules file brings back the
+  courtyard remark. PCB-SPACING also fails a part under another's body (its
+  assembly drawing), in both modes.
+
+- PCB-WIDTH: every ordinary signal net runs at one width, `signal_width_mm`, else
+  0.25 mm, with necks only at fine-pitch pins; the router lays signals at that width
+  by default.
+
+- PCB-DECOUPLING: the supply runs into the capacitor's pad and on to the pin, the
+  capacitor on the trace, not on a branch off it.
+
 - PCB-REFDES and PCB-SILK read a positioned marking as DipTrace draws it: the
   offset in the board's frame and the letters at the marking's own angle, whatever
   the part's angle (DipTrace's PDF of a Rev I board: 149 of 149 texts). The part's

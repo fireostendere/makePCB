@@ -2,7 +2,8 @@
 
 A part is its pads (the model keeps no outline): its courtyard is taken as the box round its pads grown by
 COURTYARD on each side, as IPC-7351 grows a land pattern's. A free place for a part keeps its courtyard off every
-other part's courtyard on the same side, every pad of it the fab's pad-to-pad gap from other parts' pads, its pads off
+other part's courtyard on the same side, every pad of it the fab's pad-to-pad gap from other parts' pads (for hand
+soldering, the default, the room a soldering iron needs: board_gates.hand_gap, PCB-SPACING), its pads off
 holes and the board edge, and off copper of other nets that is not to be moved (frozen copper, differential pairs);
 other copper in the way is counted, as it gets routed again.
 
@@ -16,7 +17,7 @@ import dataclasses
 import math
 from typing import Any
 
-from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets
+from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, hand_gap
 from .board_reader import Board, Pad
 from .geom import Shape, box_of, distance, point_in_polygon
 
@@ -69,7 +70,7 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 step: float = 0.1, angles: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0),
                 spec: dict[str, Any] | None = None, spacing: float = 0.0,
                 window: tuple[float, float, float, float] | None = None,
-                courtyards: bool = True, hard_copper: bool = False) -> list[dict[str, Any]]:
+                courtyards: bool = True, hard_copper: bool = False, hand: bool = True) -> list[dict[str, Any]]:
     """Places for the part with its centre within `radius` of `target`, nearest first: each a move edit with the
     distance and the routed copper in the way."""
     spec = spec or JLCPCB_LIMITS
@@ -86,6 +87,7 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
         if p.owner != ref and not p.via and p.owner and (p.layers is None or set(p.layers) & side):
             others.setdefault(p.owner, []).append(p)
     yards = {r: courtyard(ps) for r, ps in others.items()}
+    gaps = {r: max(pad_gap, hand_gap(board, ref, r) if hand else 0.0) for r in others}
     frozen_keys = {(s.layer, round(s.a[0], 3), round(s.a[1], 3), round(s.b[0], 3), round(s.b[1], 3))
                    for s in frozen.segments} if frozen is not None else set()
     pairs = _pair_nets(board)
@@ -119,7 +121,7 @@ def free_places(board: Board, ref: str, target: tuple[float, float], radius: flo
                 if courtyards and any(near(y, 0.0) and not (y[0] >= yard[2] or y[2] <= yard[0] or y[1] >= yard[3]
                                                             or y[3] <= yard[1]) for y in yards.values()):
                     continue
-                if any(distance(m, p.shape) < pad_gap for r, ps in others.items() if near(yards[r])
+                if any(distance(m, p.shape) < gaps[r] for r, ps in others.items() if near(yards[r], 1.6)
                        for p in ps for m in (q.shape for q in moved)):
                     continue
                 if any(distance(q.shape, Shape((at,), rr)) < gap for q in moved for at, rr, gap in holes
@@ -187,7 +189,8 @@ LIFT = 1000.0   # parts not placed yet wait this far off the board, out of every
 def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing: float = 0.4,
           radii: tuple[float, ...] = (4.0, 6.0, 8.0), step: float = 0.25, crowd: int = 8,
           window: tuple[float, float, float, float] | None = None,
-          log: Any = None, accept: Any = None, tries: int = 40) -> tuple[Board, list[dict[str, Any]], list[str]]:
+          log: Any = None, accept: Any = None, tries: int = 40,
+          hand: bool = True) -> tuple[Board, list[dict[str, Any]], list[str]]:
     """Place these parts again: all of them lifted off the board, then put back one after another (the most pads
     first), each where its nets to the parts already in place come out shortest among the free places near them,
     inside the window, courtyards `spacing` apart for the traces between them (narrower where nothing else fits).
@@ -228,7 +231,7 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
         for gap in sorted({spacing, min(spacing, 0.25), min(spacing, 0.15), 0.0}, reverse=True):
             for radius in radii:
                 found = free_places(board, ref, target, radius, frozen=frozen, step=step, spacing=gap, window=window,
-                                    hard_copper=True)
+                                    hard_copper=True, hand=hand)
                 if not found:
                     continue
                 ranked = sorted(found, key=cost)
@@ -246,7 +249,7 @@ def place(board: Board, refs: list[str], *, frozen: Board | None = None, spacing
         if best is None:           # its old place, if that keeps every rule; else it stays off the board
             # the fab's gaps alone: a part placed tight before may keep a courtyard that touches a neighbour's
             back = free_places(board, ref, home[ref], 0.001, frozen=frozen, step=0.001, window=window,
-                               courtyards=False, hard_copper=True)
+                               courtyards=False, hard_copper=True, hand=hand)
             back = [e for e in back if e["rotate"] == 0.0]
             if not back:
                 unplaced.append(ref)

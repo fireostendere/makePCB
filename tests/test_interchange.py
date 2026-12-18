@@ -103,7 +103,7 @@ def test_mcp_client_checks_and_plans(tmp_path):
             assert not result.isError
             bounded = json.loads(result.content[0].text)
             assert bounded["left"] == ["SIG"] and bounded["plan"]["edits"] == []
-            assert "expanded=6" in bounded["diagnostics"][-1]
+            assert "expanded=12" in bounded["diagnostics"][-1]
             assert board.read_bytes() == original
             result = await client.call_tool("inspect_impact", {
                 "before": str(board), "after": str(board), "parity": True})

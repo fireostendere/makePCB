@@ -406,6 +406,20 @@ def test_a_narrow_supply_trace_fails_the_width_gate(tmp_path: Path) -> None:
     assert "house default" in result.findings[0].message
 
 
+def test_every_ordinary_signal_runs_at_the_one_signal_width(tmp_path: Path) -> None:
+    """Reviewer, 2026-12-18: "толщина дорожек сигнальных разная". SIG at 0.15 mm on a board whose signals run 0.25 mm
+    fails; the rules file's signal_width_mm sets the width."""
+    pcb = base_board()
+    pcb.trace("SIG", [(9, 10), (9, 12, 0, 0.15)])
+    path = pcb.write(tmp_path)
+    result = gate(path, "PCB-WIDTH")
+    assert result.status == "FAIL" and result.numbers["signal_width_mm"] == 0.25
+    assert "signal net runs 2.0 mm at 0.15 mm, not the board's one signal width 0.25 mm" in messages(result)
+    rules = tmp_path / "thin.json"
+    rules.write_text('{"signal_width_mm": 0.15}')
+    assert "signal net runs 4.0 mm at 0.25 mm" in messages(gate(path, "PCB-WIDTH", rules=rules))
+
+
 def test_ipc_2221_gives_the_known_widths() -> None:
     assert ipc2221_width_mm(1.0, 1.0, 10.0) == pytest.approx(0.300, abs=0.003)
     assert ipc2221_width_mm(2.0, 1.0, 10.0) == pytest.approx(0.781, abs=0.005)
@@ -567,13 +581,29 @@ def test_pads_join_the_pour_by_spokes_unless_protection_or_the_rules_ask_for_sol
         assert "join it solid" not in messages(pour_gate(direct, **part))    # (R2.2 is then solid by default)
 
 
-def test_parts_whose_courtyards_overlap_are_a_remark(tmp_path: Path) -> None:
+def test_parts_keep_room_for_a_soldering_iron_unless_machine_assembled(tmp_path: Path) -> None:
+    """Owner 2026-12-18: hand soldering by default, 1 mm between two parts' pads (1.5 mm beside a connector or a
+    module); "assembly": "machine" in the rules file leaves the old courtyard remark. No part under another's body."""
     assert gate(base_board().write(tmp_path), "PCB-SPACING").status == "PASS"
     pcb = base_board()
     pcb.comp("R3", "Chip", (8, 11.3), {1: "+5V", 2: "SIG"})      # 0.3 mm under R1's pads
+    path = pcb.write(tmp_path)
+    result = gate(path, "PCB-SPACING")
+    assert result.status == "FAIL" and [f.objects for f in result.findings] == [("R1", "R3")]
+    assert "pads 0.30 mm apart: a soldering iron needs 1 mm" in messages(result)
+    machine = tmp_path / "machine.json"
+    machine.write_text('{"assembly": "machine"}')
+    result = gate(path, "PCB-SPACING", rules=machine)
+    assert result.status == "REMARK" and "courtyards overlap (a remark): pads 0.30 mm apart" in messages(result)
+    pcb = base_board()
+    pcb.comp("J5", "Header", (30, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("R3", "Chip", (30, 28.4), {1: "+5V", 2: "SIG"}, silk=None)   # 1.2 mm under the header's pins
+    pcb.comp("J6", "Socket", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("R4", "Chip", (40, 33.5), {1: "+5V", 2: "SIG"}, silk=None)   # under the socket's body, 2.5 mm off its pins
+    result = gate(pcb.write(tmp_path), "PCB-SPACING", rules=machine)
+    assert [f.objects for f in result.findings if "body" in f.message] == [("R4", "J6")] and result.status == "FAIL"
     result = gate(pcb.write(tmp_path), "PCB-SPACING")
-    assert result.status == "REMARK" and [f.objects for f in result.findings] == [("R1", "R3")]
-    assert "pads 0.30 mm apart" in messages(result)
+    assert ("J5", "R3") in [f.objects for f in result.findings] and "needs 1.5 mm" in messages(result)
 
 
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:
