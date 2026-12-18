@@ -538,26 +538,33 @@ def test_an_unpoured_or_solid_pour_fails_the_pour_gate(tmp_path: Path, options, 
     path = base_board(**options).write(tmp_path)
     assert failed(path) == {"PCB-POUR"}
     result = gate(path, "PCB-POUR")
-    assert sorted(f.where for f in result.findings) == ["Bottom", "Top"]
+    assert {f.where for f in result.findings} == {"Bottom", "Top"}      # a Direct pour joins the SMD pads solid too
     assert said in messages(result)
 
 
-def test_a_capacitor_joined_to_its_pour_by_spokes_fails_solid_passes(tmp_path: Path) -> None:
-    for attrs, status in (("", "FAIL"), ('SMD_Separate="Y" SMD_Spoke="Direct"', "PASS")):
+def test_pads_join_the_pour_by_spokes_unless_protection_or_the_rules_ask_for_solid(tmp_path: Path) -> None:
+    def pour_gate(pour_attrs: str = "", rules: dict | None = None, **part) -> GateResult:
         pcb = base_board()
-        pcb.comp("C1", "Chip", (8, 15), {1: "+5V", 2: "GND"})
+        pcb.comp(part.pop("ref", "C1"), "Chip", (8, 15), {1: "+5V", 2: "GND"}, **part)
         pcb.pours.clear()
-        pcb.pour(0, attrs=attrs)
-        pcb.pour(1, attrs=attrs)
-        result = gate(pcb.write(tmp_path), "PCB-POUR")
-        assert result.status == status, messages(result)
-    assert "1 capacitor(s) and diode(s) (C1) join the pour by spokes" in messages(gate(pcb_spokes(tmp_path), "PCB-POUR"))
+        pcb.pour(0, attrs=pour_attrs)
+        pcb.pour(1, attrs=pour_attrs)
+        path = pcb.write(tmp_path)
+        if rules is None:
+            return gate(path, "PCB-POUR")
+        (tmp_path / "rules.json").write_text(json.dumps(rules))
+        return gate(path, "PCB-POUR", rules=tmp_path / "rules.json")
 
-
-def pcb_spokes(tmp_path: Path) -> Path:
-    pcb = base_board()
-    pcb.comp("C1", "Chip", (8, 15), {1: "+5V", 2: "GND"})
-    return pcb.write(tmp_path)
+    direct = 'SMD_Separate="Y" SMD_Spoke="Direct"'
+    assert pour_gate().status == "PASS"                            # a capacitor by spokes: the default
+    result = pour_gate(direct)
+    assert result.status == "FAIL" and "(C1.2, R2.2) join the pour solid: thermal spokes are the default" in messages(result)
+    # a TVS diode (owner, 2026-12-18) and a pad the rules file names join solid: by the pad's own setting or the pour's
+    for part in ({"ref": "D11", "value": "SMBJ5.0A"}, {"rules": {"solid_pour_joints": {"C1.2": "3 A return"}}}):
+        result = pour_gate(**part)
+        assert result.status == "FAIL" and "join it solid" in messages(result), part
+        assert pour_gate(**part, solid=(2,)).status == "PASS"
+        assert "join it solid" not in messages(pour_gate(direct, **part))    # (R2.2 is then solid by default)
 
 
 def test_parts_whose_courtyards_overlap_are_a_remark(tmp_path: Path) -> None:

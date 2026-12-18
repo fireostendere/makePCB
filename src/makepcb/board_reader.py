@@ -68,6 +68,14 @@ def _points(element: ET.Element) -> list[Point]:
     return [(_f(p, "X"), _f(p, "Y")) for p in element.findall("Points/Point")]
 
 
+
+SPOKE_STYLES = {"0": "Direct", "1": "2 spoke 90", "2": "2 spoke", "3": "4 spoke 45", "4": "4 spoke"}
+
+
+def _joint(element: ET.Element) -> str:
+    """A pad's <CustomSpoke>: Type 2 is "none" (not joined), Type 1 the style of its Spoke (DipTrace XML 4.18.1.15.4.1)."""
+    return "none" if element.get("Type") == "2" else SPOKE_STYLES.get(element.get("Spoke") or "", "4 spoke")
+
 def _fill(element: ET.Element | None, line_width: float) -> Fill | None:
     """<Fill>: <L> holds "x1 y1 x2 y2 island" per hatch line, <S> "x1 y1 x2 y2 width island"
     per spoke, <P r="island"> "x y x y ..." the line round each island and round each hole in it
@@ -138,6 +146,9 @@ class Pad:
     internal: int = -1  # pads of one part with the same group are joined inside it (InternalConnection)
     angle: float = 0.0  # radians from the board's X axis to the pad's own (thermal spokes follow it)
     copper: bool = False  # a copper shape drawn on a copper layer (Layer="Signal/Plane"), no part's pad
+    # the pad's own pour joint where it overrides the pour's (DipTrace <CustomSpokes>): copper layer (-1: every layer) ->
+    # "none" (Type 2, never joined), or the spoke style of Type 1 ("Direct", "4 spoke", ...); a layer not named: the pour's
+    pour_joints: dict[int, str] = field(default_factory=dict)
 
     # DipTrace MCP uses a conservative sharp-corner envelope for rounded rectangles.
     # Only routing uses that envelope; pours and acceptance see the real pad.
@@ -556,6 +567,9 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                     for p in comp.findall("Pads/Pad")}
         internal = {p.get("Id") or "": int(p.get("InternalConnection") or -1)
                     for p in comp.findall("Pads/Pad")}
+        joints = {p.get("Id") or "": {int(c.get("Lay") or -1): _joint(c) for c in p.findall("CustomSpokes/CustomSpoke")
+                                      if c.get("Type") in ("1", "2")}
+                  for p in comp.findall("Pads/Pad")}
         if comp.get("Type") == "Via":
             pads.append(via(next(iter(pad_nets.values()), None), at, comp.get("ViaStyle")))
             pad_at.update(((comp.get("Id") or "", pad), at) for pad in pad_nets)
@@ -606,7 +620,8 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                             pad_nets.get(pad.get("Id") or ""),
                             None if through else frozenset({side}), shape, centre, hole,
                             paste=paste, internal=internal.get(pad.get("Id") or "", -1),
-                            angle=angle - turn if under else angle + turn, routing_envelope=envelope))
+                            angle=angle - turn if under else angle + turn, routing_envelope=envelope,
+                            pour_joints=joints.get(pad.get("Id") or "", {})))
             pad_at[comp.get("Id") or "", pad.get("Id") or ""] = centre
             if hole:
                 holes.append((centre, hole, refdes))

@@ -143,6 +143,9 @@ def _spoked(pad: Pad, pour: Pour) -> bool:
     """A pad of the pour's net that joins it by spokes, not directly."""
     if pad.via:
         return not pour.via_direct and "spoke" in pour.spoke.casefold()
+    # shortcut: a pad set never to join ("none") is filled as if joined solid; model its clearance if a board uses one
+    if joint := pad.pour_joints.get(pour.layer, pad.pour_joints.get(-1)):
+        return "spoke" in joint.casefold()
     return "spoke" in (pour.spoke if pad.through else pour.smd_spoke).casefold()
 
 
