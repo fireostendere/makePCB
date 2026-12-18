@@ -18,6 +18,8 @@
   the part's other pins onto that link) and brings the rest of the supply to the
   farthest capacitor only.
 
+- Pairs by name (gates, router, impact): a tail after the mark counts too,
+  ESP_DP_SER / ESP_DM_SER (owner, 2026-12-18); one `named_pairs` for all five places.
 - PCB-DECOUPLING (owner, 2026-12-18): a capacitor fed through a nearer one at the
   same pin may stand up to 4 mm off it; on a trace of 1 A or more a capacitor whose
   pad lies on the wide trace, which runs on past it, counts as on the trace.

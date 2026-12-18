@@ -961,11 +961,10 @@ def _snap_vias(space: FabSpace, route: Route, pads: list[Pad], pol: Policy,
 def _pairs(board: Board, nets: list[str]) -> list[tuple[str, str, float]]:
     """The differential pairs among the nets, as PCB-DIFFPAIR finds them: those the board declares and nets named as
     one (USB_DP / USB_DM, D+ / D-); with the gap the board rules for the pair (0: none)."""
-    from .board_gates import DIFFPAIR_SUFFIXES
+    from .board_gates import named_pairs
     names = set(nets)
     gap = {(pos, neg): g for pos, neg, g in board.diff_pairs}
-    found = [*gap, *((n, n[: -len(plus)] + minus) for n in sorted(names) for plus, minus in DIFFPAIR_SUFFIXES
-                     if n.endswith(plus) and n[: -len(plus)] + minus in names)]
+    found = [*gap, *named_pairs(names)]
     return [(pos, neg, gap.get((pos, neg), 0.0)) for pos, neg in dict.fromkeys(found) if pos in names and neg in names]
 
 

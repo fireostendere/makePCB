@@ -420,6 +420,17 @@ def test_every_ordinary_signal_runs_at_the_one_signal_width(tmp_path: Path) -> N
     assert "signal net runs 4.0 mm at 0.25 mm" in messages(gate(path, "PCB-WIDTH", rules=rules))
 
 
+def test_a_pair_named_with_a_tail_keeps_its_own_width(tmp_path: Path) -> None:
+    """Fixture Rev I, owner 2026-12-18: ESP_DP_SER / ESP_DM_SER, the USB pair past its series resistors, at the 0.28 mm
+    its impedance sets, is a pair, not two signals off the 0.25 mm width. A lone *_DP_SER is not a pair."""
+    assert board_gates.named_pairs({"ESP_DP_SER", "ESP_DM_SER", "USB_DP", "USB_DM", "X_DP_SER", "A_DPX", "A_DMX"}) == [
+        ("ESP_DP_SER", "ESP_DM_SER"), ("USB_DP", "USB_DM")]
+    pcb = base_board()
+    pcb.trace("ESP_DP_SER", [(9, 10), (9, 12, 0, 0.28)])
+    pcb.trace("ESP_DM_SER", [(9.5, 10), (9.5, 12, 0, 0.28)])
+    assert "ESP_D" not in messages(gate(pcb.write(tmp_path), "PCB-WIDTH"))
+
+
 def test_ipc_2221_gives_the_known_widths() -> None:
     assert ipc2221_width_mm(1.0, 1.0, 10.0) == pytest.approx(0.300, abs=0.003)
     assert ipc2221_width_mm(2.0, 1.0, 10.0) == pytest.approx(0.781, abs=0.005)

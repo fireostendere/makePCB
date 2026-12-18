@@ -63,6 +63,22 @@ SILK_UPSIDE_DOWN_TOLERANCE_DEG = 1.0
 # PCB-DIFFPAIR
 DIFFPAIR_LENGTH_MM = 1.5
 DIFFPAIR_SUFFIXES = (("_DP", "_DM"), ("D+", "D-"))
+
+
+def named_pairs(names: Iterable[str]) -> list[tuple[str, str]]:
+    """(plus, minus) of the nets named as a pair: USB_DP / USB_DM, D+ / D-, and the same with a tail after the mark,
+    _<word> (ESP_DP_SER / ESP_DM_SER, the pair past its series resistors: fixture Rev I, owner 2026-12-18)."""
+    names = set(names)
+    out = []
+    for n in sorted(names):
+        for plus, minus in DIFFPAIR_SUFFIXES:
+            at = n.rfind(plus)
+            if at < 0 or not (at + len(plus) == len(n) or re.fullmatch(r"_[A-Za-z0-9]+", n[at + len(plus):])):
+                continue
+            mate = n[:at] + minus + n[at + len(plus):]
+            if mate in names:
+                out.append((n, mate))
+    return out
 DIFFPAIR_BUMP_SKEW_MM = 0.1   # house: a stretch whose lines differ by more, with a length bump that adds to it
 DIFFPAIR_BUMP_RUNS = 7        # a bump leaves its line and comes back within this many straight runs
 # PCB-CLEARANCE: which DRC value applies to a pair of copper kinds
@@ -1216,8 +1232,7 @@ def track_pairs(segments: list[Segment], nets: set[str], layer_name: Callable[[i
         return "+".join(layer_name(i) for i in sorted(on[net])) or "none"
 
     pairs: dict[str, list[float]] = {}
-    found = [(n, n[: -len(plus)] + minus) for n in sorted(names) for plus, minus in DIFFPAIR_SUFFIXES
-             if n.endswith(plus) and n[: -len(plus)] + minus in names]
+    found = named_pairs(names)
     for name, mate in dict.fromkeys([*declared, *found]):
         pairs[f"{name} / {mate}"] = [round(length[name], 3), round(length[mate], 3)]
         delta = abs(length[name] - length[mate])
@@ -3425,9 +3440,7 @@ DETOUR_SLACK_MM = 2.0   # ... and this much longer is a detour (a remark: the bo
 
 def _pair_nets(board: Board) -> set[str]:
     nets = {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
-    named = {n for n in nets for plus, minus in DIFFPAIR_SUFFIXES
-             if (n.endswith(plus) and n[: -len(plus)] + minus in nets)
-             or (n.endswith(minus) and n[: -len(minus)] + plus in nets)}
+    named = {n for pair in named_pairs(nets) for n in pair}
     return named | {n for pos, neg, _ in board.diff_pairs for n in (pos, neg)}
 
 
@@ -3886,8 +3899,7 @@ def pair_fanout(layout: Layout) -> GateResult:
                                              "turn_deg": PAIR_TURN_DEG, "source": "TI SPRAAR7J 3.3, 3.10, 3.11"})
     nets = {s.net for s in board.segments} | {p.net for p in board.pads if p.net}
     pairs = [(pos, neg) for pos, neg, _ in board.diff_pairs]
-    pairs += [(n, n[: -len(plus)] + minus) for n in sorted(nets) for plus, minus in DIFFPAIR_SUFFIXES
-              if n.endswith(plus) and n[: -len(plus)] + minus in nets]
+    pairs += named_pairs(nets)
     first, last = len(board.pads), layout.node_count
     touch = _net_copper(layout, {n for pair in pairs for n in pair})
     judged = 0
