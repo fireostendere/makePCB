@@ -231,10 +231,10 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],
-            counts["PCB-DIFFPAIR"]) == (25, 14, 21, 1)   # WIDTH: 12 signal nets off 0.25 mm; SILK: 18 small texts, 3 footprint lines; ANGLES: 15 are corners
+            counts["PCB-DIFFPAIR"]) == (25, 16, 21, 2)   # WIDTH: 12 signal nets off 0.25 mm, 2 supply nets in a class narrower than their current; SILK: 18 small texts, 3 footprint lines; ANGLES: 15 are corners; DIFFPAIR: 1 pair by its names not declared
     assert any(item.startswith("PCB-ANGLES FAIL: 25 finding(s), first: ")   # blocking since 2026-12-02
                for item in report["blocked"])
-    assert any(item.startswith("PCB-WIDTH FAIL: 14 finding(s), first: ")
+    assert any(item.startswith("PCB-WIDTH FAIL: 16 finding(s), first: ")
                for item in report["blocked"])
     # The handoff names a native folder that does not exist: that is a failure, not a skip.
     assert any(item.startswith("PCB-NATIVE FAIL") and "cannot be read" in item

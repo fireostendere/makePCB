@@ -406,6 +406,17 @@ def test_a_narrow_supply_trace_fails_the_width_gate(tmp_path: Path) -> None:
     assert "house default" in result.findings[0].message
 
 
+def test_a_supply_net_in_a_narrow_net_class_fails_the_width_gate(tmp_path: Path) -> None:
+    """Owner 2026-12-20, net classes left unused: DipTrace's router and DRC go by a net's class, so a supply net's class
+    lays it as wide as its current needs. +5V's traces are 0.5 mm, its class (the base's pair class) 0.2 mm."""
+    path = base_board().write(tmp_path)
+    assert gate(path, "PCB-WIDTH").status == "PASS"             # no class given: not judged
+    path.write_text(path.read_text().replace('<Net Id="0"><Name>+5V', '<Net Id="0" NetClass="1"><Name>+5V', 1))
+    result = gate(path, "PCB-WIDTH")
+    assert result.status == "FAIL" and [f.objects for f in result.findings] == [("+5V", "Pair")]
+    assert (result.findings[0].measured, result.findings[0].limit) == (0.2, 0.5)
+
+
 def test_every_ordinary_signal_runs_at_the_one_signal_width(tmp_path: Path) -> None:
     """Reviewer, 2026-12-18: "толщина дорожек сигнальных разная". SIG at 0.15 mm on a board whose signals run 0.25 mm
     fails; the rules file's signal_width_mm sets the width."""
@@ -617,6 +628,24 @@ def test_parts_keep_room_for_a_soldering_iron_unless_machine_assembled(tmp_path:
     assert ("J5", "R3") in [f.objects for f in result.findings] and "needs 1.5 mm" in messages(result)
 
 
+@pytest.mark.parametrize("x, gap", [(44.6, 0.05), (44.9, None)])
+def test_a_pad_keeps_off_another_parts_body(tmp_path: Path, x: float, gap: float | None) -> None:
+    """Owner 2026-12-20: C50's pad 0.06 mm short of the USB-A socket's body, its centre outside the body's box. A pad
+    keeps 0.25 mm (the courtyard excess) off another part's body outline, for machine assembly too."""
+    pcb = base_board()
+    pcb.comp("J6", "Socket", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)       # body x 37..43
+    pcb.comp("R5", "Chip", (x, 32), {1: "+5V", 2: "SIG"}, silk=None)          # pad 1 from x - 1.5
+    machine = tmp_path / "machine.json"
+    machine.write_text('{"assembly": "machine"}')
+    result = gate(pcb.write(tmp_path), "PCB-SPACING", rules=machine)
+    found = [f for f in result.findings if "body" in f.message]
+    if gap is None:
+        assert not found and result.status != "FAIL"
+    else:
+        assert [f.objects for f in found] == [("R5", "J6")] and result.status == "FAIL"
+        assert found[0].measured == pytest.approx(gap, abs=1e-6) and "keeps 0.25 mm off" in found[0].message
+
+
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:
     pcb = base_board()
     del pcb.pours[1]
@@ -695,6 +724,7 @@ def _pair(minus: list[tuple[object, ...]], names: tuple[str, str] = ("USB_DP", "
         pcb.comp(refdes, "Chip", at, {pad: net}, silk=(-2.5 if pad == 2 else 2.5, 0.0))
     pcb.trace(names[0], [(9, 15), (13, 15, 0, 0.25)])
     pcb.trace(names[1], minus)
+    pcb.diff_pairs.append(names)              # declared in the file, as PCB-DIFFPAIR asks of a pair by its names
     return pcb
 
 
@@ -706,6 +736,16 @@ def test_a_matched_pair_passes(tmp_path: Path, names: tuple[str, str]) -> None:
     path = _pair(STRAIGHT, names).write(tmp_path)
     assert failed(path) == set()
     assert gate(path, "PCB-DIFFPAIR").numbers["lengths_mm"] == {" / ".join(names): [4.0, 4.0]}
+
+
+def test_a_pair_by_its_names_is_declared_in_the_file(tmp_path: Path) -> None:
+    """Owner 2026-12-20, net classes left unused: a pair named as one (USB_DP / USB_DM) that the file does not declare
+    a differential pair is routed and checked by DipTrace as two signals."""
+    pcb = _pair(STRAIGHT)
+    pcb.diff_pairs.clear()
+    result = gate(pcb.write(tmp_path), "PCB-DIFFPAIR")
+    assert result.status == "FAIL" and [f.objects for f in result.findings] == [("USB_DP", "USB_DM")]
+    assert "not a differential pair in the file" in result.findings[0].message
 
 
 def test_a_pair_that_differs_in_length_fails_the_pair_gate(tmp_path: Path) -> None:

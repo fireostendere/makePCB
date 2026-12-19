@@ -314,6 +314,8 @@ class Board:
     diff_pairs: list[tuple[str, str, float]] = field(default_factory=list)
     # keepouts on copper: (copper layers, None for all; the area), from <Shape Layer="* Keepout">
     keepouts: list[tuple[frozenset[int] | None, Shape]] = field(default_factory=list)
+    # net -> (its DipTrace net class's name, the class's trace width: the width DipTrace and its router lay it at)
+    net_classes: dict[str, tuple[str, float]] = field(default_factory=dict)
     # solder mask openings drawn on the board: (outer copper layer under the mask, the area), from
     # <Shape Layer="Top Mask"|"Bottom Mask">; pads' own openings are not in it
     mask_openings: list[tuple[int, Shape]] = field(default_factory=list)
@@ -801,6 +803,11 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
                   for pair in board.findall("DifferentialPairs/DifferentialPair")
                   if (pos := pair.get("PosNet") or "") in nets
                   and (neg := pair.get("NegNet") or "") in nets]
+    classes = {k.get("Id"): (k.findtext("Name") or "", _f(k.find(".//LayProperty"), "Width")
+                             if k.find(".//LayProperty") is not None else 0.0)
+               for k in board.findall("NetClasses/NetClass")}
+    net_classes = {n.findtext("Name") or "": classes[n.get("NetClass")]
+                   for n in board.findall("Nets/Net") if n.get("NetClass") in classes}
     ratlines = board.find("Ratlines")
     # DipTrace saves the result of its last DRC with the board: the flag, and one record per error
     errors = board.find("DesignErrors")
@@ -825,7 +832,7 @@ def read_board(path: Path, *, export: Export | None = None) -> Board:
         else None,
         class_clearance=max(class_values) if class_values else None, stats=stats,
         sizes=sizes, parts=parts, diff_pairs=diff_pairs, keepouts=keepouts, footprints=footprints,
-        mask_openings=mask_openings, routing_policy_sha256=_routing_policy(board),
+        mask_openings=mask_openings, routing_policy_sha256=_routing_policy(board), net_classes=net_classes,
     )
 
 

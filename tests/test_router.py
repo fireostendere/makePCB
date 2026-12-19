@@ -199,6 +199,7 @@ def test_a_differential_pair_runs_coupled_between_its_two_parts(tmp_path: Path) 
     pcb.comp("J1", "Chip", (4, 4), {1: "USB_DP", 2: "USB_DM"}, silk=None)
     pcb.comp("U1", "Chip", (14, 15), {1: "USB_DP", 2: "USB_DM"}, silk=None)
     pcb.comp("R3", "Chip", (9, 9), {1: "X", 2: "Y"}, silk=None)      # in the straight way between them
+    pcb.diff_pairs.append(("USB_DP", "USB_DM"))                       # declared, as PCB-DIFFPAIR asks
     board = read_board(pcb.write(tmp_path))
     pol = Policy(width=0.2, via_pad=0.6, via_drill=0.3)
     lines: list[str] = []

@@ -681,8 +681,16 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
                              f"{len(segs)} segment(s), {length:.1f} mm, are narrower than "
                              f"{wanted:.2f} mm (IPC-2221 for {amperes:g} A): {said}",
                              at=_mid(segs[0]), measured=segs[0].width, limit=round(wanted, 3)))
+    # the net's DipTrace class lays it that wide: DipTrace's router and DRC go by the class (owner, 2026-12-20:
+    # "ты не используешь такие моменты как неткласс"); a net the file gives no class is not judged here
+    for name, need in sorted(required.items()):
+        kind, laid = board.net_classes.get(name, ("", math.inf))
+        if laid < need - 1e-9:
+            gate.add(Finding("board", (name, kind), f"net class {kind!r} lays it {laid:g} mm wide, its current needs "
+                             f"{need:.2f} mm: put the net in a class of that width", measured=laid,
+                             limit=round(need, 3)))
     signal = _signal_widths(board, names, ruled, data, gate)
-    gate.numbers.update(power_nets=len(narrowest), rules_file=rules is not None, signal_width_mm=signal,
+    gate.numbers.update(power_nets=len(narrowest), net_classes=len(set(board.net_classes.values())), rules_file=rules is not None, signal_width_mm=signal,
                         supply_nets_without_current=undeclared,
                         pour_fill=_fill_used(board), narrowest_mm=narrowest,
                         required_mm={k: round(v, 3) for k, v in required.items()},
@@ -1040,6 +1048,13 @@ def diffpair(layout: Layout) -> GateResult:
         if abs(one - other) > DIFFPAIR_LENGTH_MM:
             gate.add(Finding("board", (pos, neg), f"path {a.label} - {b.label} is {one:.2f} mm, the other line's "
                              f"{other:.2f} mm", at=a.at, measured=abs(one - other), limit=DIFFPAIR_LENGTH_MM))
+    # a pair by its names is a DipTrace differential pair in the file: else DipTrace's router and DRC lay and check its
+    # two nets as two signals (owner, 2026-12-20: net classes left unused)
+    declared = {frozenset((pos, neg)) for pos, neg, _ in board.diff_pairs}
+    for pos, neg in named_pairs({p.net for p in board.pads if p.net} | {s.net for s in board.segments}):
+        if frozenset((pos, neg)) not in declared:
+            gate.add(Finding("board", (pos, neg), "a pair by its names is not a differential pair in the file: "
+                             "declare it (DipTrace: Differential Pairs, with its own net class)"))
     bumps = _misplaced_bumps(board)
     for finding in bumps:
         gate.add(finding)
@@ -3729,6 +3744,9 @@ COURTYARD_MM = 0.25      # IPC-7351's courtyard excess round a land pattern, nom
 # file's "assembly": "machine" asks for machine assembly: the courtyards alone then, a remark.
 HAND_GAP_MM = 1.0        # pads of two parts apart, room for an iron's tip between them
 HAND_GAP_WIDE_MM = 1.5   # beside a connector's or a module's pins, which take the iron longer
+# A pad keeps this far off another part's body (its assembly drawing, a round body as its circle): IPC-7351's courtyard
+# excess (owner, 2026-12-20: C50's pad 0.06 mm short of the USB-A socket J13's body, "пересечение")
+BODY_GAP_MM = COURTYARD_MM
 WIDE_PART = re.compile(r"^(J|P|X|CN|CON|USB)\d")
 MODULE = re.compile(r"WROOM|WROVER|MODULE|MINI-\d|PICO", re.I)
 
@@ -3746,6 +3764,15 @@ def hand_gap(board: Board, *refs: str) -> float:
     return HAND_GAP_WIDE_MM if wide else HAND_GAP_MM
 
 
+def body_strokes(board: Board) -> dict[str, list[Shape]]:
+    """RefDes -> the strokes of the part's assembly drawing: its body's outline."""
+    strokes: dict[str, list[Shape]] = defaultdict(list)
+    for side, shape, label in board.strokes:
+        if side.endswith(" Assy"):
+            strokes[label.split(" ")[0]].append(shape)
+    return strokes
+
+
 def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, float]]]:
     """RefDes -> (side, the box of the part's assembly drawing): the body it stands with on the board."""
     boxes: dict[str, tuple[str, list[Point]]] = {}
@@ -3759,7 +3786,8 @@ def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, floa
 
 def spacing(board: Board, rules: Path | None = None) -> GateResult:
     """No part stands under another's body on its side (a pad of it inside the box of the other's assembly drawing;
-    the owner, 2026-12-18: C46 and C50 under the USB-A sockets). For hand soldering (the default) the pads of two parts
+    the owner, 2026-12-18: C46 and C50 under the USB-A sockets), and no pad comes within BODY_GAP_MM of another part's
+    body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body). For hand soldering (the default) the pads of two parts
     keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
     courtyards overlap (each the box round the part's pads grown by COURTYARD_MM) are a remark, with the gap between
     their nearest pads: a decoupling capacitor is put against its pin on purpose."""
@@ -3780,6 +3808,7 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
     sides = {ref: set(board.layers) if any(p.layers is None for p in pads) else {k for p in pads for k in p.layers or ()}
              for ref, pads in parts.items()}
     side_of = {name: k for k, name in ((k, board.layer_name(k)) for k in board.layers)}
+    outlines = body_strokes(board)
     for ref, (side, (x0, y0, x1, y1)) in sorted(bodies(board).items()):
         layer = side_of.get(side)
         for other, pads in sorted(parts.items()):
@@ -3788,6 +3817,14 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
             if under:
                 gate.add(Finding(side, (other, ref), f"{other} stands under {ref}'s body: move it out from under it",
                                  under[0].at))
+                continue
+            near = [(distance(p.shape, stroke), p) for p in pads if other != ref and layer in sides[other]
+                    for stroke in outlines.get(ref, ())]
+            gap, pad = min(near, key=lambda found: found[0], default=(math.inf, None))
+            if pad is not None and gap < BODY_GAP_MM - CLEARANCE_ROUNDING_MM:
+                gate.add(Finding(side, (other, ref), f"{pad.label} stands {max(gap, 0.0):.2f} mm off {ref}'s body: "
+                                 f"a pad keeps {BODY_GAP_MM:g} mm off another part's body: move it away", pad.at,
+                                 gap, BODY_GAP_MM))
     grow = 0.0 if hand else COURTYARD_MM
     yards = {}
     for ref, pads in parts.items():
