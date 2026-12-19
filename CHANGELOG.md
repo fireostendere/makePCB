@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- PCB-SPACING: a pad keeps 0.25 mm (the courtyard excess) off another part's body
+  outline, a round body as its circle, in both assembly modes (owner, 2026-12-20:
+  a capacitor's pad 0.06 mm short of a USB-A socket's body, its centre outside the
+  body's box, passed).
+- Net classes (owner, 2026-12-20): PCB-WIDTH fails a supply net whose DipTrace net
+  class lays it narrower than its current needs; PCB-DIFFPAIR fails a pair by its
+  names that the file does not declare a differential pair. The board reader reads
+  each net's class (`Board.net_classes`).
+
 - Hand soldering is the default (owner, 2026-12-18). PCB-SPACING fails pads of two
   parts closer than 1.0 mm, 1.5 mm beside a connector or a module, and the placer
   keeps the same gaps; `"assembly": "machine"` in the rules file brings back the
