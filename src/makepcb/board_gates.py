@@ -1702,6 +1702,21 @@ JLCPCB_LIMITS: dict[str, Any] = {
     "copper_to_edge_mm": 0.20,
     # standard price: a via drill under 0.2 mm, or of 0.2-0.25 mm with a pad under 0.45 mm, costs extra
     "paid_via": {"drill_below_mm": 0.2, "small_drill_up_to_mm": 0.25, "pad_below_mm": 0.45},
+    # Minimum spacing between SMD parts by package (PCB-SPACING takes it between body outlines, owner 2026-12-20; the
+    # page does not say what it is measured between): "chip" in a row is a chip of any size; a pair not listed keeps
+    # BODY_GAP_MM.
+    "part_spacing_source": "jlcpcb.com/help/article/minimum-spacing-for-smd-components, read 2026-12-20",
+    "part_spacing_mm": [
+        ["chip 0201/0402", "chip 0201/0402", 0.15], ["chip 0201/0402", "chip 0603/0805", 0.18],
+        ["chip 0603/0805", "chip 0603/0805", 0.18], ["chip 0201/0402", "chip 1206", 0.25],
+        ["chip 0603/0805", "chip 1206", 0.25], ["chip 1206", "chip 1206", 0.35],
+        ["chip", "SOT", 0.2], ["chip", "SOP/SOIC", 0.4], ["chip", "QFP", 0.5], ["chip", "QFN", 1.0],
+        ["chip", "BGA", 1.0],
+        ["SOT", "SOT", 0.4], ["SOP/SOIC", "SOT", 0.4], ["SOP/SOIC", "SOP/SOIC", 0.5], ["SOP/SOIC", "BGA", 1.0],
+        ["SOT", "BGA", 1.0], ["QFN", "QFN", 1.0], ["QFN", "QFP", 1.0], ["QFN", "SOP/SOIC", 1.0], ["QFN", "SOT", 1.0],
+        ["QFP", "SOT", 1.0], ["QFP", "QFP", 1.25], ["QFP", "SOP/SOIC", 1.25], ["QFN", "BGA", 1.5], ["QFP", "BGA", 1.5],
+        ["BGA", "BGA", 2.0],
+    ],
 }
 
 
@@ -1861,7 +1876,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
                      "board edge than the fab allows", item.shape.centre(), gap, edge_min)
     gate.findings.extend(worst.found.values())
     by_rule = Counter(key[0] for key in worst.found)
-    gate.limits.update({k: v for k, v in spec.items() if k != "paid_via"},
+    gate.limits.update({k: v for k, v in spec.items() if k != "paid_via" and not k.startswith("part_spacing")},
                        layer_count="multilayer" if multi else "one or two layers")
     gate.numbers.update(vias_at_extra_cost=paid, **{f"under_{k}": n for k, n in sorted(by_rule.items())})
     return gate.close()
@@ -3854,11 +3869,71 @@ def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, floa
     return {ref: (side, box_of(pts)) for ref, (side, pts) in boxes.items()}
 
 
+def package_class(pads: list[Pad], body: tuple[float, float, float, float] | None) -> str | None:
+    """The part's row in a fab's spacing table, from its pads and the box of its body outline alone (footprint and part
+    names are free text): two SMD pads -> a chip by body length; pads in two facing rows -> SOT (up to 8 pads, body
+    up to 3.6 mm) or SOP/SOIC (pitch up to 1.3 mm); pads on four sides at a pitch up to 0.8 mm, any under the body
+    -> QFN when the pad centres lie inside the outline, QFP when outside; a full grid of equal square pads -> BGA.
+    None (not told) for a through-hole part, a part without an outline, four pads in a square (a crystal, an LED),
+    two rows with a pad under the body (a DFN, a module) and anything else."""
+    tol = 0.05
+    # shortcut: a part at an angle other than a multiple of 90 degrees is not classed; rotate into the part's frame if
+    # such boards come
+    if (body is None or len(pads) < 2 or any(p.through for p in pads)
+            or any(abs(math.remainder(p.angle, math.pi / 2)) > 1e-3 for p in pads)):
+        return None
+    w, h = body[2] - body[0], body[3] - body[1]
+    long, short = max(w, h), min(w, h)
+    if len(pads) == 2:
+        if short > 1.9:
+            return None
+        return ("chip 0201/0402" if long <= 1.3 else "chip 0603/0805" if long <= 2.4 else
+                "chip 1206" if long <= 3.6 else None)
+    xs, ys = [p.at[0] for p in pads], [p.at[1] for p in pads]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    on = lambda v, a, b: abs(v - a) < tol or abs(v - b) < tol  # noqa: E731
+
+    def pitch(lines: list[list[float]]) -> float:
+        """The least step between neighbouring pads along any of these lines of pad coordinates."""
+        return min((b - a for line in lines for a, b in zip(sorted(line), sorted(line)[1:])), default=math.inf)
+
+    cols, rows = all(on(x, x0, x1) for x in xs), all(on(y, y0, y1) for y in ys)
+    if cols != rows:   # two facing rows; both true is four pads in a square
+        if rows:
+            lines = [[p.at[0] for p in pads if abs(p.at[1] - y) < tol] for y in (y0, y1)]
+        else:
+            lines = [[p.at[1] for p in pads if abs(p.at[0] - x) < tol] for x in (x0, x1)]
+        if len(pads) <= 8 and long <= 3.6:
+            return "SOT"
+        return "SOP/SOIC" if pitch(lines) <= 1.3 else None
+    sizes = {(round(p.shape.box[2] - p.shape.box[0], 2), round(p.shape.box[3] - p.shape.box[1], 2)) for p in pads}
+    if (len(pads) >= 9 and len(sizes) == 1 and abs(next(iter(sizes))[0] - next(iter(sizes))[1]) < 0.01
+            and len({round(x, 2) for x in xs}) >= 3 and len({round(y, 2) for y in ys}) >= 3
+            and any(not on(p.at[0], x0, x1) and not on(p.at[1], y0, y1) for p in pads)):
+        return "BGA"
+    sides = [[p.at[1] for p in pads if abs(p.at[0] - x) < tol and not on(p.at[1], y0, y1)] for x in (x0, x1)] + \
+            [[p.at[0] for p in pads if abs(p.at[1] - y) < tol and not on(p.at[0], x0, x1)] for y in (y0, y1)]
+    if not all(sides) or pitch(sides) > 0.8:
+        return None
+    ring = [p for p in pads if on(p.at[0], x0, x1) or on(p.at[1], y0, y1)]
+    inside = [body[0] < p.at[0] < body[2] and body[1] < p.at[1] < body[3] for p in ring]
+    return "QFN" if all(inside) else "QFP" if not any(inside) else None
+
+
+def part_gap(table: list[list[Any]], a: str | None, b: str | None) -> float | None:
+    """The fab's least spacing between parts of these classes; None when its table does not name the pair."""
+    match = lambda row, c: row == c or (row == "chip" and c is not None and c.startswith("chip"))  # noqa: E731
+    return next((float(mm) for x, y, mm in table
+                 if (match(x, a) and match(y, b)) or (match(x, b) and match(y, a))), None)
+
+
 def spacing(board: Board, rules: Path | None = None) -> GateResult:
     """No part stands under another's body on its side (a pad of it inside the box of the other's assembly drawing;
     the owner, 2026-12-18: C46 and C50 under the USB-A sockets), and no pad comes within BODY_GAP_MM of another part's
     body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body), and no part's body
-    outline comes within BODY_GAP_MM of another's on its side (owner, 2026-12-20: "keep the distance from the
+    outline comes nearer another's on its side than the fab's least spacing for the two packages (its
+    "part_spacing_mm", classes by package_class; BODY_GAP_MM for a pair it does not name; owner, 2026-12-20: "норма
+    зазора между контурами - делай по минималке разрешенной jlc") (owner, 2026-12-20: "keep the distance from the
     outlines, not from the lands"; a closed outline counts as the body's area, so a body inside another's outline
     overlaps it). Bodies are the parts' assembly drawings: a part without one, and a board-level assembly drawing, are
     not judged; a pair already reported by a pad is not reported again. For hand soldering (the default) the pads of
@@ -3904,18 +3979,25 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
     areas = {ref: [Shape(s.points, s.radius, filled=True) if len(s.points) > 3 and s.points[0] == s.points[-1] else s
                    for s in strokes] for ref, strokes in outlines.items() if ref in known}
     boxes = bodies(board)
+    spec = data.get("fab", JLCPCB_LIMITS)
+    table = (spec.get("part_spacing_mm") or []) if isinstance(spec, dict) else []
+    fab = spec.get("name", "the fab") if isinstance(spec, dict) else ""
+    classes = {ref: package_class(parts.get(ref, []), boxes[ref][1]) for ref in areas}
     named = sorted(areas)
     for i, a in enumerate(named):
         for c in named[i + 1:]:
+            table_mm = part_gap(table, classes[a], classes[c]) if classes[a] and classes[c] else None
+            need, why = ((table_mm, f"{fab} minimum for {classes[a]}–{classes[c]}") if table_mm is not None
+                         else (BODY_GAP_MM, "courtyard excess"))
             if (boxes[a][0] != boxes[c][0] or frozenset((a, c)) in reported
-                    or box_gap(boxes[a][1], boxes[c][1]) >= BODY_GAP_MM - CLEARANCE_ROUNDING_MM):
+                    or box_gap(boxes[a][1], boxes[c][1]) >= need - CLEARANCE_ROUNDING_MM):
                 continue
             gap, p, q = min(((distance(p, q), p, q) for p in areas[a] for q in areas[c]), key=lambda found: found[0])
-            if gap < BODY_GAP_MM - CLEARANCE_ROUNDING_MM:
+            if gap < need - CLEARANCE_ROUNDING_MM:
                 gate.add(Finding(boxes[a][0], (a, c), (f"{a}'s body overlaps {c}'s body" if gap <= 0.0 else
                                                        f"{a}'s body stands {gap:.2f} mm off {c}'s body")
-                                 + f": bodies keep {BODY_GAP_MM:g} mm apart: move them apart", nearest_point(p, q),
-                                 gap, BODY_GAP_MM))
+                                 + f": bodies keep {need:g} mm apart ({why}): move them apart", nearest_point(p, q),
+                                 gap, need))
     grow = 0.0 if hand else COURTYARD_MM
     yards = {}
     for ref, pads in parts.items():

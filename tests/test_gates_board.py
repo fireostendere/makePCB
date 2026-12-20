@@ -701,6 +701,71 @@ def test_a_body_keeps_off_another_parts_body(tmp_path: Path, pattern: str, at: t
             in found[0].message
 
 
+# An 0805 chip (body 2.0 x 1.25, its pads under it) and an SOIC-8 (body 3.9 x 4.9, its leads out past the long sides)
+CHIP0805 = ('<Pattern PatternStyle="C0805"><Name>C0805</Name><Pads>'
+            '<Pad Id="1" Style="Lead" X="-0.6" Y="0" Angle="1.5707963" Side="Top"><Number>1</Number></Pad>'
+            '<Pad Id="2" Style="Lead" X="0.6" Y="0" Angle="1.5707963" Side="Top"><Number>2</Number></Pad></Pads>'
+            '<Shapes><Shape Id="1" Type="Rectangle" Layer="Top Assy" LineWidth="0.1"><Points>'
+            '<Point X="-1" Y="-0.625"/><Point X="1" Y="0.625"/></Points></Shape></Shapes></Pattern>')
+SOIC8 = ('<Pattern PatternStyle="Soic"><Name>SOIC8</Name><Pads>'
+         + "".join(f'<Pad Id="{i + 1}" Style="Lead" X="{x}" Y="{y}" Angle="0" Side="Top"><Number>{i + 1}</Number></Pad>'
+                   for i, (x, y) in enumerate([(-2.7, y) for y in (-1.905, -0.635, 0.635, 1.905)]
+                                              + [(2.7, y) for y in (1.905, 0.635, -0.635, -1.905)]))
+         + '</Pads><Shapes><Shape Id="1" Type="Rectangle" Layer="Top Assy" LineWidth="0.1"><Points>'
+         '<Point X="-1.95" Y="-2.45"/><Point X="1.95" Y="2.45"/></Points></Shape></Shapes></Pattern>')
+
+
+@pytest.mark.parametrize("other, at, gap, limit", [
+    ("C0805", (42.3, 30), 0.2, None),            # chip-chip: JLCPCB 0.18
+    ("C0805", (42.2, 30), 0.1, 0.18),
+    ("Soic", (40, 33.475), 0.3, 0.4),            # SOIC above the chip, clear of its leads: JLCPCB 0.4
+    ("Socket", (44.3, 30), 0.2, 0.25),      # a through-hole socket has no row: the courtyard excess
+])
+def test_bodies_keep_the_fabs_minimum_for_their_packages(tmp_path: Path, other: str, at: tuple[float, float],
+                                                         gap: float, limit: float | None) -> None:
+    """Owner 2026-12-20: the spacing between part outlines goes by JLCPCB's published minimum per package pair; a pair
+    the table does not name keeps 0.25 mm."""
+    pcb = base_board()
+    pcb.comp("C9", "C0805", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("U9", other, at, {1: "+5V", 2: "SIG"}, silk=None)
+    path = pcb.write(tmp_path)
+    path.write_text(path.read_text().replace("</Patterns>", CHIP0805 + SOIC8 + "</Patterns>", 1))
+    machine = tmp_path / "machine.json"
+    machine.write_text('{"assembly": "machine"}')
+    found = [f for f in gate(path, "PCB-SPACING", rules=machine).findings if "body" in f.message]
+    if limit is None:
+        assert not found
+    else:
+        assert len(found) == 1 and found[0].measured == pytest.approx(gap, abs=1e-6) and found[0].limit == limit
+        assert ("JLCPCB minimum for chip 0603/0805–" if limit != 0.25 else "courtyard excess") in found[0].message
+
+
+def test_package_classes_come_from_the_pads_and_the_outline() -> None:
+    from makepcb.board_reader import Pad
+    from makepcb.geom import Shape
+
+    def pads(*spots: tuple[float, float, float, float]) -> list[Pad]:
+        return [Pad("U1", str(i), None, frozenset({0}), Shape(((x - w / 2, y - h / 2), (x + w / 2, y + h / 2)), 0.0,
+                                                              filled=True), (x, y))
+                for i, (x, y, w, h) in enumerate(spots)]
+
+    quad = [(x, y, 0.25, 0.6) for x in (-0.25, 0.25) for y in (-1.65, 1.65)] + \
+           [(x, y, 0.6, 0.25) for x in (-1.65, 1.65) for y in (-0.25, 0.25)]
+    assert board_gates.package_class(pads((-0.5, 0, 0.5, 0.5), (0.5, 0, 0.5, 0.5)), (-0.55, -0.3, 0.55, 0.3)) \
+        == "chip 0201/0402"
+    assert board_gates.package_class(pads(*quad, (0, 0, 2, 2)), (-1.8, -1.8, 1.8, 1.8)) == "QFN"
+    assert board_gates.package_class(pads(*quad), (-1.0, -1.0, 1.0, 1.0)) == "QFP"
+    assert board_gates.package_class(pads(*[(x, y, 0.5, 0.5) for x in (-1, 0, 1) for y in (-1, 0, 1)]),
+                                     (-1.5, -1.5, 1.5, 1.5)) == "BGA"
+    assert board_gates.package_class(pads(*[(x, y, 1.4, 1.2) for x in (-1.1, 1.1) for y in (-0.8, 0.8)]),
+                                     (-1.6, -1.25, 1.6, 1.25)) is None       # four pads in a square: a crystal
+    assert board_gates.package_class(pads((-0.5, 0, 0.5, 0.5), (0.5, 0, 0.5, 0.5)), None) is None
+    table = board_gates.JLCPCB_LIMITS["part_spacing_mm"]
+    assert board_gates.part_gap(table, "QFN", "chip 1206") == 1.0 and board_gates.part_gap(table, "SOT", "QFP") == 1.0
+    assert board_gates.part_gap(table, "chip 1206", "chip 0201/0402") == 0.25
+    assert board_gates.part_gap(table, "BGA", None) is None
+
+
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:
     pcb = base_board()
     del pcb.pours[1]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- PCB-SPACING: two parts' body outlines keep JLCPCB's published minimum for their
+  package pair (chip, SOT, SOP/SOIC, QFP, QFN, BGA; jlcpcb.com/help/article/minimum-spacing-for-smd-components,
+  read 2026-12-20), told from the pads and the outline, not from names; a pair the table does not
+  name or a part it cannot class keeps 0.25 mm. The table lives in the fab limits as `part_spacing_mm`.
 - PCB-SPACING: a part's body outline (its assembly drawing, a round body as its circle) keeps
   0.25 mm off another part's on its side; two bodies that overlap or touch with every pad
   clear of them now fail the gate. `parts_without_body` counts the parts it cannot judge.
