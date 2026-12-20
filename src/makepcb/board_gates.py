@@ -1064,7 +1064,10 @@ def diffpair(layout: Layout) -> GateResult:
         for at in pair_metric(board, pos, neg).crossings:
             crossings += 1
             gate.add(Finding("board", (pos, neg), "the two lines of the pair cross on one layer", at=at))
-    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps), crossings=crossings)
+    named = named_pairs({p.net for p in board.pads if p.net} | {s.net for s in board.segments})
+    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps), crossings=crossings,
+                        evaluated=gate.numbers["pairs"],
+                        required=len({frozenset(p[:2]) for p in board.diff_pairs} | set(map(frozenset, named))))
     return gate.close()
 
 
@@ -1427,6 +1430,7 @@ def refplane(layout: Layout, rules: Path | None = None) -> GateResult:
                              measured=length, limit=width))
             gaps += length
     gate.numbers.update(pair_nets=len(nets), pour_fill=_fill_used(board),
+                        evaluated=len({net for net, _ in lanes}), required=len(nets),
                         outer_length_mm=round(over, 1),
                         over_gaps_mm=round(gaps, 2), centre_over_holes_mm=round(holes_mm, 2),
                         edge_over_clearance_holes_mm=round(edges, 2))
@@ -1612,8 +1616,10 @@ def fab(board: Board) -> GateResult:
 
     min_drill, min_ring = strictest("MinDrill"), strictest("MinRing")
     short: Counter[str] = Counter()
+    judged = 0
     for seg in board.segments:
         limit = (board.sizes.get(seg.layer) or board.sizes.get(None) or {}).get("MinTrace")
+        judged += limit is not None
         if limit is not None and seg.width < limit - CLEARANCE_ROUNDING_MM:
             short["trace"] += 1
             gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
@@ -1622,6 +1628,7 @@ def fab(board: Board) -> GateResult:
     drills = [(at, size, owner) for at, size, owner in board.holes]
     drills += [(pad.at, pad.hole, pad.label) for pad in board.pads if pad.via and pad.drilled and pad.hole > 0]
     for at, size, owner in drills:
+        judged += min_drill is not None
         if min_drill is not None and size < min_drill - CLEARANCE_ROUNDING_MM:
             short["drill"] += 1
             gate.add(Finding("board", (owner,), "hole is smaller than the board's MinDrill",
@@ -1629,12 +1636,15 @@ def fab(board: Board) -> GateResult:
     ringed = [pad for pad in board.pads if pad.hole > 0]
     for pad in ringed:
         ring = _ring(pad)
+        judged += min_ring is not None
         if min_ring is not None and ring < min_ring - CLEARANCE_ROUNDING_MM:
             short["ring"] += 1
             gate.add(Finding("board", (pad.label,), "annular ring is below the board's MinRing",
                              at=pad.at, measured=ring, limit=min_ring))
     gate.limits.update(min_trace={str(k): v.get("MinTrace") for k, v in board.sizes.items()},
                        min_drill=min_drill, min_ring=min_ring)
+    holes = len(board.holes) + sum(p.via and p.drilled and p.hole > 0 for p in board.pads)
+    gate.numbers.update(evaluated=judged, required=len(board.segments) + holes + sum(p.hole > 0 for p in board.pads))
     gate.numbers.update(segments=len(board.segments), holes=len(drills), rings=len(ringed),
                         vias_without_style=sum(p.via and p.hole <= 0 for p in board.pads),
                         **dict(short))
@@ -2194,7 +2204,9 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
     for p in pads:
         grid.add(p.shape.box)
     drilled = [v for v in board.pads if v.via and v.drilled]
+    looked = 0
     for v in drilled:
+        looked += 1
         for i in grid.near(v.shape.box, VIA_PAD_WEB_MM):
             p = pads[i]
             gap = distance(v.shape, p.shape)
@@ -2217,6 +2229,7 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
                 gate.add(Finding(where, (p.label, v.label), "via in a test point: the probe lands "
                                  "on its hole", v.at, 0.0, 0.0))
     gate.limits.update(web_mm=VIA_PAD_WEB_MM)
+    gate.numbers.update(evaluated=looked, required=sum(p.via and p.drilled for p in board.pads))
     gate.numbers.update(vias=len(drilled), soldered_pads=len(pads), thermal_pads_left_out=len(listed),
                         test_points=len(probes))
     return gate.close()
@@ -2359,7 +2372,8 @@ def stub(layout: Layout) -> GateResult:
             if not landed:
                 gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
                                  "trace end on nothing of its net: a stub", end))
-    gate.numbers.update(trace_ends=ends, pour_fill=_fill_used(board))
+    gate.numbers.update(trace_ends=ends, pour_fill=_fill_used(board),
+                        evaluated=ends, required=2 * len({s.trace for s in board.segments}))
     return gate.close()
 
 

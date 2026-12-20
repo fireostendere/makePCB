@@ -94,11 +94,12 @@ def partition(snapshot: Snapshot) -> Partition:
 
 
 def checks(snapshot: Snapshot, joined: Partition) -> list[Check]:
-    # The gates do not report required-object counts yet. Unknown coverage stays None and is
-    # refused, never guessed; PCB-UNROUTED is cross-checked against the independent partition.
+    # A gate reports its coverage as numbers "evaluated" and "required"; one that does not stays None
+    # and is refused, never guessed. PCB-UNROUTED is cross-checked against the independent partition.
     nets = sum(1 for groups in joined.values() if sum(map(len, groups)) > 1)
     return [Check(g.id, g.status, g.note,
-                  *((g.numbers.get("nets"), nets) if g.id == "PCB-UNROUTED" else (None, None)))
+                  *((g.numbers.get("nets"), nets) if g.id == "PCB-UNROUTED"
+                    else (g.numbers.get("evaluated"), g.numbers.get("required"))))
             for g in snapshot.route_checks]
 
 

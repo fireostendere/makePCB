@@ -14,6 +14,8 @@ from makepcb.model import GateResult
 from makepcb.synthetic import base_board
 
 BOX = (8, 9, 14, 11)  # the SIG gap between R1.2 and R2.1
+# Route checks with no honest object count of their own: what they should look at is what they find.
+UNCOVERED = {"PCB-CLEARANCE", "PCB-FABLIMITS", "PCB-VIAS", "PCB-THERMAL", "PCB-WIDTH"}
 
 
 def _plan(tmp_path, *, reverse=False):
@@ -58,7 +60,7 @@ def test_unreported_coverage_of_the_other_gates_is_refused_not_guessed(tmp_path)
     ev = envelope(plan, "candidate", {}, nets=["SIG"], box=BOX, output=output)
     failures = verify(ev)
     assert failures and not any("PCB-UNROUTED" in f for f in failures)
-    assert all(c.evaluated is None for c in ev.checks if c.id != "PCB-UNROUTED")
+    assert {c.id for c in ev.checks if c.evaluated is None} == UNCOVERED | {"PCB-REFPLANE"}   # no pair to judge
 
 
 @pytest.mark.parametrize("name", ["input_sha256", "candidate_sha256", "output_sha256",
@@ -196,3 +198,20 @@ def test_rule_deck_option_writes_the_envelope_beside_the_plan(tmp_path):
     assert ev.outcome == "candidate" and ev.candidate_sha256 == json.loads(out.read_text())["proposal_sha256"]
     assert ev.untouched_before == ev.untouched_after and ev.output_sha256 is None   # no --candidate written
     assert ev.partition_after["SIG"] == [["R1 pad 2", "R2 pad 1"]]
+
+
+def test_the_route_gates_report_their_coverage_and_the_envelope_reads_it(clean):
+    ev, _ = clean
+    covered = ["PCB-UNROUTED", "PCB-STUB", "PCB-VIAINPAD"]
+    assert verify(replace(ev, required_checks=covered)) == []
+    by_id = {c.id: c for c in ev.checks}
+    assert all(by_id[g].evaluated == by_id[g].required > 0 for g in covered)
+    # the file's LaySizes name Top alone: the 3 Bottom segments are held to no MinTrace
+    assert verify(replace(ev, required_checks=["PCB-FAB"])) == ["PCB-FAB: coverage 11/14"]
+    # the default list (every route check): refused for the uncovered gates and those with nothing to look at
+    refused = verify(replace(ev, required_checks=[c.id for c in ev.checks]))
+    assert {f.split(":")[0] for f in refused} == UNCOVERED | {"PCB-FAB", "PCB-DIFFPAIR", "PCB-REFPLANE"}
+    # one gate's coverage gone: refused again
+    gone = [replace(c, evaluated=None) if c.id == "PCB-STUB" else c for c in ev.checks]
+    assert verify(replace(ev, checks=gone, required_checks=covered)) == [
+        "PCB-STUB: PASS on zero or unreported evaluated objects"]
