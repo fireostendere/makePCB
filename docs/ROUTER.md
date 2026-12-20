@@ -129,3 +129,30 @@ These digests detect accidental edits, not an adversary regenerating the plan.
 Legacy plans do not gain a historical rules hash. Regenerate them when policy
 identity matters. Bare third-party `apply_trace_edits` does **not** enforce the
 makePCB guard; use the makePCB entry points above.
+
+## Opt-in modules beside the router
+
+Each is opt-in, not default: `makepcb-route` and `plan_route` run exactly as
+above unless a caller uses one of these in Python (the action interface also as
+MCP tools). Each module's docstring and tests say what it does and does not prove.
+
+- `route_reference.py`: exact reference A* over (layer, cell, heading, cells since
+  the last via), an oracle for the router's compressed A* on small windows.
+- `route_diagnose.py`: why open connections stay open (escapes, via sites,
+  blockers, congestion), read-only, on the router's own grid.
+- `route_global.py`: coarse global routing over tiles as a soft corridor for the
+  fine A*, falling back to the full search when the guide fails.
+- `route_repair.py`: scoped rip-up and repair of the fewest nets that wall an open
+  piece in; the result replaces the incumbent only when the route guard passes it
+  and it completes more connections while keeping every one it had.
+- `incremental.py`: the route checks of one edit on an explicit dependency
+  closure; whatever cannot be proven local runs in full and says why.
+- `route_actions.py`: the action catalog (observe, enumerate, simulate, verify,
+  apply) for a deterministic policy or a frozen model; MCP tools `observe_route`,
+  `enumerate_actions`, `simulate_action`, `verify_candidate`, `apply_verified`.
+- `grid_job.py`, `sweep_backend.py`, `sweep_negotiate.py`: a frozen grid job, the
+  H/V/Z sweep backend checked against a CPU oracle, and negotiated congestion
+  over it; a backend never writes.
+- `polish.py`: polish operators (straight runs, corner arcs, pad entries, dead
+  branches and isolated vias, width transitions) as candidate edits, judged again
+  on the refilled whole board under the same rules.

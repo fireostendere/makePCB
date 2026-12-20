@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- PCB-DIFFPAIR fails a declared pair whose two lines touch or cross on one layer
+  (`pair_metric.py`); before, equal lengths let a crossed pair pass.
+- PCB-RETURNPATH, a remark gate on the filled copper (`return_path.py`): clearance
+  holes merged into a slot under a pair trace, a layer change without a legal
+  stitching via, open pour islands. Plain gaps stay PCB-REFPLANE's.
+- `makepcb --presentation-of ORIGINAL`: SCH-PRESENTATION (same circuit, symbols and
+  drawn wires) and SCH-PRESENTATION-REVIEW (frames and descriptions for a human)
+  on a presentation-only edit, run on the file the CAD saved and re-exported.
+- `--rule-deck PATH...` on the planning CLIs (router, cleanup): the author's rule
+  files hashed before planning and `<out>.evidence.json` written beside the plan
+  (`Plan.evidence`, `evidence.py`).
+- Coverage counts (`evaluated`, `required`) from PCB-STUB, PCB-FAB, PCB-VIAINPAD,
+  PCB-DIFFPAIR and PCB-REFPLANE, read by the evidence envelope. PCB-CLEARANCE,
+  PCB-FABLIMITS, PCB-VIAS, PCB-THERMAL and PCB-WIDTH report none yet, so an
+  envelope that requires them is refused.
+- MCP tools over the route action catalog: `observe_route`, `enumerate_actions`,
+  `simulate_action` (the policy's strict JSON choice, through the selector),
+  `verify_candidate`, `apply_verified`.
+- Opt-in, not default (docs/ROUTER.md): reference search, diagnosis of open
+  connections, global soft guide, scoped repair, incremental check, action catalog,
+  grid job and H/V/Z sweep backend with negotiation, polish operators; also the
+  control boards, bench runner, native readback and DRC, ECAD/MCAD bridge, DC copper
+  solver, SPICE screening and physics profiles as Python modules.
+
 - PCB-SPACING: a pad keeps 0.25 mm (the courtyard excess) off another part's body
   outline, a round body as its circle, in both assembly modes (owner, 2026-12-20:
   a capacitor's pad 0.06 mm short of a USB-A socket's body, its centre outside the
