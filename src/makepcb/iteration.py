@@ -10,13 +10,16 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import board_gates as gates
 from .board_reader import Board
 from .model import Finding, GateResult
 from .pour_fill import refill
 from .xml_load import read_bytes
+
+if TYPE_CHECKING:
+    from .evidence import Evidence
 
 SCHEMA = "makepcb.edits.v1"
 Box = tuple[float, float, float, float]
@@ -157,6 +160,11 @@ class Plan:
             doc["review"] = self.review
         return doc
 
+    def evidence(self, outcome: str, rules_before: dict[str, str | None], **scope: Any) -> Evidence:
+        """The versioned evidence envelope around this plan (evidence.envelope: nets, box, output, required)."""
+        from .evidence import envelope  # evidence imports this module
+        return envelope(self, outcome, rules_before, **scope)
+
     def preview(self) -> dict[str, Any]:
         return {"plan": self.document(), "source_sha256": self.before.board.source_sha256,
                 "acceptance": False, "before": self.before.workmanship, "after": self.after.workmanship}
@@ -173,6 +181,9 @@ class Plan:
 def output_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", type=Path, required=True, help=f"the edits, JSON ({SCHEMA})")
     parser.add_argument("--candidate", type=Path, help="also create a new DipTrace .dipxml on a private copy")
+    parser.add_argument("--rule-deck", nargs="+", type=_rule_file, metavar="PATH",
+                        help="the author's rule files (.kicad_dru, .kicad_pro, exclusions, ...): hashed now, before "
+                        "planning, and an <out>.evidence.json envelope written beside the plan")
     parser.add_argument("--diptrace-stdio", nargs=argparse.REMAINDER,
                         help="DipTrace MCP command and arguments, last option (default diptrace-mcp)")
 
@@ -186,6 +197,7 @@ def emit(plan: Plan, args: argparse.Namespace, description: str) -> None:
         raise ValueError("--out must not overwrite an input")
     plan.write(args.out, description)
     if plan.rejected:
+        _evidence(plan, args, None)
         first = plan.review["issues"][0]
         raise ValueError(f"route rejected; no edits or candidate: {first['gate']} "
                          f"{', '.join(first['objects'])}: {first['message']}")
@@ -193,3 +205,24 @@ def emit(plan: Plan, args: argparse.Namespace, description: str) -> None:
         from .diptrace import candidate
         digest = candidate(plan, args.candidate, args.diptrace_stdio)
         print(f"Candidate (not acceptance): {args.candidate} SHA-256 {digest}")
+    _evidence(plan, args, args.candidate)
+
+
+def _rule_file(text: str) -> tuple[str, str | None]:
+    """One rule file and its hash, taken as the arguments are read: before planning starts."""
+    from .evidence import rule_deck  # evidence imports this module
+    return next(iter(rule_deck([Path(text)]).items()))
+
+
+def _evidence(plan: Plan, args: argparse.Namespace, output: Path | None) -> None:
+    """``--rule-deck``: the envelope beside the plan. The allowed edit scope is the one asked for: the
+    named nets, else every net, within --box when one is given."""
+    if args.rule_deck is None:
+        return
+    board = plan.before.board
+    named = getattr(args, "nets", None) or getattr(args, "prune_nets", None)
+    nets = named.split(",") if named else {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
+    ev = plan.evidence("candidate", dict(args.rule_deck), nets=nets, box=getattr(args, "box", None), output=output)
+    path = args.out.with_name(args.out.name + ".evidence.json")
+    path.write_text(ev.to_json(), encoding="utf-8")
+    print(f"Evidence (not acceptance): {path}")

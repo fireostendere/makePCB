@@ -1,5 +1,6 @@
 """The evidence envelope refuses every missing, weakened or broken piece of evidence on its own."""
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 
@@ -178,3 +179,20 @@ def test_a_via_in_scope_is_editable_with_its_drill(tmp_path):
         boards.append(read_board(pcb.write(folder)))
     assert evidence.untouched_digest(boards[0], ["SIG"], BOX) == evidence.untouched_digest(boards[1], ["SIG"], BOX)
     assert evidence.untouched_digest(boards[0], [], BOX) != evidence.untouched_digest(boards[1], [], BOX)
+
+
+def test_rule_deck_option_writes_the_envelope_beside_the_plan(tmp_path):
+    from makepcb import router
+
+    board = base_board(signal=False).write(tmp_path)
+    deck = tmp_path / "board.kicad_dru"
+    deck.write_text("(rules (version 1))\n")
+    out = tmp_path / "route.json"
+    args = [str(board), "--out", str(out), "--box", ",".join(map(str, BOX))]
+    assert router.main(args) == 0 and not (tmp_path / "route.json.evidence.json").exists()
+    assert router.main([*args, "--rule-deck", str(deck)]) == 0
+    ev = Evidence.from_json((tmp_path / "route.json.evidence.json").read_text())
+    assert ev.rules_before[str(deck)] == ev.rules_after[str(deck)] == rule_deck([deck])[str(deck)]
+    assert ev.outcome == "candidate" and ev.candidate_sha256 == json.loads(out.read_text())["proposal_sha256"]
+    assert ev.untouched_before == ev.untouched_after and ev.output_sha256 is None   # no --candidate written
+    assert ev.partition_after["SIG"] == [["R1 pad 2", "R2 pad 1"]]
