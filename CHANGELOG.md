@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Router: without a rules file a supply net at the house default width is no longer
+  laid narrower (into a narrow pad, at a halved fall-back width, or in a capacitor
+  chain). PCB-WIDTH fails such a segment and the route guard then rejected the whole
+  plan; the connection is now left open and the rest of the plan stands.
 - PCB-DIFFPAIR fails a declared pair whose two lines touch or cross on one layer
   (`pair_metric.py`); before, equal lengths let a crossed pair pass.
 - PCB-RETURNPATH, a remark gate on the filled copper (`return_path.py`): clearance

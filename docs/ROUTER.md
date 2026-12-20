@@ -19,6 +19,12 @@ other. An ordinary signal cannot rip up a priority track. This does not freeze
 pours or override the usual neck-down policy. Inspect PCB-WIDTH and specify
 `Policy.min_width` in the Python API when narrowing is prohibited.
 
+Without a rules file a net that is a supply by its name is held to the house
+default width and is never laid narrower: PCB-WIDTH has no current to judge a
+neck by, fails any narrower segment, and the route guard would turn down the
+whole plan. A connection with no way at that width is left open and reported.
+Declare the net's current in the rules file to let it neck down into fine pins.
+
 ## How the limits work
 
 - A failed net gets **one** attempt per combination of other routed copper and

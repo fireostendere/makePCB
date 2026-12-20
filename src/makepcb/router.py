@@ -113,8 +113,10 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
                     base: Policy | None = None) -> dict[str, Policy]:
     """A policy for each supply net among `nets`, as wide as PCB-WIDTH asks: IPC-2221 for the net's current in the
     rules file ({"nets": {"<name or pattern>": <amperes>}}, the outer layer's width, the inner layers' when the
-    board has them: they need more), else the house default for a net that is a supply by its name. Such a net
-    still narrows into a pin too fine for that width (Policy.min_width 0), which the gate judges as a neck."""
+    board has them: they need more), else the house default for a net that is a supply by its name. A net with a
+    declared current still narrows into a pin too fine for that width (Policy.min_width 0), which the gate judges
+    as a neck by its heating. The house default has no current to judge a neck by, so PCB-WIDTH fails any narrower
+    segment and the route guard then turns down the whole plan: such a net is never laid narrower (min_width)."""
     import fnmatch
 
     from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, _rules, ipc2221_width_mm, is_ground
@@ -137,7 +139,7 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
             continue
         width = math.ceil(need * 100 - 1e-6) / 100
         if width > base.width:
-            out[net] = _wide(base, width)
+            out[net] = dataclasses.replace(_wide(base, width), min_width=0.0 if match is not None else width)
     return out
 
 
@@ -1666,7 +1668,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             return None
         state = tuple(sorted((name, shape) for name, shape in copper.items() if name != n))
         original = policies.get(n, base)
-        level = tries[n] // 2 if n in auto else 0
+        falls = n in auto and original.min_width < original.width    # a net held to its width has no narrower try
+        level = tries[n] // 2 if falls else 0
         while True:
             # Preserve the existing automatic supply fallback. If an identical failed width is
             # suppressed, try the next real width, not the same search with a different counter.
@@ -1674,7 +1677,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             key = (n, pol.width, pol.via_pad, pol.via_drill, state)
             if failed[key] < search.unchanged_attempts:
                 return key, pol
-            if n not in auto or pol.width <= base.width:
+            if not falls or pol.width <= base.width:
                 return None
             level += 1
 
@@ -2455,12 +2458,13 @@ def _decoupling_chains(board: Board, nets: list[str], rules: Path | None, policy
         caps = sorted(caps, key=lambda c: -min(distance(c.shape, q.shape) for q in pins))
         nearest = min(pins, key=lambda q: distance(q.shape, caps[-1].shape))
         wanted = list(zip([*caps], [*caps[1:], nearest])) + [(q, None) for q in pins if q is not nearest]
-        want = supply_policies(board, [net], rules, policy).get(net, policy).width
+        held = supply_policies(board, [net], rules, policy).get(net, policy)
+        want = held.width
         laid: list[tuple[float, list[Point], Point]] = []
         for a, b in wanted:
             best = None
             for width in sorted({want, 0.5, 0.4, 0.3, policy.width}, reverse=True):
-                if width > want + 1e-9:
+                if width > want + 1e-9 or width < held.min_width - 1e-9:     # a net held to its width: no neck
                     continue
                 for e1, _d in entries(a, width):
                     if b is not None:

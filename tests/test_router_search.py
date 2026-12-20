@@ -54,10 +54,19 @@ def test_changed_geometry_releases_deferred_net_but_max_tries_still_holds(tmp_pa
 
 
 def test_automatic_supply_can_still_try_distinct_width_and_via_sizes(tmp_path):
+    """A declared current has narrower tries (PCB-WIDTH judges a neck by its heating); the house default has none."""
     board = read_board(wall(net="VBUS").write(tmp_path))
-    log = []
-    assert route(board, ["VBUS"], BOX, policy=Policy(width=0.15), log=log.append) == ([], ["VBUS"])
-    assert [line.split("width=")[1].split(",")[0] for line in log if "FAIL:" in line] == ["0.5", "0.25", "0.15"]
+    rules = tmp_path / "rules.json"
+    rules.write_text('{"nets": {"VBUS": 2.0}}')
+    tried = {}
+    for name, given in (("declared", rules), ("default", None)):
+        log = []
+        assert route(board, ["VBUS"], BOX, rules=given, policy=Policy(width=0.15), log=log.append) == ([], ["VBUS"])
+        tried[name] = [float(line.split("width=")[1].split(",")[0]) for line in log if "FAIL:" in line]
+    assert len(tried["declared"]) > 1 and tried["declared"] == sorted(set(tried["declared"]), reverse=True)
+    assert tried["declared"][-1] == 0.15
+    # PCB-WIDTH fails any segment of such a net under 0.5 mm and the route guard then turns down the whole plan
+    assert tried["default"] == [0.5]
 
 
 def test_missing_layer_never_loops_and_does_not_claim_a_connection(tmp_path):
