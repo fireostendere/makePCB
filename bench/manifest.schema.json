@@ -50,7 +50,9 @@
         "timeout_s": {"type": "number", "exclusiveMinimum": 0},
         "memory_mb": {"type": "integer", "minimum": 64},
         "attempts": {"type": "integer", "minimum": 1},
-        "workers": {"type": "integer", "minimum": 1}
+        "workers": {"type": "integer", "minimum": 1},
+        "router_seconds": {"type": "number", "exclusiveMinimum": 0,
+                           "description": "optional wall-clock limit passed to the router (Search.seconds), below timeout_s so a slow board returns its partial result instead of being killed; absent = no limit"}
       }
     },
     "nullable_number": {"type": ["number", "null"]},

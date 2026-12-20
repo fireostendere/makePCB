@@ -72,12 +72,12 @@ def validate(doc: Any) -> list[str]:
     """Every way the manifest breaks bench/manifest.schema.json; empty when it is valid."""
     errors: list[str] = []
 
-    def keys(obj: Any, where: str, required: tuple[str, ...]) -> bool:
+    def keys(obj: Any, where: str, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> bool:
         if not isinstance(obj, dict):
             errors.append(f"{where}: expected an object")
             return False
         errors.extend(f"{where}: missing {k}" for k in required if k not in obj)
-        errors.extend(f"{where}: unknown key {k}" for k in obj if k not in required)
+        errors.extend(f"{where}: unknown key {k}" for k in obj if k not in required + optional)
         return all(k in obj for k in required)
 
     def integer(value: Any, minimum: int) -> bool:
@@ -98,10 +98,15 @@ def validate(doc: Any) -> list[str]:
     if not (isinstance(arms, list) and arms and all(a in ARMS for a in arms) and len(set(arms)) == len(arms)):
         errors.append(f"arms: expected a non-empty list of distinct arms from {', '.join(ARMS)}")
     budgets = doc["budgets"]
-    if keys(budgets, "budgets", BUDGETS):
+    if keys(budgets, "budgets", BUDGETS, ("router_seconds",)):
         t = budgets["timeout_s"]
         if not (isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t < float("inf")):
             errors.append("budgets.timeout_s: expected a positive number")
+        r = budgets.get("router_seconds")
+        # the router's own deadline must leave the trial time to judge and return its partial result
+        if "router_seconds" in budgets and not (isinstance(r, (int, float)) and not isinstance(r, bool) and 0 < r
+                                                and (not isinstance(t, (int, float)) or r < t)):
+            errors.append("budgets.router_seconds: expected a positive number below timeout_s")
         for name, minimum in (("memory_mb", 64), ("attempts", 1), ("workers", 1)):
             if not integer(budgets[name], minimum):
                 errors.append(f"budgets.{name}: expected an integer >= {minimum}")
@@ -212,7 +217,7 @@ def _child() -> None:
     resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
     out: dict[str, Any] = {"nets_requested": None, "nets_left": None, "edits": None, "route_s": None, "document": None}
     try:
-        from .router import plan_route
+        from .router import Search, plan_route
 
         board = read_board(Path(spec["board"]))
         if not board.outline:
@@ -221,7 +226,7 @@ def _child() -> None:
         start = time.monotonic()
         rules = Path(spec["rules"]) if spec["rules"] else None
         plan, nets, left = plan_route(board, (min(xs), min(ys), max(xs), max(ys)), rules=rules,
-                                      max_tries=spec["attempts"])
+                                      max_tries=spec["attempts"], search=Search(seconds=spec.get("router_seconds")))
         out.update(route_s=round(time.monotonic() - start, 3), nets_requested=len(nets), nets_left=len(left),
                    edits=len(plan.edits), document=plan.document())
         touched = sorted({e["net"] for e in plan.edits if e.get("net") in spec["locks"]})
@@ -276,7 +281,8 @@ def _trial(board: dict[str, Any], arm: str, seed: int, doc: dict[str, Any], mani
     if arm != "A":
         return row
     spec = {"board": str(board["file"]), "rules": str(board["rules_file"]) if board["rules_file"] else None,
-            "locks": board["locks"], "attempts": budgets["attempts"], "memory_mb": budgets["memory_mb"]}
+            "locks": board["locks"], "attempts": budgets["attempts"], "memory_mb": budgets["memory_mb"],
+            "router_seconds": budgets.get("router_seconds")}
     start = time.monotonic()
     result = _arm_a(spec, seed, budgets["timeout_s"])
     row["wall_s"] = round(time.monotonic() - start, 3)

@@ -145,6 +145,26 @@ def test_resume_does_not_duplicate_rows(tmp_path):
         bench.run(manifest, results, log=lambda _: None)
 
 
+def test_router_seconds_is_optional_bounded_and_reaches_the_router(tmp_path, monkeypatch):
+    manifest, doc = _manifest(tmp_path, router_seconds=60)
+    schema = _schema_validator()
+    assert bench.validate(doc) == [] and schema.is_valid(doc)
+    for bad in (0, -1, True, None, "60", 120, 130):  # 120 and 130: no time left under the 120 s trial timeout
+        assert bench.validate({**doc, "budgets": {**doc["budgets"], "router_seconds": bad}}), bad
+    doc.update(arms=["A"], seeds=[1])
+    manifest.write_text(json.dumps(doc))
+    [row] = bench.run(manifest, tmp_path / "trials.jsonl", log=lambda _: None)  # the real child takes the limit
+    assert row["status"] == "complete" and row["budgets"]["router_seconds"] == 60
+    specs = []
+    monkeypatch.setattr(bench, "_arm_a", lambda spec, seed, timeout: specs.append(spec) or {"status": "error",
+                                                                                             "reasons": ["x"]})
+    bench.run(manifest, tmp_path / "again.jsonl", log=lambda _: None)
+    del doc["budgets"]["router_seconds"]
+    manifest.write_text(json.dumps(doc))
+    bench.run(manifest, tmp_path / "without.jsonl", log=lambda _: None)
+    assert [s["router_seconds"] for s in specs] == [60, None]  # absent: the router has no deadline, as before
+
+
 def test_board_with_nothing_to_route_is_not_complete(tmp_path):
     pcb = Pcb()
     pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "B"}, silk=None)  # every net on one pin: nothing in pieces
