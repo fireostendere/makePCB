@@ -8,8 +8,8 @@ joined without changing copper already on the board; the owners of the cells tha
 coordinates. A piece the flood joins to the rest gets route_reference's exact verdict instead. Never routes, never
 changes the board.
 
-Not modelled (router options that are off by default): PairGuard, lanes, route_guides, thermal pads, impedance
-policies.
+The masks are router._masks itself, with the pair guard (`guard`), lanes (Policy.lane), route guides and thermal
+pads of the rules file as route() applies them. Not modelled: impedance policies.
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ from . import route_reference
 from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from .board_reader import Board
 from .pour_fill import refill
-from .router import DIRS, MARGIN, Map, Policy, _pairs, _seg_dist, _terminal_cells, supply_policies
+from .router import (DIRS, MARGIN, Map, PairGuard, Policy, _lanes, _masks, _pairs, _seg_dist, _terminal_cells,
+                     supply_policies)
+from .route_guides import read_guides
 
 KEEPOUT, EDGE, OBSTACLE, WINDOW = "<keepout>", "<edge>", "<obstacle>", "<window>"
 REASONS = (
@@ -130,7 +132,7 @@ def _without(board: Board, net: str) -> Board:
 
 def diagnose(board: Board, box: tuple[float, float, float, float], nets: list[str] | None = None, *,
              rules: Path | None = None, policy: Policy | None = None, policies: dict[str, Policy] | None = None,
-             cap: int = 20_000) -> Diagnosis:
+             guard: PairGuard | None = None, cap: int = 20_000) -> Diagnosis:
     """Arguments as router.route's (`nets` None: every net with a pad); `cap`: states for each exact search."""
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
@@ -142,6 +144,10 @@ def diagnose(board: Board, box: tuple[float, float, float, float], nets: list[st
         policies = supply_policies(board, nets, rules, base)
         auto = set(policies)
     m = Map(board, box, spec)
+    from .board_gates import _thermal_pads
+    masks = {"guard": guard, "guards": {}, "lanes": _lanes(board, box, spec, base),
+             "thermal": [p for _name, p in _thermal_pads(board, data)],
+             "guides": read_guides(board, data["route_guides"]) if "route_guides" in data else {}}
     pieces = _pieces(Layout(refill(board, set(nets))), True)
     edge_grow = max(0.0, (_fab_value(spec, "copper_to_edge_mm", len(m.layers) > 2) or 0.2) - m.space)
     findings: list[Finding] = []
@@ -161,7 +167,7 @@ def diagnose(board: Board, box: tuple[float, float, float, float], nets: list[st
                         key=len, reverse=True)
         if len(groups) > 1:
             pol = base if net in auto else policies.get(net, base)     # an automatic supply falls back to base
-            findings += _net(board, m, net, groups, pad_of, pol, base, spec, edge_grow, cap)
+            findings += _net(board, m, net, groups, pad_of, pol, base, spec, edge_grow, cap, masks)
     known = {p.net for p in board.pads if p.net} | {s.net for s in board.segments}
     open_nets = {f.net for f in findings}
     pairs = [(a, b) for a, b, _gap in _pairs(board, sorted(known)) if a in open_nets or b in open_nets]
@@ -169,22 +175,19 @@ def diagnose(board: Board, box: tuple[float, float, float, float], nets: list[st
 
 
 def _net(board: Board, m: Map, net: str, groups: list[list[int]], pad_of: dict, pol: Policy, base: Policy,
-         spec: dict, edge_grow: float, cap: int) -> list[Finding]:
+         spec: dict, edge_grow: float, cap: int, masks: dict) -> list[Finding]:
     # the most room the router can have for this net: its narrowest width (router.route's fall-backs)
     width = max(pol.min_width, min(pol.width, base.width))
     allowed = [m.li[x] for x in (pol.layers or m.layers) if x in m.li and x not in board.plane_layers]
     names = [m.layers[L] for L in allowed]
-    need = width / 2 + m.space + MARGIN
-    fd = m.foreign(net)
-    free = fd >= need
-    free[[L for L in range(len(m.layers)) if L not in allowed]] = False
-    drill_gap = pol.via_drill / 2 + m.hole_hole + MARGIN
-    vfree = (np.all(fd >= pol.via_pad / 2 + m.space + MARGIN, axis=0) & (m.holes >= drill_gap)
-             & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN))
+    need, _vneed, _fd, _mask, _via, free, vfree, _pen, region = _masks(
+        m, m, board, net, dataclasses.replace(pol, width=width), allowed, base, guard=masks["guard"],
+        guards=masks["guards"], lanes=masks["lanes"], thermal=masks["thermal"], guide=masks["guides"].get(net))
     starts, dirs, raw = [], [], []
     for g in groups:
         d: dict = {}
-        starts.append(_terminal_cells(m, board, g, pad_of, width, names, free, d)[0])
+        cells = _terminal_cells(m, board, g, pad_of, width, names, free, d)[0]
+        starts.append(cells if region is None else [c for c in cells if region[c]])
         dirs.append(d)
         raw.append(_terminal_cells(m, board, g, pad_of, width, names)[0])
     passable = free.copy()

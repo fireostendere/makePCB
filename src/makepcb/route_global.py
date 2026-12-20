@@ -133,14 +133,15 @@ def global_route(free: np.ndarray, connections: list[tuple[tuple[int, int], tupl
     return Global(tile, cap, best[2], best[0], rounds, "round-cap")
 
 
-def corridor(g: Global, k: int, shape: tuple[int, int, int], margin: int = 1, cost: float = 1.0) -> np.ndarray | None:
-    """astar's penalty for connection k: 0 on the cells of its tile path grown by `margin` tiles, `cost` elsewhere
-    (a read-only (layers, ny, nx) view). None: no coarse path, search unguided."""
-    path = g.paths[k]
-    if path is None:
+def corridor(g: Global, k: int | list[int], shape: tuple[int, int, int], margin: int = 1,
+             cost: float = 1.0) -> np.ndarray | None:
+    """astar's penalty for connection k (or the union of several, a net's): 0 on the cells of its tile path grown by
+    `margin` tiles, `cost` elsewhere (a read-only (layers, ny, nx) view). None: no coarse path, search unguided."""
+    paths = [g.paths[x] for x in ([k] if isinstance(k, int) else k) if g.paths[x] is not None]
+    if not paths:
         return None
     tiles = np.zeros(g.capacity.shape[1:], bool)
-    for ti, tj in path:
+    for ti, tj in (t for path in paths for t in path):
         tiles[max(0, ti - margin):ti + margin + 1, max(0, tj - margin):tj + margin + 1] = True
     cells = np.repeat(np.repeat(tiles, g.tile, axis=0), g.tile, axis=1)[:shape[1], :shape[2]]
     return np.broadcast_to(np.where(cells, 0.0, cost).astype(np.float32), shape)
@@ -150,7 +151,8 @@ def fine_route(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[i
                pol: Policy, allowed: list[int], guide: np.ndarray | None, budget: int, *,
                penalty: np.ndarray | None = None, vpenalty: np.ndarray | None = None,
                start_dir: dict | None = None, goal_dir: dict | None = None, search: Search | None = None,
-               stats: Counter[str] | None = None) -> tuple[list[tuple[int, int, int]] | None, bool]:
+               stats: Counter[str] | None = None,
+               deadline: float | None = None) -> tuple[list[tuple[int, int, int]] | None, bool]:
     """Cells as router.astar returns them, and whether the unguided fallback (router._search) was needed. The guided
     search runs in the box of the corridor and the starts, under `penalty` plus the corridor's."""
     stats = Counter() if stats is None else stats
@@ -160,11 +162,12 @@ def fine_route(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[i
         j0, j1 = min(cols.min(), *(s[2] for s in starts)), max(cols.max(), *(s[2] for s in starts))
         sl = np.s_[i0:i1 + 1, j0:j1 + 1]
         if _reachable(free[:, *sl], [(L, i - i0, j - j0) for L, i, j in starts], goal[:, *sl], vfree[sl], allowed):
-            stats["guided"] += 1
+            stats["corridor"] += 1
             cells = astar(m, free, vfree, starts, goal, pol, allowed, guide if penalty is None else penalty + guide,
-                          vpenalty, budget, start_dir, goal_dir, window=(i0, i1, j0, j1), stats=stats)
+                          vpenalty, budget, start_dir, goal_dir, window=(i0, i1, j0, j1), stats=stats,
+                          deadline=deadline)
             if cells is not None:
                 return cells, False
     stats["global-fallback"] += 1
     return _search(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, budget, start_dir or {},
-                   goal_dir or {}, search or Search(), stats), True
+                   goal_dir or {}, search or Search(), stats, deadline=deadline), True

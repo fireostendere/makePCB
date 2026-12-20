@@ -16,9 +16,8 @@ from collections.abc import Callable, Iterator
 
 import numpy as np
 
-from .router import DIRS, Map, Policy
+from .router import DIRS, VIA_GAP, Map, Policy, moves
 
-VIA_GAP = 8          # astar: _via_behind(came, s, 8), no layer change within the last 8 cells
 State = tuple[int, int, int, int, int]   # layer index, i, j, heading (8: none yet / after a via), cells since a via
 
 
@@ -35,13 +34,7 @@ def _stepper(m: Map, free: np.ndarray, vfree: np.ndarray, goal: np.ndarray, poli
              window: tuple[int, int, int, int]) -> tuple[Callable[[State], Iterator[tuple[State, float]]], float]:
     """The moves out of a state with their costs, as astar makes them; and the least cost per cell length."""
     i0, i1, j0, j1 = window
-    cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
-    # astar's move table (it is built inline there)
-    move = np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
-        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
-                                0.5 if dj and di else
-                                float((di != 0) == (policy.layer_dir[L] == "h"))))
-        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+    move = moves(m, policy)
     turn_step, entry_step, via_step = policy.turn_cost / m.res, policy.entry_turn / m.res, policy.via_cost / m.res
     per_length = float((move / np.array([math.hypot(dj, di) for dj, di in DIRS])).min())
 

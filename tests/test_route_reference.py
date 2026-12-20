@@ -155,3 +155,30 @@ def test_bounded_window_cap_is_not_unreachable():
 # moves these is a change in quality to look at, not a number to update blindly
 PINNED_TINY = (1552, 0, 2288, 256)
 PINNED_SEEDED = (3, 2, 125, 20)
+
+
+def test_reference_window_takes_the_exact_path_only_when_it_is_cheaper():
+    """Search.reference_window on the seeded cases: wherever astar's path bends or it found none, the result costs
+    what the exact search costs; never more than astar's own path; and some cases do improve."""
+    from collections import Counter
+    from makepcb.router import Search, _bends, _search
+    better = found = 0
+    for m, free, vfree, starts, goal, pol, allowed, kw in seeded_cases():
+        args = (m, free, vfree, starts, goal, pol, allowed, kw.get("penalty"), kw.get("vpenalty"), 10**6,
+                kw.get("start_dir") or {}, kw.get("goal_dir") or {})
+        plain = _search(*args, Search(escalate=False), Counter())
+        stats = Counter()
+        hooked = _search(*args, Search(escalate=False, reference_window=True), stats)
+        exact = ref.search(m, free, vfree, starts, goal, pol, allowed, **kw)
+        if exact.reason != "ok":
+            assert hooked is None and plain is None
+            continue
+        cost = ref.path_cost(hooked, m, free, vfree, starts, goal, pol, allowed, **kw)
+        if plain is None:
+            found += 1
+            assert abs(cost - exact.cost) < TOL
+        else:
+            own = ref.path_cost(plain, m, free, vfree, starts, goal, pol, allowed, **kw)
+            assert cost <= own + TOL and (not _bends(plain) or abs(cost - exact.cost) < TOL)
+            better += cost < own - TOL
+    assert better + found > 0

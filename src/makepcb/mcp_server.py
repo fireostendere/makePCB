@@ -56,9 +56,10 @@ def main() -> None:
                    rules: str | None = None, priority_nets: list[str] | None = None, power_first: bool = False,
                    unchanged_attempts: int = 1, max_tries: int = 8, local_margin: float = 2.0,
                    local_budget: int = 30_000, local_only: bool = False, budget: int = 400_000,
-                   via_reach: float = 1.5) -> dict:
+                   via_reach: float = 1.5, seconds: float | None = None) -> dict:
         """Propose new tracks for a DipTrace board XML in x0,y0,x1,y1 mm. Omit nets to find
-        open nets. Set local_only for a bounded first pass. Margins and via_reach in mm.
+        open nets. Set local_only for a bounded first pass. Margins and via_reach in mm;
+        seconds: a wall-clock limit for the search (none by default).
         Returns the edit plan, unfinished nets and search log, never writes or signs off."""
         try:
             from .router import Search, plan_route as propose
@@ -68,7 +69,7 @@ def main() -> None:
             raise ValueError("Install makepcb[route] for routing") from exc
         search = Search(margin_mm=local_margin, local_budget=local_budget, escalate=not local_only,
                         unchanged_attempts=unchanged_attempts, via_reach_mm=via_reach,
-                        priority_nets=tuple(priority_nets or ()), power_first=power_first)
+                        priority_nets=tuple(priority_nets or ()), power_first=power_first, seconds=seconds)
         diagnostics: list[str] = []
         plan, requested, left = propose(read_board(Path(path)), parse_box(box), nets=nets, width=width,
                                         rules=Path(rules) if rules else None, search=search,

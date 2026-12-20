@@ -43,7 +43,25 @@ pours or override the usual neck-down policy. Inspect PCB-WIDTH and specify
   five times this value. Each cap applies **per pass**: on exhaustion A* can
   make one weighted retry (1.2) under the same cap. Different widths, pieces and
   negotiation can each start new searches. `expanded` sums actual expansions for
-  the net attempt. These limits are not wall-clock timeouts.
+  the net attempt. These limits are not wall-clock timeouts; `--seconds` (Python
+  `Search(seconds=...)`) is one, for the whole routing call: no new net starts
+  after it, and a running A* stops within 4096 expansions (`deadline: ...` in
+  the log). The nets still waiting are left in pieces.
+- Each verbose line names why a search gave up, once per failed search:
+  `fail-unreachable` (not even the flood reaches a goal: proved for the window
+  searched), `fail-no-path` (A* expanded every state it keeps: it keeps one
+  heading per cell, so this is not a proof), `fail-cap` (the expansion budget),
+  `fail-deadline` (the wall clock). `t-map`, `t-refill`, `t-masks`, `t-search`
+  and `t-negotiate` are seconds spent per stage on that net; plan_route also
+  logs `timing: route ... s, guard ... s` (the before/after checks).
+- Two opt-in search hooks, off by default, in Python only:
+  `Search(reference_window=True)` runs route_reference's exact heading-state
+  search in a local window whose A* path bends or that A* failed in (at most
+  four states per A* expansion) and keeps its path only when it is cheaper;
+  `Search(global_guide=True)` plans every net coarsely first (route_global)
+  and searches each net's pieces inside its corridor before the usual search
+  (`corridor=` and `global-fallback=` in the log). Nets with a route guide keep
+  their guide.
 - For a net being routed, the CLI and MCP report advisory checks of single-side
   pads with a same-component neighbour at up to 0.8 mm pitch. `--via-reach` is
   the margin around the pad box (1.5 mm, 0 disables). The probe uses reachable
