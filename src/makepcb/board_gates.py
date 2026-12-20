@@ -631,8 +631,11 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
             continue
         narrowest[name] = min(board.segments[n - first].width for n in nodes)
         if match is None:  # a supply net by its name, current unknown
+            tight = [pad for pad in board.pads if pad.net == name and not pad.via
+                     and narrow_side(pad) < DEFAULT_SUPPLY_WIDTH_MM - 1e-9]
             short = [board.segments[n - first] for n in nodes
-                     if board.segments[n - first].width < DEFAULT_SUPPLY_WIDTH_MM - 1e-9]
+                     if board.segments[n - first].width < DEFAULT_SUPPLY_WIDTH_MM - 1e-9
+                     and not _supply_neck(board.segments[n - first], tight)]
             required[name] = DEFAULT_SUPPLY_WIDTH_MM
             if short:
                 seg = min(short, key=lambda s: (s.width, s.trace))
@@ -702,6 +705,28 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
 SIGNAL_WIDTH_MM = 0.25   # every ordinary signal trace (owner, 2026-12-18, from a reviewer: "толщина дорожек сигнальных разная")
 FINE_PAD_MM = 0.4        # a pin narrower than this (fine pitch) may be met by a narrower neck
 NECK_MM = 1.0            # that far from such a pin of its net
+
+
+def narrow_side(pad: Pad) -> float:
+    """The widest trace that enters the pad through its narrow side (PCB-PADENTRY: no wider than the edge),
+    down to 0.01 mm: a pin's end, a round pad's diameter."""
+    shape = pad.shape
+    pts = shape.points
+    if shape.filled and len(pts) > 2:
+        ca, sa = math.cos(pad.angle), math.sin(pad.angle)
+        local = [(x * ca + y * sa, -x * sa + y * ca) for x, y in pts]
+        side = min(max(q[0] for q in local) - min(q[0] for q in local),
+                   max(q[1] for q in local) - min(q[1] for q in local))
+        return math.floor((side + 2 * shape.radius) * 100 + 1e-6) / 100
+    return math.floor(2 * shape.radius * 100 + 1e-6) / 100
+
+
+def _supply_neck(seg: Segment, pads: list[Pad]) -> bool:
+    """A supply net with no declared current may be narrower only as a short neck into a pin a trace of the default
+    width cannot enter (PCB-PADENTRY: no wider than the pad's edge): the whole segment within NECK_MM of such a pad
+    of its net (owner, 2026-12-20: «Делай»; before, such a pin had no legal trace without a rules file)."""
+    return any(all(distance(Shape((pt,), 0.0), pad.shape) <= NECK_MM + 1e-6 for pt in seg.shape.points)
+               for pad in pads)
 
 
 def _signal_widths(board: Board, names: list[str], ruled: dict[str, str | None], data: dict[str, Any],

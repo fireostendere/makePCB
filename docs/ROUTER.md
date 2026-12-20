@@ -22,8 +22,9 @@ pours or override the usual neck-down policy. Inspect PCB-WIDTH and specify
 Without a rules file a net that is a supply by its name is held to the house
 default width and is never laid narrower: PCB-WIDTH has no current to judge a
 neck by, fails any narrower segment, and the route guard would turn down the
-whole plan. A connection with no way at that width is left open and reported.
-Declare the net's current in the rules file to let it neck down into fine pins.
+whole plan. Into a pad too narrow for that width it takes the short neck the gate
+allows (under 1 mm, on the pad's layer) and runs at its width beyond it
+(`Policy.neck`). A connection with no way like that is left open and reported.
 
 ## How the limits work
 

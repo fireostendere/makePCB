@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import sys
 from xml.etree import ElementTree as ET
 
@@ -47,6 +48,21 @@ def test_a_supply_with_no_way_at_its_width_is_left_open_and_a_thin_one_is_refuse
     plan = guarded_route(before, Snapshot(router.apply(board, edits), None), edits, BOX, ["VBUS"], [], 0.25)
     assert plan.rejected and plan.review["issues"][0]["gate"] == "PCB-WIDTH"
     assert plan.review["attempted_copper"]["VBUS"]["supply_required_mm"] == 0.5
+
+
+def test_a_supply_takes_a_short_neck_into_a_narrow_pin_and_keeps_its_width_beyond(tmp_path):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+    pcb.comp("U1", "Qfn", (10, 10), {1: "VBUS", 2: "X"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    plan, _nets, left = router.plan_route(board, BOX, nets=["VBUS"])
+    assert not plan.rejected and left == []
+    widths = sorted({edit["width"] for edit in plan.edits})
+    assert widths == [0.25, 0.5]
+    pin = next(p for p in board.pads if (p.owner, p.number) == ("U1", "1"))
+    for edit in plan.edits:
+        if edit["width"] < 0.5:        # the neck stands on the pin and stays within the gate's 1 mm of it
+            assert all(math.dist(point, pin.at) <= 1.0 for point in edit["points"])
 
 
 def test_route_refills_other_nets_and_preserves_existing_pad_pairs(tmp_path):

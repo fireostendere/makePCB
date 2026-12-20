@@ -191,8 +191,8 @@ def run(name: str, tmp: Path) -> tuple[str, list, list[str], list[str]]:
 PINNED = {
     "congested": "8e1bf7473819a81a",
     "cross": "d4b9c0feb9f329dd",
-    "fixture": "b29fa3efaac31ec6",
-    "fixture_left": "d480d24f8d31ca09",
+    "fixture": "ddc3ccaeceb0051a",
+    "fixture_left": "e57b51bbc8f7684f",
     "guard": "52fe0c0a9ef1bb2c",
     "guides": "97056f02f6515da2",
     "narrow": "6af4b9293444bd85",

@@ -406,6 +406,26 @@ def test_a_narrow_supply_trace_fails_the_width_gate(tmp_path: Path) -> None:
     assert "house default" in result.findings[0].message
 
 
+def test_a_supply_may_neck_into_a_pin_too_narrow_for_its_width(tmp_path: Path) -> None:
+    """Owner 2026-12-20: without a rules file a supply net may be narrower only within 1 mm of a pad its 0.5 mm cannot
+    enter (U1.1 is 0.25 mm across); a longer neck, or one at a pad wide enough, still fails."""
+    def board(cut: float, tail: list[tuple[Any, ...]] = []) -> Path:
+        pcb = Pcb()
+        pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+        pcb.comp("U1", "Qfn", (10, 10), {1: "VBUS"}, silk=None)
+        pcb.trace("VBUS", [(5, 10.25), (cut, 10.25, 0, 0.5), (8.35, 10.25, 0, 0.25), *tail])
+        return pcb.write(tmp_path)
+
+    assert gate(board(7.45), "PCB-WIDTH").status == "PASS"
+    long = gate(board(6.5), "PCB-WIDTH")
+    assert long.status == "FAIL" and "1 segment(s), 1.8 mm" in long.findings[0].message
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+    pcb.comp("R2", "Chip", (9, 10.25), {1: "VBUS", 2: "B"}, silk=None)
+    pcb.trace("VBUS", [(5, 10.25), (7.4, 10.25, 0, 0.5), (8, 10.25, 0, 0.25)])
+    assert gate(pcb.write(tmp_path), "PCB-WIDTH").status == "FAIL"        # R2.1 takes the full width
+
+
 def test_a_supply_net_in_a_narrow_net_class_fails_the_width_gate(tmp_path: Path) -> None:
     """Owner 2026-12-20, net classes left unused: DipTrace's router and DRC go by a net's class, so a supply net's class
     lays it as wide as its current needs. +5V's traces are 0.5 mm, its class (the base's pair class) 0.2 mm."""

@@ -35,7 +35,8 @@ from typing import Any
 
 import numpy as np
 
-from .board_gates import JLCPCB_LIMITS, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import JLCPCB_LIMITS, NECK_MM, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import narrow_side as _narrow_side
 from .board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
 from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, links, turn
@@ -66,6 +67,7 @@ class Policy:
     lane_cost: float = 4.0         # net: no other net's via there, and a mm of another net's trace costs this much more
     layers: tuple[int, ...] | None = None                                    # None: every copper layer
     min_width: float = 0.0         # a wide net narrows into fine-pitch pins, but never below this (a supply trunk)
+    neck: float = 0.0              # mm along the route from a pad too narrow for the width that may still be narrower
     entry_turn: float = 2.0        # mm a right angle at a pad's entry point is worth: a trace leaves a pad straight on
                                    # or bent 45 degrees, and comes into one so (PCB-ANGLES fails the corner)
 
@@ -116,7 +118,8 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
     board has them: they need more), else the house default for a net that is a supply by its name. A net with a
     declared current still narrows into a pin too fine for that width (Policy.min_width 0), which the gate judges
     as a neck by its heating. The house default has no current to judge a neck by, so PCB-WIDTH fails any narrower
-    segment and the route guard then turns down the whole plan: such a net is never laid narrower (min_width)."""
+    segment and the route guard then turns down the whole plan: such a net is never laid narrower (min_width), but
+    for the short neck the gate lets it take into a pin its width cannot enter (Policy.neck)."""
     import fnmatch
 
     from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, _rules, ipc2221_width_mm, is_ground
@@ -139,7 +142,8 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
             continue
         width = math.ceil(need * 100 - 1e-6) / 100
         if width > base.width:
-            out[net] = dataclasses.replace(_wide(base, width), min_width=0.0 if match is not None else width)
+            out[net] = _wide(base, width) if match is not None else dataclasses.replace(
+                _wide(base, width), min_width=width, neck=NECK_MM)
     return out
 
 
@@ -827,6 +831,44 @@ class Route:
     via_drill: float = 0.0
 
 
+def _necked(r: Route, tight: list[Pad], reach: float, wide: float) -> list[Route]:
+    """The route as a trunk `wide` with a neck of its own width at each end that stands on one of these pads: no
+    longer than `reach` along the route, and on the pad's layer only (a via ends the neck)."""
+    lens = [math.dist(a, b) for a, b in zip(r.points, r.points[1:])]
+    total = sum(lens)
+
+    def neck(at: Point, layers: list[int], along: list[float]) -> float:
+        if not any(math.dist(at, pad.at) < 1e-3 for pad in tight):
+            return 0.0
+        same = 0.0
+        for layer, length in zip(layers, along):
+            if layer != layers[0]:
+                break
+            same += length
+        return min(reach, same)
+
+    a, b = neck(r.points[0], r.layers, lens), neck(r.points[-1], r.layers[::-1], lens[::-1])
+    b = min(b, total - a)
+
+    def piece(lo: float, hi: float, width: float, vias: list[Point]) -> list[Route]:
+        pts: list[Point] = []
+        lays: list[int] = []
+        done = 0.0
+        for (p, q), layer, length in zip(zip(r.points, r.points[1:]), r.layers, lens):
+            ends = [p if d <= done + 1e-9 else q if d >= done + length - 1e-9 else
+                    (round(p[0] + (q[0] - p[0]) * (d - done) / length, 4),
+                     round(p[1] + (q[1] - p[1]) * (d - done) / length, 4))
+                    for d in (max(lo, done), min(hi, done + length))]
+            if min(hi, done + length) - max(lo, done) > 1e-6:
+                pts += ends if not pts else ends[1:]
+                lays.append(layer)
+            done += length
+        return [Route(r.net, width, pts, lays, vias, r.via_pad, r.via_drill)] if lays else []
+
+    trunk = piece(a, total - b, wide, r.vias)
+    return (piece(0.0, a, r.width, [] if trunk else r.vias) + trunk + piece(total - b, total, r.width, []))
+
+
 def _terminal_cells(m: Map, board: Board, nodes: list[int], pad_of: dict[int, Pad], width: float,
                     allowed: list[int], free: np.ndarray | None = None,
                     dir_at: dict[tuple[int, int, int], int] | None = None
@@ -871,20 +913,6 @@ def _terminal_cells(m: Map, board: Board, nodes: list[int], pad_of: dict[int, Pa
                 if 0 <= i < m.ny and 0 <= j < m.nx and (width <= seg.width + 1e-6 or ok(m.li[seg.layer], i, j)):
                     cells.append((m.li[seg.layer], i, j))
     return cells, pad_at
-
-
-def _narrow_side(pad: Pad) -> float:
-    """The widest trace that enters the pad through its narrow side (PCB-PADENTRY: no wider than the edge),
-    down to 0.01 mm: a pin's end, a round pad's diameter."""
-    shape = pad.shape
-    pts = shape.points
-    if shape.filled and len(pts) > 2:
-        ca, sa = math.cos(pad.angle), math.sin(pad.angle)
-        local = [(x * ca + y * sa, -x * sa + y * ca) for x, y in pts]
-        side = min(max(q[0] for q in local) - min(q[0] for q in local),
-                   max(q[1] for q in local) - min(q[1] for q in local))
-        return math.floor((side + 2 * shape.radius) * 100 + 1e-6) / 100
-    return math.floor(2 * shape.radius * 100 + 1e-6) / 100
 
 
 def _pour_goal(m: Map, filled: Board, net: str, tree: list, goal: np.ndarray, free: np.ndarray) -> None:
@@ -1869,10 +1897,31 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                          if base.width <= x < pol.width]
                 # (no 0.2 mm fall-back for the whole way: an ordinary signal runs at the board's one signal width,
                 # PCB-WIDTH, and the route guard turns down the whole plan for one net laid narrower; 2026-12-18)
-                for w in sorted({x for x in (pol.width, *((max(sides), min(sides)) if sides else ()),
-                                             min(pol.width, base.width))
-                                 if x >= pol.min_width}, reverse=True):
+                widths = [(x, False) for x in sorted({x for x in (pol.width, *((max(sides), min(sides)) if sides else ()),
+                                                                  min(pol.width, base.width))
+                                                      if x >= pol.min_width}, reverse=True)]
+                # a net held to its width may still take a short neck into a pin that width cannot enter
+                tight = [pad_of[n] for n in (*g, *tree_nodes) if n in pad_of and not pad_of[n].via
+                         and _narrow_side(pad_of[n]) < pol.width - 1e-9] if pol.neck else []
+                reach = pol.neck - 2 * m.res
+                zone = None
+                if tight and reach > 0:
+                    necks = {max(base.width, _narrow_side(pad)) for pad in tight}
+                    widths += [(x, True) for x in sorted({max(necks), min(necks)}, reverse=True) if x < pol.width]
+                    zone = np.zeros(f.shape, bool)
+                    k = int(reach / m.res)
+                    for pad in tight:
+                        i, j = m.ij(*pad.at)
+                        i0, j0 = max(0, i - k), max(0, j - k)
+                        ii, jj = np.ogrid[i0:min(m.ny, i + k + 1), j0:min(m.nx, j + k + 1)]
+                        disk = (ii - i) ** 2 + (jj - j) ** 2 <= k * k
+                        for L in range(f.shape[0]) if pad.layers is None else [m.li[x] for x in pad.layers if x in m.li]:
+                            zone[L, i0:i0 + disk.shape[0], j0:j0 + disk.shape[1]] |= disk
+                necked = False
+                for w, necked in widths:
                     fw = f if w == pol.width else _free_for(w, negotiate)
+                    if necked:             # the net's own width everywhere but beside those pins
+                        fw = f | (fw & zone)
                     start_dir: dict[tuple[int, int, int], int] = {}
                     start, start_pads = _terminal_cells(m, current, g, pad_of, w, names, fw, start_dir)
                     if region is not None:
@@ -1950,7 +1999,23 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     else:
                         stuck.append("route_guides: no ordered path within corridors and via windows")
                         return False, done
-                done.append(r)
+                parts = [r]
+                if necked:
+                    # the cleanup may have cut a corner only the neck's width clears (a guide has made its choice already)
+                    for candidate in (r, raw) if guide is None else (r,):
+                        parts = _necked(candidate, tight, reach, pol.width)
+                        if all(space.segment_ok(Shape((a, b), x.width / 2), layer, net) for x in parts
+                               if x.width > w + 1e-9
+                               for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers)):
+                            r = candidate
+                            break
+                    else:
+                        stuck.append("no room at the net's width past the neck at " + ", ".join(
+                            f"{p.owner}.{p.number}" for p in tight[:3]))
+                        if partial and not negotiate:
+                            continue
+                        return False, done
+                done += parts
                 # the piece is the tree's now: a later route may end on its pads and traces, not only on this route
                 # (it ran on across the piece's pad to the route's centre line, copper beside copper)
                 tree_nodes += g
@@ -1959,15 +2024,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     goal[c] = True
                 tree_pads.update(more_pads)
                 own_segs += [(a, b, layer) for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers)]
-                laid += [(Shape((a, b), w / 2), layer) for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers)]
+                laid += [(Shape((a, b), x.width / 2), layer) for x in parts
+                         for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers)]
                 laid += [(Shape((v,), pol.via_pad / 2), None) for v in r.vias]
                 for v in r.vias:       # this net's vias laid so far: later routes end on their centres
                     space.add_via(v, pol.via_drill, net)
                     own_pads.append(Pad("via", "", net, None, Shape((v,), pol.via_pad / 2), v,
                                         hole=pol.via_drill, via=True))
-                m.add_route(net, r.points, r.layers, w, pol.via_pad, pol.via_drill, r.vias)  # its drills
-                for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
-                    space.add(layer, Shape((a, b), w / 2), net, "trace")
+                for x in parts:
+                    m.add_route(net, x.points, x.layers, x.width, pol.via_pad, pol.via_drill, x.vias)  # its drills
+                    for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers):
+                        space.add(layer, Shape((a, b), x.width / 2), net, "trace")
                 # the tree grows by the route as the cleanup laid it: its grid cells may lie 1 mm from that copper
                 for (pa, pb), layer in zip(zip(r.points, r.points[1:]), r.layers):
                     steps = max(1, int(math.dist(pa, pb) / m.res))
