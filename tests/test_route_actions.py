@@ -228,6 +228,16 @@ def test_heuristic_completes_a_board_and_its_log_replays_to_the_same_board(tmp_p
     assert replayed == log and again == final
 
 
+def test_a_widened_search_routes_every_open_net_so_it_can_verify(tmp_path, cad):
+    """heuristic_policy widens on a cap_hit; widening one net alone left the others open and never verified."""
+    session = RouteSession(tmp_path)
+    obs = session.observe_route(_write(tmp_path, two_nets()), {"box": BOX, "nets": ["S1", "S2"]}, UNBOUNDED)
+    widen = _kind(session.enumerate_actions(obs["state_id"]), "widen_search", net="S1", factor=2)[0]
+    cand = session.simulate_action(obs["state_id"], widen["id"])
+    assert cand["outcome"]["status"] == "candidate" and cand["outcome"]["open_groups_after"] == 0
+    assert session.verify_candidate(cand["id"]) == []
+
+
 def test_portfolio_keeps_a_verified_candidate(tmp_path, cad):
     session = RouteSession(tmp_path)
     obs = session.observe_route(_write(tmp_path, two_nets()), {"box": BOX, "nets": ["S1", "S2"]},

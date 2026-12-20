@@ -279,8 +279,10 @@ class RouteSession:
         elif kind == "corridor":
             call["box"] = tuple(p["box"])
         elif kind == "widen_search":
+            # every open net, this one first: widening one net alone leaves the others open, which never verifies
+            call["nets"] = list(dict.fromkeys(g["net"] for g in st.observation["open"]))
             call["budget"] = BUDGET * p["factor"]
-            call["search"] = Search(local_budget=Search().local_budget * p["factor"])
+            call["search"] = Search(local_budget=Search().local_budget * p["factor"], priority_nets=(p["net"],))
         elif kind == "layer":
             data = _rules_json(st.rules)
             data["route_guides"] = {**data.get("route_guides", {}),
