@@ -35,7 +35,7 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
                         schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-RETURNPATH", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
         "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-SPACING", "PCB-DECOUPLING", "PCB-NETLIST",
@@ -826,7 +826,7 @@ def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:
     under = [(9, 17.5), (10, 17.5, 0, 0.25, "via"), (12, 17.5, 1, 0.25, "via"),
              (13, 17.5, 0, 0.25)]
     path = _pair(under).write(tmp_path)
-    assert failed(path) == {"PCB-DIFFPAIR"}
+    assert failed(path) == {"PCB-DIFFPAIR", "PCB-RETURNPATH"}   # a remark: its vias have no GND stitch beside them
     assert messages(gate(path, "PCB-DIFFPAIR")) == "layers differ: Top against Top+Bottom"
 
 

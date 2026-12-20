@@ -1433,6 +1433,30 @@ def refplane(layout: Layout, rules: Path | None = None) -> GateResult:
     return gate.close()
 
 
+def return_path(layout: Layout) -> GateResult:
+    """return_path.py's findings other than plain gaps (PCB-REFPLANE's own), as remarks: its
+    stitching distance is a house value with no source."""
+    from .return_path import STITCH_MM, analyze  # return_path imports this module
+    board = layout.board
+    gate = GateResult("PCB-RETURNPATH", "pair return path on filled copper: slots, stitching vias, open islands",
+                      limits={"stitch_mm": STITCH_MM}, blocks=False)
+    pairs = bool(board.diff_pairs)
+    if not pairs and not any(p.poured and p.fill is not None for p in board.pours):
+        gate.status, gate.note = "NOT_RUN", "no declared differential pair and no filled pour"
+        return gate.close()
+    traces, islands = analyze(board)
+    for trace in traces:
+        for finding in trace.findings:
+            if "over a gap in the filled copper" not in finding.message:
+                gate.add(finding)
+    for finding in islands:
+        gate.add(finding)
+    unjudged = [f"{t.net} #{t.trace}: {t.note}" for t in traces if t.status == "NOT_RUN"]
+    gate.numbers.update(pair_traces=len(traces), traces_not_run=len(unjudged), open_islands=len(islands))
+    gate.note = "; ".join(unjudged)
+    return gate.close()
+
+
 # --------------------------------------------------------------------------- PCB-CLEARANCE
 
 
@@ -4091,7 +4115,8 @@ def run_board_gates(
     board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
     return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale, rules),
-            stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), clearance(layout),
+            stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), return_path(layout),
+            clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),

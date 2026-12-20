@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from makepcb.board_gates import run_board_gates
 from makepcb.board_reader import read_board
 from makepcb.geom import point_in_polygon
 from makepcb.pour_fill import refill
@@ -122,3 +123,35 @@ def test_an_island_no_copper_of_its_net_touches_is_open(tmp_path):
     island, = islands
     assert traces == [] and island.where == "Bottom" and "open island" in island.message
     assert island.at[0] > 10.5  # the right half
+
+
+def _gate(pcb: Pcb, folder: Path):
+    return next(g for g in run_board_gates(read_board(pcb.write(folder))) if g.id == "PCB-RETURNPATH")
+
+
+def test_the_gate_remarks_slots_and_missing_stitches_but_leaves_plain_gaps_to_refplane(tmp_path):
+    slots = pair()
+    for x in (8.0, 8.8, 9.6, 10.4):
+        slots.via("CLK", (x, 10.65))
+    slots.pour(1, attrs=CLEARANCE)
+    gate = _gate(slots, tmp_path)
+    assert (gate.status, gate.blocks) == ("REMARK", False)
+    assert sum("4 clearance holes merge" in f.message for f in gate.findings) == 1   # and the open GND plane
+    unstitched = pair(change=True)
+    unstitched.pour(1, attrs=CLEARANCE)
+    unstitched.pour(2, attrs=CLEARANCE)
+    (tmp_path / "b").mkdir()
+    assert any("no legal stitching via" in f.message for f in _gate(unstitched, tmp_path / "b").findings)
+    gap = pair()
+    gap.trace("SIG", [(10, .2), (10, 19.8, 1, .5)])
+    gap.pour(1, attrs=CLEARANCE)
+    (tmp_path / "c").mkdir()
+    gate = _gate(gap, tmp_path / "c")
+    assert not any("over a gap" in f.message for f in gate.findings)
+
+
+def test_the_gate_is_not_run_without_pairs_or_filled_pours(tmp_path):
+    pcb = Pcb()
+    pcb.trace("SIG", [(10.0, .2), (10.0, 19.8, 1, .5)])
+    gate = _gate(pcb, tmp_path)
+    assert gate.status == "NOT_RUN" and "no declared differential pair" in gate.note and not gate.blocks
