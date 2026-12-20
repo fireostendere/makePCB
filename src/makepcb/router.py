@@ -21,6 +21,7 @@ a via where two segments' layers differ), which cleanup.apply also makes on the 
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import fnmatch
 import heapq
@@ -279,6 +280,7 @@ class Map:
         grow = {"via": value("via_hole_to_trace_mm", self.space) - self.space,
                 "pth": value("pth_hole_to_trace_mm", self.space) - self.space,
                 "npth": value("npth_hole_to_trace_mm", self.space) - self.space}
+        self.via_grow = max(0.0, grow["via"])
         pad_grow = max(0.0, value("pad_to_trace_mm", self.space) - self.space)
         everywhere = list(range(n))
         for p in board.pads:
@@ -316,6 +318,29 @@ class Map:
         for on, area in board.keepouts:
             for L in (everywhere if on is None else [self.li[x] for x in on if x in self.li]):
                 self._field(self.keep[L], area)
+
+    def copy(self) -> Map:
+        """A map to add copper to; the fields no copper changes (pads, keepouts) are shared."""
+        out = copy.copy(self)
+        out.d1, out.d2, out.n1, out.holes, out.ids = self.d1.copy(), self.d2.copy(), self.n1.copy(), \
+            self.holes.copy(), dict(self.ids)
+        return out
+
+    def add_edit(self, edit: dict[str, Any]) -> None:
+        """An "add" edit of _edit (layers by number) laid on the map as Map(cleanup.apply(board, [edit])) holds it:
+        its vias as drilled pads, then its segments. foreign() and holes come out the same whatever the order."""
+        k = self.nid(edit["net"])
+        for at in edit["vias"]:
+            at = tuple(at)
+            for L in range(len(self.layers)):
+                self._add(Shape((at,), edit["via"]["pad"] / 2), k, L)
+            for L in range(len(self.layers)):
+                self._add(Shape((at,), edit["via"]["drill"] / 2 + self.via_grow), k, L)
+            self._field(self.holes, Shape((at,), edit["via"]["drill"] / 2))
+        pts = [tuple(p) for p in edit["points"]]
+        for (a, b), layer in zip(zip(pts, pts[1:]), edit["layers"]):
+            if layer in self.li:
+                self._add(Shape((a, b) if a != b else (a,), edit["width"] / 2.0), k, self.li[layer])
 
     def nid(self, net: str | None) -> int:
         if net is None:
@@ -1597,6 +1622,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
     # the way out of each pin: pins of a fine-pitch row are fanned out together, no via of one in front of the next
     lanes = _lanes(board, box, spec, base)
+    # the map of the board as it came, rasterised once: each net's map is a copy with this run's other routes added
+    blank = Map(board, box, spec) if board.layers else None
+
+    def board_map(edits: list[dict[str, Any]], after: Board) -> Map:
+        if blank is None:
+            return Map(after, box, spec)
+        out = blank.copy()
+        for e in edits:
+            out.add_edit(e)
+        return out
+
     settled = None
     while it < rounds:
         if deadline is not None and time.monotonic() > deadline:
@@ -1606,7 +1642,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
             # goes back in the queue
-            apart = _in_pieces(board, routed, nets, box, base, policies, spec)
+            apart = _in_pieces(board, routed, nets, box, base, policies, spec, blank)
             queue.extend(n for n in dict.fromkeys(apart) if trial(n) is not None)
             gone = set(apart) - set(queue)
             if not queue:
@@ -1633,8 +1669,9 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         # the board with every route of this run but this net's: the map it routes on
         clock = time.perf_counter()
         others = [r for n2, rs in routed.items() if n2 != net for r in rs]
-        current = apply(board, [_edit(r, (policies or {}).get(r.net, base)) for r in others]) if others else board
-        m = Map(current, box, spec)
+        laid_edits = [_edit(r, (policies or {}).get(r.net, base)) for r in others]
+        current = apply(board, laid_edits) if others else board
+        m = board_map(laid_edits, current)
         if hist is None:
             hist = np.zeros((len(m.layers), m.ny, m.nx), np.float32)
         # Ordinary signals may negotiate across one another, but not through priority copper.
@@ -1642,7 +1679,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         reserved = tuple(sorted((n, copper[n]) for n in priority if n in copper)) if net not in priority else ()
         if hard is None or reserved != hard_key:
             fixed = [_edit(r, policies.get(n, base)) for n, _ in reserved for r in routed[n]]
-            hard = Map(apply(board, fixed) if fixed else board, box, spec)
+            hard = board_map(fixed, apply(board, fixed) if fixed and blank is None else board)
             hard_key = reserved
         clock = _stage(stats, "t-map", clock)
         filled = refill(current, {net})   # only this net's pours: its pieces and plane goals need no other
@@ -1914,12 +1951,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         if log is not None:
             log(f"{it:4d} {net:16s} ok {len(new_routes)} route(s)" + (f", across {', '.join(took)}" if took else "")
                 + (f", {detail}" if detail else "") + f", queue {len(queue)}")
-    left = sorted(set(_in_pieces(board, routed, nets, box, base, policies, spec) if settled is None else settled))
+    left = sorted(set(_in_pieces(board, routed, nets, box, base, policies, spec, blank) if settled is None
+                      else settled))
     if undone() > best[0]:
         # the run ended with more undone than at its best state: that one is kept, if it is the better one with its
         # pours poured too (a state counts a net done that its pours, cut since, leave in pieces)
         was = defaultdict(list, best[2])
-        was_left = sorted(set(_in_pieces(board, was, nets, box, base, policies, spec)))
+        was_left = sorted(set(_in_pieces(board, was, nets, box, base, policies, spec, blank)))
         if sum(weight[n] for n in was_left) < sum(weight[n] for n in left):
             if log is not None:
                 log(f"ended with {undone()} connection(s) undone: the state of round {best[1]} is kept")
@@ -2197,11 +2235,13 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
 
 
 def _in_pieces(board: Board, routed: dict[str, list[Route]], nets: list[str], box: tuple[float, float, float, float],
-               base: Policy, policies: dict[str, Policy] | None, spec: dict[str, Any]) -> list[str]:
-    """Nets that are still in pieces inside the window with every route of the run laid and the pours poured."""
+               base: Policy, policies: dict[str, Policy] | None, spec: dict[str, Any],
+               grid: Map | None = None) -> list[str]:
+    """Nets that are still in pieces inside the window with every route of the run laid and the pours poured.
+    `grid`: any map of this box and board stack (only its cells are used), not to rasterise one again."""
     pols = policies or {}
     current = apply(board, [_edit(r, pols.get(r.net, base)) for rs in routed.values() for r in rs])
-    m = Map(current, box, spec)
+    m = grid or Map(current, box, spec)
     pieces = _pieces(Layout(refill(current, set(nets))), True)
     found = []
     for net in nets:

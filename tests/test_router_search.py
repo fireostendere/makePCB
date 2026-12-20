@@ -284,3 +284,30 @@ def test_astar_honours_a_deadline_inside_the_search():
     assert router.astar(m, free, np.zeros((400, 400), bool), [(0, 0, 0)], goal, Policy(turn_cost=50.0), [0],
                         budget=10_000_000, stats=stats, deadline=0.0) is None
     assert stats["deadline"] == 1 and stats["expanded"] == 4096 and stats["budget"] == 0
+
+
+def test_a_map_with_routes_added_equals_the_map_of_the_board_with_them(tmp_path):
+    """route() rasterises the board once and adds each net's other routes to a copy: what the search reads off the
+    map (other nets' distance, holes, pads, keepouts) must be what a map of the routed board gives."""
+    import numpy.testing as npt
+    from makepcb.router import Map, Route, _edit
+    pcb = wall(hi=15)
+    pcb.comp("R3", "Chip", (4, 14), {1: "C", 2: "S2"}, silk=None)
+    pcb.comp("R4", "Chip", (16, 3), {1: "S2", 2: "D"}, silk=None)
+    pcb.trace("S3", [(2, 18), (18, 18, 1, 0.3)])
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.25, via_pad=0.6, via_drill=0.3, layer_dir={0: "h", 1: "v"})
+    routes, left = route(board, ["SIG", "S2"], BOX, policy=pol)
+    routes.append(Route("S4", 0.3, [(2.0, 2.0), (6.0, 2.0), (6.0, 6.0)], [0, 1], [(6.0, 2.0)], 0.7, 0.35))
+    edits = [_edit(r, pol) for r in routes]
+    assert not left
+    spec = {}
+    built = Map(apply(board, edits), BOX, spec)
+    grown = Map(board, BOX, spec).copy()
+    for e in edits:
+        grown.add_edit(e)
+    for net in ("SIG", "S2", "S3", "A", "nobody"):
+        npt.assert_array_equal(grown.foreign(net), built.foreign(net))
+    npt.assert_array_equal(grown.holes, built.holes)
+    npt.assert_array_equal(grown.pads, built.pads)
+    npt.assert_array_equal(grown.d1, built.d1)
