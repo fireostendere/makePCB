@@ -80,7 +80,9 @@ def untouched_digest(board: Board, nets: Iterable[str], box: Box | None) -> str:
     """
     nets = set(nets)
     kept = sorted(repr(c) for c in _copper(board).elements()
-                  if not (c.kind in EDITABLE and c.net in nets and (box is None or box_gap(c.shape.box, box) <= 0)))
+                  # A via's drill carries no part identity: it is editable with its via.
+                  if not ((c.kind in EDITABLE or c.kind == "hole" and not c.identity)
+                          and c.net in nets and (box is None or box_gap(c.shape.box, box) <= 0)))
     payload = json.dumps([board.routing_policy_sha256, repr(board.mask_openings), kept])
     return hashlib.sha256(payload.encode()).hexdigest()
 

@@ -165,3 +165,16 @@ def test_untouched_digest_ignores_scope_copper_only(tmp_path):
     board = read_board(base_board().write(folder))
     assert evidence.untouched_digest(board, ["SIG"], BOX) != evidence.untouched_digest(board, [], None)
     assert evidence.untouched_digest(board, ["SIG"], (0, 0, 1, 1)) == evidence.untouched_digest(board, [], None)
+
+
+def test_a_via_in_scope_is_editable_with_its_drill(tmp_path):
+    boards = []
+    for via in (False, True):
+        folder = tmp_path / str(via)
+        folder.mkdir()
+        pcb = base_board()
+        if via:
+            pcb.via("SIG", (11, 10))
+        boards.append(read_board(pcb.write(folder)))
+    assert evidence.untouched_digest(boards[0], ["SIG"], BOX) == evidence.untouched_digest(boards[1], ["SIG"], BOX)
+    assert evidence.untouched_digest(boards[0], [], BOX) != evidence.untouched_digest(boards[1], [], BOX)

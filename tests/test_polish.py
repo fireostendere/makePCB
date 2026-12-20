@@ -185,18 +185,15 @@ def test_prune_removes_a_dead_branch_and_is_checked_again(tmp_path: Path) -> Non
     assert locked.review["reason"] == "nothing to propose" and not locked.edits
 
 
-def test_prune_of_a_via_is_rejected_its_drill_hole_is_outside_the_edit_scope(tmp_path: Path) -> None:
-    """evidence.untouched_digest keeps holes immutable, so removing even an isolated via changes the
-    untouched copper. (A removal cannot come closer to a neighbour or cut an island.)"""
+def test_prune_removes_a_via_that_joins_nothing(tmp_path: Path) -> None:
     pcb = Pcb()
     _branch(pcb)
     pcb.via("SIG", (15, 15))                    # a via that joins nothing
     board = _board(tmp_path, pcb)
-    segments = list(board.segments)
     plan = polish(board, "prune", ["SIG"])
     assert {"op": "remove", "net": "SIG", "vias": [[15, 15]]} in plan.review["proposed"]
-    assert "outside the allowed edit scope" in _rejected(plan, board, segments, "SCOPE")
-    assert (plan.review["before"]["vias"], plan.review["after"]["vias"]) == (1, 0)
+    review = _accepted(plan, board)
+    assert (review["before"]["vias"], review["after"]["vias"]) == (1, 0)
 
 
 # ------------------------------------------------------------------------ width_transition
