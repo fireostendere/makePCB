@@ -513,7 +513,11 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
         return None
     sample = gi[:: max(1, len(gi) // 64)][:, 1:].astype(float)
     r2 = math.sqrt(2) - 1
-    move = moves(m, policy)
+    move = moves(m, policy).tolist()
+    # cells read through memoryviews: plain Python bools and floats, the same values as numpy's scalars, faster
+    free_, goal_, vfree_ = memoryview(free), memoryview(goal), memoryview(vfree)
+    pen_ = None if penalty is None else memoryview(penalty)
+    vpen_ = None if vpenalty is None else memoryview(vpenalty)
     turn_step = policy.turn_cost / m.res
 
     # the octile distance to the nearest sampled goal cell, worked out for a whole tile of cells on first use:
@@ -548,7 +552,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             continue
         L, i, j = s
         d0 = heading[s]
-        if goal[L, i, j] and came[s] is not None:
+        if goal_[L, i, j] and came[s] is not None:
             out = []
             while s is not None:
                 out.append(s)
@@ -574,18 +578,18 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             if t > 2:
                 continue
             ii, jj = i + di, j + dj
-            if not (i0 <= ii <= i1 and j0 <= jj <= j1) or not (free[L, ii, jj] or goal[L, ii, jj]):
+            if not (i0 <= ii <= i1 and j0 <= jj <= j1) or not (free_[L, ii, jj] or goal_[L, ii, jj]):
                 continue
-            step = move[L, d] + turn_step * t
-            if penalty is not None:
-                step += penalty[L, ii, jj]
+            step = move[L][d] + turn_step * t
+            if pen_ is not None:
+                step += pen_[L, ii, jj]
             nxt = (L, ii, jj)
             if d0 == 8 and s in start_dir:          # out of a pad: against the way out of it
                 te = min((d - start_dir[s] - 4) % 8, (start_dir[s] + 4 - d) % 8)
                 if te > 2:
                     continue
                 step += entry_step * (te == 2)
-            if nxt in goal_dir and goal[L, ii, jj]:  # into a pad: against the way into it
+            if nxt in goal_dir and goal_[L, ii, jj]:  # into a pad: against the way into it
                 te = min((d - goal_dir[nxt]) % 8, (goal_dir[nxt] - d) % 8)
                 if te > 2:
                     continue
@@ -594,12 +598,12 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             if ng < g.get(nxt, math.inf) - 1e-9:
                 g[nxt], came[nxt], heading[nxt] = ng, s, d
                 heapq.heappush(q, (ng + h(ii, jj), ng, nxt))
-        if vfree[i, j] and not _via_behind(came, s, VIA_GAP):
+        if vfree_[i, j] and not _via_behind(came, s, VIA_GAP):
             for L2 in allowed:
-                if L2 == L or not free[L2, i, j]:
+                if L2 == L or not free_[L2, i, j]:
                     continue
                 nxt = (L2, i, j)
-                ng = gs + via_step + (vpenalty[i, j] if vpenalty is not None else 0.0)
+                ng = gs + via_step + (vpen_[i, j] if vpen_ is not None else 0.0)
                 if ng < g.get(nxt, math.inf) - 1e-9:
                     g[nxt], came[nxt], heading[nxt] = ng, s, 8
                     heapq.heappush(q, (ng + h(i, j), ng, nxt))
