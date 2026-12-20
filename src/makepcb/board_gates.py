@@ -1058,7 +1058,13 @@ def diffpair(layout: Layout) -> GateResult:
     bumps = _misplaced_bumps(board)
     for finding in bumps:
         gate.add(finding)
-    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps))
+    from .pair_metric import pair_metric  # pair_metric imports this module
+    crossings = 0
+    for pos, neg in dict.fromkeys((pos, neg) for pos, neg, _ in board.diff_pairs):
+        for at in pair_metric(board, pos, neg).crossings:
+            crossings += 1
+            gate.add(Finding("board", (pos, neg), "the two lines of the pair cross on one layer", at=at))
+    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps), crossings=crossings)
     return gate.close()
 
 

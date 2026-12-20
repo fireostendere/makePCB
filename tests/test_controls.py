@@ -69,6 +69,15 @@ def test_a_negative_control_is_rejected_by_its_check(case: Case, tmp_path: Path)
     assert case.check in rejected(case, tmp_path)
 
 
+def test_a_crossed_pair_also_fails_the_pair_gate(tmp_path: Path) -> None:
+    good, bad = sorted((c for c in CASES if c.control == "pair-crossing"), key=lambda c: not c.positive)
+    for case, fails in ((good, False), (bad, True)):
+        folder = tmp_path / case.id
+        folder.mkdir()
+        gate = next(g for g in run_board_gates(read_board(case.write(folder))) if g.id == "PCB-DIFFPAIR")
+        assert (gate.status == "FAIL") is fails and gate.numbers["crossings"] == int(fails), gate.findings
+
+
 def _image_missing() -> str | None:
     try:
         proc = subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, timeout=60)
