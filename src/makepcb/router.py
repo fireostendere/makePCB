@@ -491,14 +491,19 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
     move = moves(m, policy)
     turn_step = policy.turn_cost / m.res
 
-    hcache: dict[tuple[int, int], float] = {}
+    # the octile distance to the nearest sampled goal cell, worked out for a whole tile of cells on first use:
+    # the same float operations as cell by cell, at a fraction of the calls
+    tiles: dict[tuple[int, int], list[list[float]]] = {}
+    si, sj = sample[:, 0], sample[:, 1]
 
     def h(i: int, j: int) -> float:
-        v = hcache.get((i, j))
-        if v is None:
-            d = np.abs(sample - (i, j))
-            v = hcache[(i, j)] = lean * float(np.min(d.max(axis=1) + r2 * d.min(axis=1)))
-        return v
+        tile = tiles.get((i >> 4, j >> 4))
+        if tile is None:
+            di = np.abs(si - np.arange(i & ~15, (i & ~15) + 16)[:, None, None])
+            dj = np.abs(sj - np.arange(j & ~15, (j & ~15) + 16)[None, :, None])
+            tile = tiles[(i >> 4, j >> 4)] = (
+                lean * (np.maximum(di, dj) + r2 * np.minimum(di, dj)).min(axis=2)).tolist()
+        return tile[i & 15][j & 15]
 
     # a cell is one state per layer: it keeps the direction of the best way found to it, and the turn rules
     # judge the next move against that way (nine times fewer states than one per incoming direction)
