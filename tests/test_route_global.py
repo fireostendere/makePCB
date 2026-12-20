@@ -116,3 +116,23 @@ def test_no_coarse_path_searches_unguided():
     g = global_route(free, [((10, 10), (10, 110))])
     assert g.paths == [None] and corridor(g, 0, free.shape) is None
     assert guided(m, free, vfree, (10, 10), (10, 110), None) == (None, True)
+
+
+def test_route_with_a_global_guide_leans_each_net_to_its_corridor(tmp_path):
+    """Search.global_guide in route(): every net with pads gets a corridor search; a net with a route guide keeps it."""
+    import json
+    import sys
+    from pathlib import Path
+
+    from makepcb.router import Search, route
+    sys.path.insert(0, str(Path(__file__).parent))
+    import test_router_golden as golden
+    board, nets, box, kw = golden.congested(tmp_path, n=4, gaps=2)
+    lines: list[str] = []
+    routes, left = route(board, nets, box, log=lines.append, search=Search(global_guide=True), **kw)
+    assert routes and all("corridor=" in line for line in lines if " ok " in line)
+    rules = tmp_path / "guides.json"
+    rules.write_text(json.dumps({"route_guides": {"N0": {"corridors": [{"layer": "Top", "box": [0, 0, 20, 20]}]}}}))
+    lines = []
+    route(board, ["N0"], box, log=lines.append, rules=rules, search=Search(global_guide=True), **kw)
+    assert "guided=1" in lines[0] and "corridor=" not in lines[0]

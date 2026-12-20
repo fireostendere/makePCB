@@ -81,6 +81,8 @@ class Search:
     priority_nets: tuple[str, ...] = ()
     power_first: bool = False
     seconds: float | None = None  # wall-clock limit for one route() call, checked between and inside searches
+    reference_window: bool = False  # a local A* path that bends, or none found, gets route_reference's exact search
+    global_guide: bool = False      # a coarse global route first; each net's search leans to its corridor
 
     def __post_init__(self) -> None:
         for name in ("margin_mm", "via_reach_mm"):
@@ -693,9 +695,13 @@ def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.
         local_starts = [(L, i - i0, j - j0) for L, i, j in starts]
         if _reachable(free[:, *sl], local_starts, goal[:, *sl], vfree[sl], allowed):
             seen = stats["deadline"], stats["no-path"]
+            spent = stats["expanded"]
             cells = astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty,
                           min(budget, search.local_budget), start_dir, goal_dir, window=window, stats=stats,
                           deadline=deadline)
+            if search.reference_window and (cells is None or _bends(cells)) and stats["deadline"] == seen[0]:
+                cells = _exact(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir, goal_dir,
+                               window, cells, stats["expanded"] - spent, stats)
             if cells is not None:
                 return cells
             why = _gave_up(stats, seen)
@@ -717,6 +723,71 @@ def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.
     if cells is None:
         stats["fail-" + _gave_up(stats, seen)] += 1
     return cells
+
+
+REF_STATES = 4      # Search.reference_window: exact states per state astar expanded in the window
+
+
+def _bends(cells: list[tuple[int, int, int]]) -> bool:
+    """A change of direction between two moves on one layer."""
+    last = None
+    for a, b in zip(cells, cells[1:]):
+        step = (a[0] == b[0]) and (b[1] - a[1], b[2] - a[2])
+        if step and last and step != last:
+            return True
+        last = step
+    return False
+
+
+def _exact(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.ndarray, pol: Policy,
+           allowed: list[int], penalty: np.ndarray | None, vpenalty: np.ndarray | None, start_dir: dict,
+           goal_dir: dict, window: tuple[int, int, int, int], cells: list | None, spent: int,
+           stats: Counter[str]) -> list | None:
+    """route_reference's exact search in astar's window, capped at REF_STATES times astar's expansions: its path
+    when it is cheaper than astar's (which keeps one heading per cell) or astar found none; a cap keeps astar's."""
+    from . import route_reference
+    stats["ref-tried"] += 1
+    r = route_reference.search(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir, goal_dir,
+                               window=window, cap=REF_STATES * max(spent, 1000))
+    stats["ref-expanded"] += r.expanded
+    if r.reason != "ok":
+        stats["ref-" + r.reason] += 1
+        return cells
+    if cells is None:
+        stats["ref-found"] += 1
+        return r.cells
+    own = route_reference.path_cost(cells, m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir,
+                                    goal_dir, window)
+    if own is None or r.cost < own - 1e-6:
+        stats["ref-better"] += 1
+        return r.cells
+    return cells
+
+
+def _corridors(blank: Map, board: Board, nets: list[str], box: tuple[float, float, float, float], base: Policy,
+               skip: set[str]) -> tuple[Any, dict[str, list[int]]]:
+    """Search.global_guide: route_global's coarse plan over the board as it came, for the nets' pads in the box
+    chained nearest first; and each net's connections in it."""
+    from .route_global import global_route
+    fd = blank.d1 if blank.keep is None else np.minimum(blank.d1, blank.keep + blank.space)
+    free = fd >= base.width / 2 + blank.space + MARGIN
+    free[[blank.li[x] for x in board.plane_layers if x in blank.li]] = False
+    conns: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    of: dict[str, list[int]] = {}
+    for net in dict.fromkeys(nets):
+        if net in skip:
+            continue
+        at = sorted({blank.ij(*p.at) for p in board.pads if p.net == net and not p.via
+                     and box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]})
+        joined, rest = at[:1], at[1:]
+        while rest:
+            a, b = min(((a, b) for a in joined for b in rest), key=lambda ab: math.dist(*ab))
+            of.setdefault(net, []).append(len(conns))
+            conns.append((a, b))
+            joined.append(b)
+            rest.remove(b)
+    pitch = max(1, math.ceil((base.width + blank.space) / blank.res))
+    return global_route(free, conns, pitch=pitch), of
 
 
 def _stage(stats: Counter[str], key: str, since: float) -> float:
@@ -1629,6 +1700,9 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     # the map of the board as it came, rasterised once: each net's map is a copy with this run's other routes added
     blank = Map(board, box, spec) if board.layers else None
 
+    coarse, coarse_of = (_corridors(blank, board, nets, box, base, set(guides))
+                     if search.global_guide and blank is not None else (None, {}))
+
     def board_map(edits: list[dict[str, Any]], after: Board) -> Map:
         if blank is None:
             return Map(after, box, spec)
@@ -1725,6 +1799,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         _stage(stats, "t-masks", clock)
         if guide is not None:
             stats["guided"] += 1
+        lean_to = None
+        if net in coarse_of:
+            from .route_global import corridor, fine_route
+            lean_to = corridor(coarse, coarse_of[net], fd.shape)
 
         def _free_for(w: float, negotiate: bool) -> np.ndarray:
             """Cells free for a narrower trace of the net (the via rules stay those of the net's via)."""
@@ -1818,9 +1896,15 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     if w > min([r.width for r in done] + [sw for *_, sw in own_widths], default=math.inf) + 1e-6:
                         gw = gw & fw
                     clock = time.perf_counter()
-                    cells = _search(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
-                                    budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats,
-                                    deadline=deadline)
+                    if lean_to is not None:
+                        cells, _fell_back = fine_route(
+                            m, fw, vf, start, gw, pol, allowed, lean_to, budget * 5 if negotiate else budget,
+                            penalty=penalty, vpenalty=vpenalty, start_dir=start_dir, goal_dir=goal_dir, search=search,
+                            stats=stats, deadline=deadline)
+                    else:
+                        cells = _search(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
+                                        budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats,
+                                        deadline=deadline)
                     _stage(stats, "t-negotiate" if negotiate else "t-search", clock)
                     if cells is not None and w > base.width + 1e-6 and not all(
                             space.segment_ok(Shape((m.xy(*c[1:]), pads_[c].at), w / 2), m.layers[c[0]], net)
