@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- PCB-SPACING: a part's body outline (its assembly drawing, a round body as its circle) keeps
+  0.25 mm off another part's on its side; two bodies that overlap or touch with every pad
+  clear of them now fail the gate. `parts_without_body` counts the parts it cannot judge.
 - Router: without a rules file a supply net at the house default width is no longer
   laid narrower (into a narrow pad, at a halved fall-back width, or in a capacitor
   chain). PCB-WIDTH fails such a segment and the route guard then rejected the whole

@@ -3857,8 +3857,12 @@ def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, floa
 def spacing(board: Board, rules: Path | None = None) -> GateResult:
     """No part stands under another's body on its side (a pad of it inside the box of the other's assembly drawing;
     the owner, 2026-12-18: C46 and C50 under the USB-A sockets), and no pad comes within BODY_GAP_MM of another part's
-    body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body). For hand soldering (the default) the pads of two parts
-    keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
+    body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body), and no part's body
+    outline comes within BODY_GAP_MM of another's on its side (owner, 2026-12-20: "keep the distance from the
+    outlines, not from the lands"; a closed outline counts as the body's area, so a body inside another's outline
+    overlaps it). Bodies are the parts' assembly drawings: a part without one, and a board-level assembly drawing, are
+    not judged; a pair already reported by a pad is not reported again. For hand soldering (the default) the pads of
+    two parts keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
     courtyards overlap (each the box round the part's pads grown by COURTYARD_MM) are a remark, with the gap between
     their nearest pads: a decoupling capacitor is put against its pin on purpose."""
     data = _rules_data(rules) if rules is not None else {}
@@ -3895,6 +3899,23 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
                 gate.add(Finding(side, (other, ref), f"{pad.label} stands {max(gap, 0.0):.2f} mm off {ref}'s body: "
                                  f"a pad keeps {BODY_GAP_MM:g} mm off another part's body: move it away", pad.at,
                                  gap, BODY_GAP_MM))
+    reported = {frozenset(f.objects) for f in gate.findings}
+    # A closed outline is the body's area, so a body drawn inside another's outline overlaps it
+    areas = {ref: [Shape(s.points, s.radius, filled=True) if len(s.points) > 3 and s.points[0] == s.points[-1] else s
+                   for s in strokes] for ref, strokes in outlines.items() if ref in known}
+    boxes = bodies(board)
+    named = sorted(areas)
+    for i, a in enumerate(named):
+        for c in named[i + 1:]:
+            if (boxes[a][0] != boxes[c][0] or frozenset((a, c)) in reported
+                    or box_gap(boxes[a][1], boxes[c][1]) >= BODY_GAP_MM - CLEARANCE_ROUNDING_MM):
+                continue
+            gap, p, q = min(((distance(p, q), p, q) for p in areas[a] for q in areas[c]), key=lambda found: found[0])
+            if gap < BODY_GAP_MM - CLEARANCE_ROUNDING_MM:
+                gate.add(Finding(boxes[a][0], (a, c), (f"{a}'s body overlaps {c}'s body" if gap <= 0.0 else
+                                                       f"{a}'s body stands {gap:.2f} mm off {c}'s body")
+                                 + f": bodies keep {BODY_GAP_MM:g} mm apart: move them apart", nearest_point(p, q),
+                                 gap, BODY_GAP_MM))
     grow = 0.0 if hand else COURTYARD_MM
     yards = {}
     for ref, pads in parts.items():
@@ -3921,7 +3942,7 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
                 gate.add(Finding(where, (a, c), f"courtyards overlap (a remark): pads {gap:.2f} mm apart",
                                  p.at, gap, 2 * COURTYARD_MM))
     gate.blocks = hand or any("body" in f.message or f.where == "rules" for f in gate.findings)
-    gate.numbers.update(parts=len(refs))
+    gate.numbers.update(parts=len(refs), parts_without_body=len(set(refs) - set(areas)))
     return gate.close()
 
 

@@ -666,6 +666,41 @@ def test_a_pad_keeps_off_another_parts_body(tmp_path: Path, x: float, gap: float
         assert found[0].measured == pytest.approx(gap, abs=1e-6) and "keeps 0.25 mm off" in found[0].message
 
 
+# A radial capacitor: two pins inside a round body 4 mm across, drawn as an obround on its assembly layer
+RADIAL = ('<Pattern PatternStyle="Radial"><Name>RADIAL</Name><Pads>'
+          '<Pad Id="1" Style="Pin" X="0" Y="-1" Angle="0" Side="Top"><Number>1</Number></Pad>'
+          '<Pad Id="2" Style="Pin" X="0" Y="1" Angle="0" Side="Top"><Number>2</Number></Pad></Pads>'
+          '<Shapes><Shape Id="1" Type="Obround" Layer="Top Assy" LineWidth="0.1"><Points>'
+          '<Point X="-2" Y="-2"/><Point X="2" Y="2"/></Points></Shape></Shapes></Pattern>')
+
+
+@pytest.mark.parametrize("pattern, at, gap", [
+    ("Socket", (46.0, 30), 0.0),            # the two outlines on one line: overlap
+    ("Socket", (46.2, 30), 0.1),
+    ("Socket", (46.5, 30), None),
+    ("Radial", (45.2, 32), 0.1),            # beside the socket: 0.1 mm from its outline to the circle
+    ("Radial", (45.15, 38.15), None),       # off its corner: the boxes 0.07 mm apart, the circle 0.92 mm
+])
+def test_a_body_keeps_off_another_parts_body(tmp_path: Path, pattern: str, at: tuple[float, float],
+                                             gap: float | None) -> None:
+    """Owner 2026-12-20: "keep the distance from the outlines, not from the lands". Two bodies keep 0.25 mm apart
+    with every pad clear of them; a round body is its circle. The socket's outline runs x 36.95..43.05."""
+    pcb = base_board()
+    pcb.comp("J6", "Socket", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("C9", pattern, at, {1: "+5V", 2: "SIG"}, silk=None)
+    path = pcb.write(tmp_path)
+    path.write_text(path.read_text().replace("</Patterns>", RADIAL + "</Patterns>", 1))
+    result = gate(path, "PCB-SPACING")
+    found = [f for f in result.findings if "body" in f.message]
+    if gap is None:
+        assert not found
+    else:
+        assert [f.objects for f in found] == [("C9", "J6")] and result.status == "FAIL" and result.blocks
+        assert found[0].measured == pytest.approx(gap, abs=1e-6)
+        assert ("C9's body overlaps J6's body" if gap == 0.0 else f"C9's body stands {gap:.2f} mm off J6's body") \
+            in found[0].message
+
+
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:
     pcb = base_board()
     del pcb.pours[1]
