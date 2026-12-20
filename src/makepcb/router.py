@@ -1757,7 +1757,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         reserved = tuple(sorted((n, copper[n]) for n in priority if n in copper)) if net not in priority else ()
         if hard is None or reserved != hard_key:
             fixed = [_edit(r, policies.get(n, base)) for n, _ in reserved for r in routed[n]]
-            hard = board_map(fixed, apply(board, fixed) if fixed and blank is None else board)
+            # with no priority copper the protected map is the blank one itself: route() only reads it (guard() sets
+            # its own masks beside the distances), so no copy of the whole board is held for it
+            hard = blank if blank is not None and not fixed else \
+                board_map(fixed, apply(board, fixed) if fixed and blank is None else board)
             hard_key = reserved
         clock = _stage(stats, "t-map", clock)
         filled = refill(current, {net})   # only this net's pours: its pieces and plane goals need no other
