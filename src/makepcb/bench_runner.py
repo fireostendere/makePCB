@@ -225,7 +225,9 @@ def _child() -> None:
         out.update(route_s=round(time.monotonic() - start, 3), nets_requested=len(nets), nets_left=len(left),
                    edits=len(plan.edits), document=plan.document())
         touched = sorted({e["net"] for e in plan.edits if e.get("net") in spec["locks"]})
-        if plan.rejected:
+        if not nets:  # complete with nothing asked would inflate strict completion
+            out.update(status="unsupported", reasons=["nothing to route"])
+        elif plan.rejected:
             out.update(status="rejected", reasons=[f"{i['gate']} {', '.join(i['objects'])}: {i['message']}"
                                                    for i in plan.review["issues"]])
         elif touched:

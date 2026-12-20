@@ -145,6 +145,21 @@ def test_resume_does_not_duplicate_rows(tmp_path):
         bench.run(manifest, results, log=lambda _: None)
 
 
+def test_board_with_nothing_to_route_is_not_complete(tmp_path):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 4), {1: "A", 2: "B"}, silk=None)  # every net on one pin: nothing in pieces
+    board = pcb.write(tmp_path)
+    doc = {"schema": bench.SCHEMA, "split_version": "test-1", "seeds": [1], "arms": ["A"],
+           "budgets": {"timeout_s": 120, "memory_mb": 2048, "attempts": 8, "workers": 1},
+           "boards": [{"id": "lone-pins", "family_id": "synthetic-lone-pins", "split": "test", "path": board.name,
+                       "sha256": bench.file_sha256(board), "semantic_sha256": bench.semantic_sha256(read_board(board)),
+                       "rules": None, "locks": []}]}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(doc))
+    [row] = bench.run(manifest, tmp_path / "trials.jsonl", log=lambda _: None)
+    assert (row["status"], row["reasons"], row["nets_requested"]) == ("unsupported", ["nothing to route"], 0)
+
+
 def _writer(results: str, who: int) -> None:
     for i in range(100):
         # Both processes race to record the same 100 trials, in rows far above the pipe/page buffer sizes.
