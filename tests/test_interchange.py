@@ -71,7 +71,8 @@ def test_mcp_client_checks_and_plans(tmp_path):
             await client.initialize()
             assert {t.name for t in (await client.list_tools()).tools} == {
                 "check_design", "check_netlist", "check_routing", "inspect_impact",
-                "plan_cleanup", "plan_route", "plan_schematic"}
+                "plan_cleanup", "plan_route", "plan_schematic", "observe_route", "enumerate_actions",
+                "simulate_action", "verify_candidate", "apply_verified"}
             for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
                 result = await client.call_tool(name, {**args, "offline": True})
                 assert not result.isError

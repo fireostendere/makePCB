@@ -245,3 +245,44 @@ def test_portfolio_keeps_a_verified_candidate(tmp_path, cad):
     best = portfolio(session, obs["state_id"], k=3)
     assert best is not None and best["outcome"]["open_groups_after"] == 0
     assert session.verify_candidate(best["id"]) == [] and session.remaining(obs["state_id"])["actions"] == 0
+
+
+def test_mcp_tools_pass_the_choice_through_the_selector(tmp_path):
+    mcp = pytest.importorskip("mcp")
+    import asyncio
+    import sys
+
+    from mcp.client.stdio import stdio_client
+
+    path = _write(tmp_path, two_nets())
+    source = path.read_bytes()
+
+    async def call():
+        params = mcp.StdioServerParameters(command=sys.executable,
+                                           args=["-c", "from makepcb.mcp_server import main; main()"])
+        async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
+            await client.initialize()
+
+            async def tool(name, **args):
+                result = await client.call_tool(name, args)
+                return result.isError, result.content[0].text
+
+            error, text = await tool("observe_route", path=str(path), box="0.5,0.5,19.5,19.5", nets=["S1"])
+            obs = json.loads(text)
+            assert not error and [g["net"] for g in obs["open"]] == ["S1"]
+            error, text = await tool("enumerate_actions", state_id=obs["state_id"])
+            route = next(a for a in json.loads(text)["actions"] if a["kind"] == "route_group")
+            choice = {"state_id": obs["state_id"], "action_id": route["id"]}
+            error, text = await tool("simulate_action", choice=json.dumps({**choice, "why": "extra"}))
+            assert error and "extra_key" in text
+            error, text = await tool("simulate_action", choice=json.dumps(choice))
+            cand = json.loads(text)
+            assert not error and cand["outcome"]["status"] == "candidate"
+            error, text = await tool("verify_candidate", candidate_id=cand["id"])
+            checked = json.loads(text)   # no DipTrace MCP here: nothing is written, nothing verified
+            assert not error and not checked["verified"] and checked["refusals"][0].startswith("write refused")
+            error, text = await tool("apply_verified", candidate_id=cand["id"], expected_revision=cand["base_revision"])
+            assert error and "unverified" in text
+
+    asyncio.run(call())
+    assert path.read_bytes() == source
