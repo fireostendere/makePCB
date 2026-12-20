@@ -227,8 +227,9 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
         "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
         "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-PIN1": "REMARK", "PCB-POUREDGE": "PASS",
         "PCB-VIAJOINT": "FAIL", "PCB-JOGS": "FAIL", "PCB-REFDES": "FAIL", "PCB-PAIRFANOUT": "PASS",
-        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL", "PCB-NETLIST": "PASS",
-        "PCB-NATIVE": "FAIL",
+        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL",
+        "PCB-3DMODEL": "REMARK",  # its USB socket's .stp is not beside the board
+        "PCB-NETLIST": "PASS", "PCB-NATIVE": "FAIL",
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],

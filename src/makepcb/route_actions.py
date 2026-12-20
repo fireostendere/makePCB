@@ -3,7 +3,8 @@
 observe_route -> enumerate_actions -> select (the only input a policy or model gives) -> simulate_action (router and
 guard on a copy) -> verify_candidate (written by the existing DipTrace MCP adapter, read back, evidence envelope) ->
 apply_verified (that written file becomes the session's revision; the source file is never touched).
-Only PCB-UNROUTED reports coverage today, so the envelope requires that check alone (REQUIRED); evidence is unchanged.
+PCB-UNROUTED, PCB-STUB, PCB-FAB, PCB-VIAINPAD, PCB-DIFFPAIR and PCB-REFPLANE report coverage; the envelope requires
+PCB-UNROUTED alone (REQUIRED); evidence is unchanged.
 Every refusal is a Refused with a reason code. The router has no wall-clock stop: the seconds budget is checked
 before and charged after an action, and an action that overran its share is a timeout candidate, never verified.
 """

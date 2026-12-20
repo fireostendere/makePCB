@@ -976,3 +976,69 @@ def test_a_posted_refill_counts_when_the_saved_board_holds_the_poured_copper(
                             {"name": "run_drc", "status": "completed"}]
     evidence.write_text(json.dumps(data))
     assert gate(path, "PCB-NATIVE", native=folder).status == status
+
+
+def _model_gate(tmp_path: Path, positive: bool) -> list[GateResult]:
+    from makepcb.controls import cases
+
+    case = next(c for c in cases() if c.control == "physical-model" and c.positive is positive)
+    return [g for g in board_gates.run_board_gates(read_board(case.write(tmp_path))) if g.id == "PCB-3DMODEL"]
+
+
+def test_a_board_naming_no_model_file_has_no_model_gate(tmp_path: Path) -> None:
+    assert not [g for g in board_gates.run_board_gates(base_board().write(tmp_path)) if g.id == "PCB-3DMODEL"]
+
+
+def test_every_named_model_file_beside_the_board_passes(tmp_path: Path) -> None:
+    [result] = _model_gate(tmp_path, True)
+    assert result.status == "PASS" and (result.numbers["evaluated"], result.numbers["required"]) == (1, 1)
+
+
+def test_a_missing_model_file_is_named_with_its_parts(tmp_path: Path) -> None:
+    [result] = _model_gate(tmp_path, False)
+    assert result.status == "REMARK" and not result.blocks   # the owner decides whether it blocks
+    [finding] = result.findings
+    assert finding.objects[-1] == "chip.step" and len(finding.objects) == 3 and "not found" in finding.message
+    assert result.numbers["missing"] == 1
+
+
+IR = {"from": "J1.1", "to": "R1.1", "current_a": 1.0, "copper_um": {"Top": 35.0, "Bottom": 35.0},
+      "resistivity_ohm_m": 1.72e-8, "alpha_per_c": 0.00393, "reference_c": 20.0, "temperature_c": 20.0,
+      "cell_mm": 0.05, "max_drop_v": 1.0}
+
+
+def _ir(tmp_path: Path, pcb: Any, *cases: dict[str, Any]) -> list[GateResult]:
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"ir": list(cases)} if cases else {}))
+    return [g for g in board_gates.run_board_gates(pcb.write(tmp_path), rules=rules) if g.id == "PCB-IR-DROP"]
+
+
+def test_without_ir_cases_there_is_no_ir_gate(tmp_path: Path) -> None:
+    assert _ir(tmp_path, base_board()) == []
+
+
+def test_a_drop_within_its_limit_passes_with_its_numbers(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), IR)
+    [row] = result.numbers["ir"]
+    assert result.status == "PASS" and row["status"] == "SOLVED"
+    assert 0 < row["voltage_drop_v"] < 1.0 and row["resistance_ohm"] > 0 and row["evaluated"]["terminals"] == 2
+
+
+def test_a_drop_over_its_limit_fails(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {**IR, "max_drop_v": 1e-6})
+    assert result.status == "FAIL" and result.findings[0].measured > result.findings[0].limit == 1e-6
+
+
+def test_a_broken_path_fails_as_an_open_path(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(signal=False), {**IR, "from": "R1.2", "to": "R2.1"})
+    assert result.status == "FAIL" and messages(result).startswith("open path")
+
+
+def test_a_missing_input_leaves_the_case_not_judged(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {k: v for k, v in IR.items() if k != "resistivity_ohm_m"})
+    assert result.status == "NOT_RUN" and "resistivity_ohm_m" in result.note and not result.findings
+
+
+def test_an_ir_case_with_an_unknown_key_is_a_rules_finding(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {**IR, "copper_oz": 1})
+    assert result.status == "FAIL" and "unknown key copper_oz" in messages(result)

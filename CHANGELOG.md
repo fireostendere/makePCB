@@ -7,6 +7,12 @@
 - PCB-RETURNPATH, a remark gate on the filled copper (`return_path.py`): clearance
   holes merged into a slot under a pair trace, a layer change without a legal
   stitching via, open pour islands. Plain gaps stay PCB-REFPLANE's.
+- PCB-3DMODEL, a remark gate for now: every file a part's `<Model3D Type="File">`
+  names is a STEP file beside the board (`mcad_bridge.read_parts`). It appears only
+  when the board names a model file.
+- PCB-IR-DROP: the rules file's `ir` cases through the DC copper solver, each drop
+  against its `max_drop_v`; a case with a missing input leaves the gate NOT_RUN. It
+  appears only when the rules file has `ir` cases.
 - `makepcb --presentation-of ORIGINAL`: SCH-PRESENTATION (same circuit, symbols and
   drawn wires) and SCH-PRESENTATION-REVIEW (frames and descriptions for a human)
   on a presentation-only edit, run on the file the CAD saved and re-exported.

@@ -70,6 +70,8 @@ class Model:
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     pin1: tuple[float, float, float] | None = None         # pin 1 in the model's frame, when known
     source: str = ""
+    file: str | None = None   # the path a <Model3D Type="File"> names, as written; None: not a file model
+    found: bool = False       # that file is a STEP file beside the board
 
 
 @dataclass(frozen=True)
@@ -545,10 +547,11 @@ def _model(pattern: ET.Element | None, folder: Path) -> Model | None:
         name = (el.findtext("Filename/Path") or "").replace("\\", "/")
         file = folder / Path(name).name
         if not name or not file.is_file() or file.suffix.lower() not in (".step", ".stp"):
-            return Model(None, False, source=f"STEP model {name!r} not found beside the board")
+            return Model(None, False, source=f"STEP model {name!r} not found beside the board", file=name)
         box, why = step_box(file.read_text(errors="replace"))
         return Model(box, False, rotate, offset, scale,  # type: ignore[arg-type]
-                     source=f"STEP bounding box of {file.name} ({why})" if box else f"{file.name}: {why}")
+                     source=f"STEP bounding box of {file.name} ({why})" if box else f"{file.name}: {why}",
+                     file=name, found=True)
     return Model(None, False, source=f"<Model3D Type={kind!r}>: not supported")
 
 

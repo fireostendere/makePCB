@@ -16,6 +16,7 @@ from typing import Any
 from .board_reader import Board, Fill, Pad, Segment, read_board
 from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
+from .mcad_bridge import read_parts
 from .geom import (
     Grid,
     Point,
@@ -4113,6 +4114,95 @@ def pair_fanout(layout: Layout) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-3DMODEL
+
+
+def model_files(board: Board) -> list[GateResult]:
+    """The files the parts' <Model3D Type="File"> name, found beside the board as mcad_bridge finds them.
+    No gate when no part names one: nothing judged is not a PASS. A remark for now: whether a missing
+    model file blocks is the owner's call (the reference board names a .stp it does not ship)."""
+    named: dict[str, list[str]] = defaultdict(list)
+    found: dict[str, bool] = {}
+    for ref, part in sorted(read_parts(board.path).items()):
+        if part.model is not None and part.model.file is not None:
+            named[part.model.file].append(ref)
+            found[part.model.file] = part.model.found
+    if not named:
+        return []
+    gate = GateResult("PCB-3DMODEL", "every 3D model file a part names is a STEP file beside the board",
+                      blocks=False)
+    for name, refs in sorted(named.items()):
+        if not found[name]:
+            gate.add(Finding("board", (*refs, name), f"3D model {name!r} of {', '.join(refs)} not found "
+                             "beside the board (a .step or .stp file)"))
+    gate.numbers.update(evaluated=len(named), required=len(named), missing=len(gate.findings))
+    return [gate.close()]
+
+
+# --------------------------------------------------------------------------- PCB-IR-DROP
+
+IR_SOLVE = ("current_a", "resistivity_ohm_m", "alpha_per_c", "reference_c", "temperature_c", "cell_mm", "plating_um")
+IR_LAYERED = ("copper_um", "layer_depth_mm")
+
+
+def ir_drop(board: Board, rules: Path | None) -> list[GateResult]:
+    """The rules file's "ir" cases through copper_solver.solve: the DC drop from one pad to another at the
+    stated current against max_drop_v. No gate without cases. A case the solver cannot judge (an input
+    missing) makes the gate NOT_RUN with the solver's note, unless another case already fails it."""
+    cases = _rules_data(rules).get("ir")
+    if not cases:
+        return []
+    gate = GateResult("PCB-IR-DROP", "DC drop between declared pads at their current within max_drop_v")
+    if not isinstance(cases, list) or not all(isinstance(case, dict) for case in cases):
+        gate.add(Finding("rules", ("ir",), '"ir" is a list of cases {"from": "J1.1", "to": "U2.1", ...}'))
+        return [gate.close()]
+    layers = {board.layer_name(k): k for k in board.layers}
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    for k, case in enumerate(cases):
+        wrong = [f"unknown key {key}" for key in case if key not in ("from", "to", "max_drop_v", *IR_SOLVE, *IR_LAYERED)]
+        wrong += [f"{key} is not a pad name" for key in ("from", "to") if not isinstance(case.get(key), str)]
+        wrong += [f"{key} is not a number" for key in ("max_drop_v", *IR_SOLVE) if key in case and not number(case[key])]
+        wrong += [f"{key} is not a map of the board's layer names to numbers" for key in IR_LAYERED if key in case
+                  and not (isinstance(case[key], dict) and all(n in layers and number(v) for n, v in case[key].items()))]
+        if wrong:
+            gate.add(Finding("rules", ("ir", f"#{k + 1}"), f"ir case #{k + 1}: " + "; ".join(wrong)))
+    if gate.findings:
+        return [gate.close()]
+    try:
+        import numpy  # noqa: F401  copper_solver imports it lazily
+    except ImportError:
+        gate.status, gate.note = "NOT_RUN", "numpy is not installed: copper_solver needs it"
+        return [gate.close()]
+    from .copper_solver import solve
+    rows, unjudged = [], []
+    for k, case in enumerate(cases):
+        ends = (case["from"], case["to"])
+        name = f"ir case #{k + 1} {ends[0]} to {ends[1]}"
+        if "max_drop_v" not in case:
+            unjudged.append(f"{name}: missing max_drop_v")
+            continue
+        nets = {p.net for p in board.pads if p.part and p.net and f"{p.owner}.{p.number}" in ends}
+        copper = {layers[n]: v for n, v in case.get("copper_um", {}).items()}
+        depth = {layers[n]: v for n, v in case["layer_depth_mm"].items()} if "layer_depth_mm" in case else None
+        solved = solve(refill_pours(board, nets), *ends, copper_um=copper, layer_depth_mm=depth,
+                       **{key: case.get(key) for key in IR_SOLVE})
+        rows.append({"from": ends[0], "to": ends[1], "status": solved.status, "note": solved.note,
+                     "voltage_drop_v": solved.voltage_drop_v, "resistance_ohm": solved.resistance_ohm,
+                     "max_drop_v": case["max_drop_v"], "evaluated": solved.evaluated, "required": solved.required})
+        if solved.status == "FAIL":
+            gate.add(Finding("board", ends, solved.note))
+        elif solved.status == "INCOMPLETE":
+            unjudged.append(f"{name}: {solved.note}")
+        elif solved.voltage_drop_v > case["max_drop_v"]:  # type: ignore[operator]
+            gate.add(Finding("board", ends, f"{solved.voltage_drop_v:.4g} V drop at {case['current_a']} A over "
+                             f"{case['max_drop_v']} V", measured=solved.voltage_drop_v, limit=case["max_drop_v"]))
+    gate.numbers.update(cases=len(cases), not_judged=len(unjudged), ir=rows)
+    gate.note = "; ".join(unjudged)
+    if unjudged and not gate.findings:
+        gate.status = "NOT_RUN"
+    return [gate.close()]
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, refill: bool = False,
@@ -4136,4 +4226,5 @@ def run_board_gates(
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
             jogs(layout), refdes(board), pair_fanout(layout), spacing(board, rules), decoupling(board, rules),
+            *model_files(saved), *ir_drop(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

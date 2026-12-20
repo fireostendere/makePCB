@@ -25,8 +25,8 @@ MISSING = {
     "via-span-tenting": "missing check: no makePCB check sees via span or tenting; board_reader builds every via "
                         "as through (layers=None) without tenting, so neither the board gates, PCB-NARROWED nor "
                         "route_guard.regressions can tell a lost blind span or tenting from the original",
-    "physical-model": "missing check: no makePCB check reads a part's 3D/STEP model; board_reader ignores "
-                      "<Model3D>, so a board whose chip.step is missing passes every gate",
+    "physical-model": "missing check: PCB-3DMODEL names the missing chip.step but is a remark (blocks=False) "
+                      "until the owner decides whether a missing model file blocks, so the board passes every gate",
 }
 IMAGE = "kicad/kicad:10.0"
 
