@@ -1,6 +1,6 @@
 """Synthetic routing regressions. No external CAD or private board required."""
 
-from collections import deque
+from collections import Counter, deque
 import json
 
 import numpy as np
@@ -231,3 +231,56 @@ def test_copper_laid_at_a_pin_short_of_its_capacitor_is_still_joined(tmp_path):
     assert not left and not plan.rejected
     after = apply(board, plan.edits)
     assert not [f for f in unrouted(Layout(after)).findings if "+5V" in str(f.objects)]
+
+
+def test_give_up_reasons_are_distinct(tmp_path):
+    """Proved unreachable, expansion cap and wall clock are told apart in the stats of the failed net."""
+    import re
+    (tmp_path / "closed").mkdir()
+    (tmp_path / "gapped").mkdir()
+    closed = read_board(wall().write(tmp_path / "closed"))
+    log = []
+    route(closed, ["SIG"], BOX, log=log.append, max_tries=1)
+    assert "fail-unreachable=" in log[-1] and "fail-cap" not in log[-1]
+    gapped = read_board(wall(hi=15).write(tmp_path / "gapped"))
+    log = []
+    route(gapped, ["SIG"], BOX, log=log.append, max_tries=1, budget=50, search=Search(local_budget=50))
+    assert "fail-cap=" in log[-1] and "budget=" in log[-1]
+    stages = dict(re.findall(r"(t-[a-z]+)=([0-9.]+)", log[-1]))
+    assert {"t-map", "t-refill", "t-masks", "t-search"} <= set(stages)
+
+
+def test_no_path_is_an_exhausted_search_not_a_cap():
+    """The flood reaches the goal, but only by leaving the pad backwards, which astar never does."""
+    m = type("M", (), {"layers": [0], "res": 0.05, "ny": 1, "nx": 3})()
+    free = np.zeros((1, 1, 3), bool)
+    goal = np.zeros_like(free)
+    goal[0, 0, 0] = True
+    stats = Counter()
+    assert router._search(m, free, np.zeros((1, 3), bool), [(0, 0, 1)], goal, Policy(), [0], None, None,
+                          10_000, {(0, 0, 1): 4}, {}, Search(escalate=False), stats) is None
+    assert stats["fail-no-path"] == 1 and stats["no-path"] == 1 and stats["fail-cap"] == 0
+
+
+def test_a_deadline_stops_the_run_and_leaves_the_rest_in_pieces(tmp_path):
+    import time
+    board = read_board(wall(hi=15).write(tmp_path))
+    log = []
+    t = time.monotonic()
+    routes, left = route(board, ["SIG"], BOX, log=log.append, search=Search(seconds=1e-6))
+    assert time.monotonic() - t < 30
+    assert (routes, left) == ([], ["SIG"]) and log == ["deadline: 1e-06 s spent, 1 net(s) waiting"]
+    with pytest.raises(ValueError):
+        Search(seconds=0)
+
+
+def test_astar_honours_a_deadline_inside_the_search():
+    m = type("M", (), {"layers": [0], "res": 0.05, "ny": 400, "nx": 400})()
+    free = np.ones((1, 400, 400), bool)
+    free[0, 397:, 397:] = False     # the goal walled off: astar would expand the whole grid
+    goal = np.zeros_like(free)
+    goal[0, 399, 399] = True
+    stats = Counter()
+    assert router.astar(m, free, np.zeros((400, 400), bool), [(0, 0, 0)], goal, Policy(turn_cost=50.0), [0],
+                        budget=10_000_000, stats=stats, deadline=0.0) is None
+    assert stats["deadline"] == 1 and stats["expanded"] == 4096 and stats["budget"] == 0

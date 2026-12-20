@@ -2,6 +2,8 @@
 
 Each case routes a fixed board and hashes what route() returns (its routes as edits, the nets left in pieces) and
 the log lines it writes (the per-net stats). Refactoring and optimisation may not change a single one of them.
+Fields the log gained after these digests were pinned are taken out before hashing: the stage timings (t-*) and
+the give-up reasons (deadline, no-path, fail-*); every other character of every line still counts.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ import dataclasses
 import hashlib
 import json
 import random
+import re
 from pathlib import Path
 
 import pytest
@@ -171,12 +174,16 @@ CASES = {
     "fixture": _fixture,
 }
 
+ADDED = re.compile(r", (t-[a-z]+=[0-9.]+|deadline=\d+|no-path=\d+|fail-[a-z-]+=\d+)")
+
+
 def run(name: str, tmp: Path) -> tuple[str, list, list[str], list[str]]:
     board, nets, box, kw = CASES[name](tmp)
     lines: list[str] = []
     routes, left = route(board, nets, box, log=lines.append, **kw)
     base = kw.get("policy") or Policy()
     edits = [_edit(r, base) for r in routes]
+    lines = [ADDED.sub("", line) for line in lines]
     blob = json.dumps({"edits": edits, "left": left, "log": lines}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16], edits, left, lines
 

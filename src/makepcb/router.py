@@ -27,6 +27,7 @@ import heapq
 import math
 import re
 import sys
+import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -78,12 +79,15 @@ class Search:
     via_reach_mm: float = 1.5    # advisory escape check round fine-pitch pads; 0 disables it
     priority_nets: tuple[str, ...] = ()
     power_first: bool = False
+    seconds: float | None = None  # wall-clock limit for one route() call, checked between and inside searches
 
     def __post_init__(self) -> None:
         for name in ("margin_mm", "via_reach_mm"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.seconds is not None and (not math.isfinite(self.seconds) or self.seconds <= 0):
+            raise ValueError("seconds must be finite and positive")
         for name in ("local_budget", "unchanged_attempts"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
@@ -466,13 +470,15 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
           start_dir: dict[tuple[int, int, int], int] | None = None,
           goal_dir: dict[tuple[int, int, int], int] | None = None,
           lean: float = 1.0, *, window: tuple[int, int, int, int] | None = None,
-          stats: Counter[str] | None = None) -> list[tuple[int, int, int]] | None:
+          stats: Counter[str] | None = None, deadline: float | None = None) -> list[tuple[int, int, int]] | None:
     """Cells (layer index, i, j) from a start to a goal cell: 0/45/90 moves, turns of at most 90 degrees, vias.
     When the budget runs out the search is made once more leaning to the goal (the distance left counts 1.2 times:
     a long way over a free board is found, at most a fifth longer than the best), before it gives up.
     `start_dir`, `goal_dir`: the direction into the pad whose entry point a start or goal cell is; the first move
     out of it and the last move into it turn no more than a right angle from the pad's stub, and a right angle
-    costs `policy.entry_turn`."""
+    costs `policy.entry_turn`. Gives up with None, counted in `stats` by why: "budget" (the expansion cap, twice),
+    "deadline" (time.monotonic() past `deadline`, looked at every 4096 expansions) or "no-path" (every state it keeps
+    expanded: astar keeps one heading per cell, so this is no proof that no legal path exists)."""
     start_dir, goal_dir = start_dir or {}, goal_dir or {}
     entry_step = policy.entry_turn / m.res
     i0, i1, j0, j1 = window or (0, m.ny - 1, 0, m.nx - 1)
@@ -521,12 +527,18 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
                 stats["expanded"] += n
             return out[::-1]
         n += 1
+        if deadline is not None and not n & 4095 and time.monotonic() > deadline:
+            if stats is not None:
+                stats["expanded"] += n
+                stats["deadline"] = stats.get("deadline", 0) + 1
+            return None
         if n > budget:
             if stats is not None:
                 stats["expanded"] += budget
                 stats["budget"] += 1
             return None if lean > 1.0 else astar(m, free, vfree, starts, goal, policy, allowed, penalty, vpenalty,
-                                                 budget, start_dir, goal_dir, 1.2, window=window, stats=stats)
+                                                 budget, start_dir, goal_dir, 1.2, window=window, stats=stats,
+                                                 deadline=deadline)
         for d, (dj, di) in enumerate(DIRS):
             t = 0 if d0 == 8 else min((d - d0) % 8, (d0 - d) % 8)
             if t > 2:
@@ -563,6 +575,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
                     heapq.heappush(q, (ng + h(i, j), ng, nxt))
     if stats is not None:
         stats["expanded"] += n
+        stats["no-path"] = stats.get("no-path", 0) + 1     # callers may pass a plain dict
     return None
 
 
@@ -625,10 +638,18 @@ def _local_window(m: Map, starts: list[tuple[int, int, int]], goal: np.ndarray,
 
 def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.ndarray,
             pol: Policy, allowed: list[int], penalty: np.ndarray | None, vpenalty: np.ndarray | None,
-            budget: int, start_dir: dict, goal_dir: dict, search: Search, stats: Counter[str]) -> list | None:
+            budget: int, start_dir: dict, goal_dir: dict, search: Search, stats: Counter[str], *,
+            deadline: float | None = None) -> list | None:
+    """Cells of a way from a start to the goal, the local window first. A search that gives up counts why once in
+    `stats`: "fail-unreachable" (no way even admitting every turn and via: proved, in the window searched),
+    "fail-no-path" (astar exhausted), "fail-cap" (its expansion budget), "fail-deadline" (wall time)."""
+    if deadline is not None and time.monotonic() > deadline:
+        stats["fail-deadline"] += 1
+        return None
     window = _local_window(m, starts, goal, search.margin_mm)
     if window is None:
         stats["no-goal"] += 1
+        stats["fail-unreachable"] += 1
         return None
     whole = window == (0, m.ny - 1, 0, m.nx - 1)
     if not whole or not search.escalate:
@@ -637,21 +658,43 @@ def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.
         sl = np.s_[i0:i1 + 1, j0:j1 + 1]
         local_starts = [(L, i - i0, j - j0) for L, i, j in starts]
         if _reachable(free[:, *sl], local_starts, goal[:, *sl], vfree[sl], allowed):
+            seen = stats["deadline"], stats["no-path"]
             cells = astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty,
-                          min(budget, search.local_budget), start_dir, goal_dir, window=window, stats=stats)
+                          min(budget, search.local_budget), start_dir, goal_dir, window=window, stats=stats,
+                          deadline=deadline)
             if cells is not None:
                 return cells
+            why = _gave_up(stats, seen)
         else:
             stats["local-cut"] += 1
-        if not search.escalate:
+            why = "unreachable"
+        if not search.escalate or why == "deadline":
+            stats["fail-" + why] += 1
             return None
     # A closed pocket at either end, or an unbroken barrier, needs a copper change, not more A* time.
     if not _reachable(free, starts, goal, vfree, allowed):
         stats["disconnected"] += 1
+        stats["fail-unreachable"] += 1
         return None
     stats["full"] += 1
-    return astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, budget,
-                 start_dir, goal_dir, stats=stats)
+    seen = stats["deadline"], stats["no-path"]
+    cells = astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, budget,
+                  start_dir, goal_dir, stats=stats, deadline=deadline)
+    if cells is None:
+        stats["fail-" + _gave_up(stats, seen)] += 1
+    return cells
+
+
+def _stage(stats: Counter[str], key: str, since: float) -> float:
+    """Add the seconds since `since` to stats[key]; return now."""
+    now = time.perf_counter()
+    stats[key] += now - since
+    return now
+
+
+def _gave_up(stats: Counter[str], seen: tuple[int, int]) -> str:
+    """Why the astar call since `seen` (the deadline and no-path counts before it) returned None."""
+    return "deadline" if stats["deadline"] > seen[0] else "no-path" if stats["no-path"] > seen[1] else "cap"
 
 
 def _via_behind(came: dict, s: tuple[int, int, int], n: int) -> bool:
@@ -1446,6 +1489,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     it one walled-in decoupling capacitor leaves a supply net of thirty pads with no route at all."""
     search = search or Search()
     _check_limits(budget, max_tries)
+    deadline = None if search.seconds is None else time.monotonic() + search.seconds
     if rounds is None:
         rounds = max(60, 4 * len(nets))
     data = _rules_data(rules) if rules is not None else {}
@@ -1550,6 +1594,10 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     lanes = _lanes(board, box, spec, base)
     settled = None
     while it < rounds:
+        if deadline is not None and time.monotonic() > deadline:
+            if log is not None:
+                log(f"deadline: {search.seconds:g} s spent, {len(set(queue))} net(s) waiting")
+            break
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
             # goes back in the queue
@@ -1578,6 +1626,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         it += 1
         stats: Counter[str] = Counter(expanded=0)
         # the board with every route of this run but this net's: the map it routes on
+        clock = time.perf_counter()
         others = [r for n2, rs in routed.items() if n2 != net for r in rs]
         current = apply(board, [_edit(r, (policies or {}).get(r.net, base)) for r in others]) if others else board
         m = Map(current, box, spec)
@@ -1590,9 +1639,11 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             fixed = [_edit(r, policies.get(n, base)) for n, _ in reserved for r in routed[n]]
             hard = Map(apply(board, fixed) if fixed else board, box, spec)
             hard_key = reserved
+        clock = _stage(stats, "t-map", clock)
         filled = refill(current, {net})   # only this net's pours: its pieces and plane goals need no other
         layout = Layout(filled)
         pieces = _pieces(layout, True)
+        clock = _stage(stats, "t-refill", clock)
         nodes_of: dict[int, list[int]] = defaultdict(list)
         pad_of = {}
         for node, piece in enumerate(pieces[:len(current.pads)]):
@@ -1621,9 +1672,11 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                 log(f"{it:4d} {net:16s} skip: fewer than two terminal groups on allowed layers")
             continue
         guide = guides.get(net)
+        clock = time.perf_counter()
         need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region = _masks(
             m, hard, board, net, pol, allowed, base, guard=guard, guards=guards, lanes=lanes, thermal=thermal,
             guide=guide)
+        _stage(stats, "t-masks", clock)
         if guide is not None:
             stats["guided"] += 1
 
@@ -1718,8 +1771,11 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     # a trace wider than some trace of the net laid so far may end only where it is clear itself
                     if w > min([r.width for r in done] + [sw for *_, sw in own_widths], default=math.inf) + 1e-6:
                         gw = gw & fw
+                    clock = time.perf_counter()
                     cells = _search(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
-                                    budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats)
+                                    budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats,
+                                    deadline=deadline)
+                    _stage(stats, "t-negotiate" if negotiate else "t-search", clock)
                     if cells is not None and w > base.width + 1e-6 and not all(
                             space.segment_ok(Shape((m.xy(*c[1:]), pads_[c].at), w / 2), m.layers[c[0]], net)
                             for c, pads_ in ((cells[0], start_pads), (cells[-1], tree_pads)) if c in pads_):
@@ -1817,7 +1873,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         tries[net] += 1
         routed[net] = new_routes if ok else kept
         gone.discard(net)
-        detail = ", ".join(f"{k}={v}" for k, v in stats.items())
+        detail = ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items())
         if not ok:
             copper.pop(net, None)
             failed[state_key] += 1
@@ -1866,10 +1922,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     routes = [r for rs in routed.values() for r in rs]
     if trunks:
         routes = [t for t in (_trim(t, routes) for t in trunks) if t is not None] + routes
-        if left and search.escalate:   # the trunks may be in the way: without them, and the better of the two
+        rest = None if deadline is None else deadline - time.monotonic()
+        # the trunks may be in the way: without them, and the better of the two (in the time left)
+        if left and search.escalate and (rest is None or rest > 0):
             again = route(plain, nets, box, rules=rules, policy=policy, policies=None if auto else policies,
                           rounds=rounds, present=present, history=history, budget=budget, log=log,
-                          max_tries=max_tries, patience=patience, short_first=short_first, pairs=False, search=search)
+                          max_tries=max_tries, patience=patience, short_first=short_first, pairs=False,
+                          search=search if rest is None else dataclasses.replace(search, seconds=rest))
             if sum(weight[n] for n in again[1]) < sum(weight[n] for n in left):
                 return again
     if frozen:
@@ -2364,7 +2423,9 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     from .route_guard import guarded_route
 
     _check_limits(budget, max_tries)
+    clock = time.perf_counter()
     before = Snapshot(board, rules)
+    guard_s = time.perf_counter() - clock
     if width is None:
         spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
         fab_min = _fab_value(spec, "trace_mm", len(board.layers) > 2) if isinstance(spec, dict) else None
@@ -2385,11 +2446,15 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     policy = Policy(width=width)
     spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
     chains, work = _decoupling_chains(board, nets, rules, policy, spec if isinstance(spec, dict) else {})
+    clock = time.perf_counter()
     routes, left = route(work, nets, box, rules=rules, policy=policy, search=search, budget=budget,
                          max_tries=max_tries, log=log)
+    route_s, clock = time.perf_counter() - clock, time.perf_counter()
     edits = [_edit(r, policy, board) for r in routes] + chains
     after = Snapshot(apply(board, edits), rules) if edits else before
     plan = guarded_route(before, after, edits, box, nets, left, width)
+    if log is not None:
+        log(f"timing: route {route_s:.3f} s, guard {guard_s + time.perf_counter() - clock:.3f} s")
     if plan.rejected:
         # Never claim a connection made only by the rejected attempt.
         spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
@@ -2420,6 +2485,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-only", action="store_true", help="leave detours outside local windows open")
     parser.add_argument("--budget", type=int, default=400_000, help="A* expansions per pass (5x for negotiation)")
     parser.add_argument("--via-reach", type=float, default=Search.via_reach_mm, help="via preflight mm; 0 disables")
+    parser.add_argument("--seconds", type=float, help="wall-clock limit for the routing search (default none)")
     parser.add_argument("--verbose", action="store_true", help="log preflight and search stages to stderr")
     args = parser.parse_args(argv)
     try:
@@ -2428,7 +2494,7 @@ def main(argv: list[str] | None = None) -> int:
         search = Search(margin_mm=args.local_margin, local_budget=args.local_budget, escalate=not args.local_only,
                         unchanged_attempts=args.unchanged_attempts, via_reach_mm=args.via_reach,
                         priority_nets=tuple(args.priority_nets.split(",")) if args.priority_nets else (),
-                        power_first=args.power_first)
+                        power_first=args.power_first, seconds=args.seconds)
 
         def report(line: str) -> None:
             if args.verbose or " preflight " in line:
