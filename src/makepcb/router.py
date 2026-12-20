@@ -446,6 +446,20 @@ def pair_copper(board: Board) -> list[tuple[Shape, int | None, frozenset[str]]]:
     return out
 
 
+VIA_GAP = 8          # cells: no layer change within the last 8 cells of a path, two vias that close crowd their drills
+
+
+def moves(m: Map, policy: Policy) -> np.ndarray:
+    """The cost of each move (layer index, direction in DIRS): its length, longer across the layer's preferred
+    direction, times the layer's cost."""
+    cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
+    return np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
+        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
+                                0.5 if dj and di else
+                                float((di != 0) == (policy.layer_dir[L] == "h"))))
+        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+
+
 def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, int, int]], goal: np.ndarray,
           policy: Policy, allowed: list[int], penalty: np.ndarray | None = None,
           vpenalty: np.ndarray | None = None, budget: int = 4_000_000,
@@ -468,13 +482,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
         return None
     sample = gi[:: max(1, len(gi) // 64)][:, 1:].astype(float)
     r2 = math.sqrt(2) - 1
-    cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
-    # the length of each move on each layer: longer across the layer's preferred direction
-    move = np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
-        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
-                                0.5 if dj and di else
-                                float((di != 0) == (policy.layer_dir[L] == "h"))))
-        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+    move = moves(m, policy)
     turn_step = policy.turn_cost / m.res
 
     hcache: dict[tuple[int, int], float] = {}
@@ -544,7 +552,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             if ng < g.get(nxt, math.inf) - 1e-9:
                 g[nxt], came[nxt], heading[nxt] = ng, s, d
                 heapq.heappush(q, (ng + h(ii, jj), ng, nxt))
-        if vfree[i, j] and not _via_behind(came, s, 8):
+        if vfree[i, j] and not _via_behind(came, s, VIA_GAP):
             for L2 in allowed:
                 if L2 == L or not free[L2, i, j]:
                     continue
@@ -1319,6 +1327,103 @@ def _check_limits(budget: int, max_tries: int) -> None:
         raise ValueError("max_tries must be a positive integer")
 
 
+def _lanes(board: Board, box: tuple[float, float, float, float], spec: dict[str, Any],
+           base: Policy) -> list[tuple[str, int, tuple[int, int, int, int], np.ndarray]]:
+    """Policy.lane: the way out of each pin of a part of 4 pads or more, as (net, layer index, cell window, distance
+    to the lane there)."""
+    lanes: list[tuple[str, int, tuple[int, int, int, int], np.ndarray]] = []
+    if base.lane <= 0:
+        return lanes
+    m0 = Map(board, box, spec)
+    owners: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if not p.via and p.owner:
+            owners[p.owner].append(p)
+    for ps in owners.values():
+        if len(ps) < 4:
+            continue
+        cx, cy = sum(p.at[0] for p in ps) / len(ps), sum(p.at[1] for p in ps) / len(ps)
+        for p in ps:
+            if not p.net or p.layers is None or len(p.layers) != 1 or not (
+                    box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]):
+                continue
+            bx0, by0, bx1, by1 = p.shape.box
+            w, h = bx1 - bx0, by1 - by0
+            dx, dy = p.at[0] - cx, p.at[1] - cy
+            if abs(w - h) < 0.05:          # a square pad: out is away from the part's middle
+                along_x = abs(dx) >= abs(dy)
+            else:                          # a pin: out is along its length
+                along_x = w > h
+            ux, uy = ((1.0 if dx >= 0 else -1.0), 0.0) if along_x else (0.0, (1.0 if dy >= 0 else -1.0))
+            half, side = (w / 2, h / 2) if along_x else (h / 2, w / 2)
+            a0 = (p.at[0] + ux * half, p.at[1] + uy * half)
+            a1 = (a0[0] + ux * base.lane, a0[1] + uy * base.lane)
+            shape = Shape((a0, a1), min(side, 0.15))
+            L = next(iter(p.layers))
+            if L not in m0.li:
+                continue
+            win = m0._window(shape.box, 0.6)
+            if win[0] <= win[1] and win[2] <= win[3]:
+                lanes.append((p.net, m0.li[L], win, m0._dist(shape, *win)))
+    return lanes
+
+
+def _masks(m: Map, hard: Map, board: Board, net: str, pol: Policy, allowed: list[int], base: Policy, *,
+           guard: PairGuard | None = None, guards: dict | None = None, lanes: list = (), thermal: list = (),
+           guide: Any = None) -> tuple:
+    """The cells a trace of the net at pol's width may take (free) and its via (vfree), and what they are made of:
+    (need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region). `hard`: the map whose holes every via clears
+    and on which the pair guard is laid (route(): the board with only the priority routes); `guards` caches that
+    guard by width and via. `lanes`: _lanes(); `thermal`: thermal pads; `guide`: the net's route guide, whose
+    corridors are `region`."""
+    need = pol.width / 2 + m.space + MARGIN
+    fd = m.foreign(net)
+    if guard is not None:          # widths ride on the guard: the cell is a trace's centre; the pairs never move
+        guards = {} if guards is None else guards
+        key = (pol.width, pol.via_pad)
+        if key not in guards:
+            hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
+                                        guard.via + pol.via_pad / 2, guard.relax), hard.space)
+            guards[key] = (hard.blocked.copy(), dict(hard.vblocks))
+        m.blocked, m.vblocks = guards[key]
+        m.vblock = m.vblock_for(net)
+    mask = np.zeros_like(fd, dtype=bool)
+    for L in allowed:
+        mask[L] = True
+    if guard is not None:
+        mask &= ~m.blocked
+    vneed = pol.via_pad / 2 + m.space + MARGIN
+    # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
+    drill_gap = pol.via_drill / 2 + m.hole_hole + MARGIN
+    via_mask = (hard.holes >= drill_gap) & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
+    if guard is not None:
+        via_mask &= ~m.vblock
+    lane_pen = None
+    if lanes:
+        lane_pen = np.zeros(fd.shape, np.float32)
+        for n2, L2, (i0, i1, j0, j1), d in lanes:
+            if n2 != net:
+                via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+                np.maximum(lane_pen[L2, i0:i1 + 1, j0:j1 + 1], base.lane_cost * (d < pol.width / 2 + m.space),
+                           out=lane_pen[L2, i0:i1 + 1, j0:j1 + 1])
+    for t in thermal:                  # under a thermal pad every layer is its net's (PCB-THERMAL)
+        if t.net != net:
+            i0, i1, j0, j1 = m._window(t.shape.box, max(pol.width, pol.via_pad) / 2 + m.space + 0.05)
+            if i0 <= i1 and j0 <= j1:
+                d = m._dist(t.shape, i0, i1, j0, j1)
+                under = d < pol.width / 2 + m.space
+                mask[:, i0:i1 + 1, j0:j1 + 1] &= ~under
+                via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+    region = None
+    if guide is not None:
+        xs = np.round(m.x0 + m.res * np.arange(m.nx), 4)
+        ys = np.round(m.y0 + m.res * np.arange(m.ny), 4)
+        region = guide.mask(xs, ys, m.layers, mask, via_mask)
+    free = (fd >= need) & mask
+    vfree = np.all(fd >= vneed, axis=0) & (m.holes >= drill_gap) & via_mask
+    return need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region
+
+
 def route(board: Board, nets: list[str], box: tuple[float, float, float, float], *, rules: Path | None = None,
           policy: Policy | None = None, policies: dict[str, Policy] | None = None, rounds: int | None = None,
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
@@ -1442,39 +1547,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     hard_key: tuple = ()
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
     # the way out of each pin: pins of a fine-pitch row are fanned out together, no via of one in front of the next
-    lanes: list[tuple[str, int, tuple[int, int, int, int], np.ndarray]] = []
-    if base.lane > 0:
-        m0 = Map(board, box, spec)
-        owners: dict[str, list[Pad]] = defaultdict(list)
-        for p in board.pads:
-            if not p.via and p.owner:
-                owners[p.owner].append(p)
-        for ps in owners.values():
-            if len(ps) < 4:
-                continue
-            cx, cy = sum(p.at[0] for p in ps) / len(ps), sum(p.at[1] for p in ps) / len(ps)
-            for p in ps:
-                if not p.net or p.layers is None or len(p.layers) != 1 or not (
-                        box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]):
-                    continue
-                bx0, by0, bx1, by1 = p.shape.box
-                w, h = bx1 - bx0, by1 - by0
-                dx, dy = p.at[0] - cx, p.at[1] - cy
-                if abs(w - h) < 0.05:          # a square pad: out is away from the part's middle
-                    along_x = abs(dx) >= abs(dy)
-                else:                          # a pin: out is along its length
-                    along_x = w > h
-                ux, uy = ((1.0 if dx >= 0 else -1.0), 0.0) if along_x else (0.0, (1.0 if dy >= 0 else -1.0))
-                half, side = (w / 2, h / 2) if along_x else (h / 2, w / 2)
-                a0 = (p.at[0] + ux * half, p.at[1] + uy * half)
-                a1 = (a0[0] + ux * base.lane, a0[1] + uy * base.lane)
-                shape = Shape((a0, a1), min(side, 0.15))
-                L = next(iter(p.layers))
-                if L not in m0.li:
-                    continue
-                win = m0._window(shape.box, 0.6)
-                if win[0] <= win[1] and win[2] <= win[3]:
-                    lanes.append((p.net, m0.li[L], win, m0._dist(shape, *win)))
+    lanes = _lanes(board, box, spec, base)
     settled = None
     while it < rounds:
         if not queue:
@@ -1547,53 +1620,12 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             if log is not None:
                 log(f"{it:4d} {net:16s} skip: fewer than two terminal groups on allowed layers")
             continue
-        need = pol.width / 2 + m.space + MARGIN
-        fd = m.foreign(net)
-        if guard is not None:          # widths ride on the guard: the cell is a trace's centre; the pairs never move
-            key = (pol.width, pol.via_pad)
-            if key not in guards:
-                hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
-                                            guard.via + pol.via_pad / 2, guard.relax), hard.space)
-                guards[key] = (hard.blocked.copy(), dict(hard.vblocks))
-            m.blocked, m.vblocks = guards[key]
-            m.vblock = m.vblock_for(net)
-        mask = np.zeros_like(fd, dtype=bool)
-        for L in allowed:
-            mask[L] = True
-        if guard is not None:
-            mask &= ~m.blocked
-        vneed = pol.via_pad / 2 + m.space + MARGIN
-        # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
-        drill_gap = pol.via_drill / 2 + m.hole_hole + MARGIN
-        via_mask = (hard.holes >= drill_gap) & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
-        if guard is not None:
-            via_mask &= ~m.vblock
-        lane_pen = None
-        if lanes:
-            lane_pen = np.zeros(fd.shape, np.float32)
-            for n2, L2, (i0, i1, j0, j1), d in lanes:
-                if n2 != net:
-                    via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
-                    np.maximum(lane_pen[L2, i0:i1 + 1, j0:j1 + 1], base.lane_cost * (d < pol.width / 2 + m.space),
-                               out=lane_pen[L2, i0:i1 + 1, j0:j1 + 1])
-        if thermal:                    # under a thermal pad every layer is its net's (PCB-THERMAL)
-            for t in thermal:
-                if t.net != net:
-                    i0, i1, j0, j1 = m._window(t.shape.box, max(pol.width, pol.via_pad) / 2 + m.space + 0.05)
-                    if i0 <= i1 and j0 <= j1:
-                        d = m._dist(t.shape, i0, i1, j0, j1)
-                        under = d < pol.width / 2 + m.space
-                        mask[:, i0:i1 + 1, j0:j1 + 1] &= ~under
-                        via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
         guide = guides.get(net)
-        region = None
+        need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region = _masks(
+            m, hard, board, net, pol, allowed, base, guard=guard, guards=guards, lanes=lanes, thermal=thermal,
+            guide=guide)
         if guide is not None:
-            xs = np.round(m.x0 + m.res * np.arange(m.nx), 4)
-            ys = np.round(m.y0 + m.res * np.arange(m.ny), 4)
-            region = guide.mask(xs, ys, m.layers, mask, via_mask)
             stats["guided"] += 1
-        free = (fd >= need) & mask
-        vfree = np.all(fd >= vneed, axis=0) & (m.holes >= drill_gap) & via_mask
 
         def _free_for(w: float, negotiate: bool) -> np.ndarray:
             """Cells free for a narrower trace of the net (the via rules stay those of the net's via)."""

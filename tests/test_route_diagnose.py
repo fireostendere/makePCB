@@ -135,3 +135,18 @@ def test_diagnosis_agrees_with_what_the_router_leaves_open(tmp_path: Path) -> No
     (f,) = d.findings
     assert f.reason in REASONS and f.reason == "enclosed_by_net"
     assert [t.ref for t in f.terminals] == ["R5.1"] and d.conflicts() == {("SIG", f.group): {"W"}}
+
+
+def test_diagnosis_sees_the_route_guides_the_router_obeys(tmp_path: Path) -> None:
+    """router._masks is shared: a corridor that never reaches the second pad closes it in for diagnosis too."""
+    import json
+    pcb = Pcb()
+    pcb.comp("J1", "Chip", (4, 8), {1: "A", 2: "SIG"}, silk=None)
+    pcb.comp("J2", "Chip", (16, 8), {1: "SIG", 2: "B"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    rules = tmp_path / "guides.json"
+    rules.write_text(json.dumps({"route_guides": {"SIG": {"corridors": [{"layer": "Top", "box": [4, 6, 9, 10]}]}}}))
+    assert {f.reason for f in diagnose(board, BOX, ["SIG"], policy=POL).findings} == {"routable"}
+    assert route(board, ["SIG"], BOX, policy=POL, rules=rules)[1] == ["SIG"]
+    reasons = [f.reason for f in diagnose(board, BOX, ["SIG"], policy=POL, rules=rules).findings]
+    assert "routable" not in reasons and "no_escape" in reasons
