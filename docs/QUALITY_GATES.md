@@ -9,7 +9,8 @@ limit). Code: `src/makepcb/`. Every limit is a constant at the top of
 ```bash
 makepcb <file.dchxml|file.dipxml> [--native <folder>] [--rules <file.json>]
         [--schematic <file.dchxml>] [--preserve-drawing <original.dchxml>]
-        [--pin-contract <pins.json>] [--refill] [--json] [--offline]
+        [--pin-contract <pins.json>] [--presentation-of <original.dchxml>]
+        [--refill] [--json] [--offline]
 ```
 
 For [firmware pin contracts](PIN_CONTRACT.md), `--pin-contract` adds FW-PINS
@@ -130,6 +131,27 @@ and new baseline; no wildcard or per-object waiver is implemented.
 
 Format references: [DipTrace Component Editor XML §14](https://diptrace.com/support/tutorials/xml_specs_CompEdit_html/)
 and [Schematic Capture XML §§5, 14–18](https://diptrace.com/support/tutorials/xml_specs_Schematic_html/).
+
+### Check a presentation-only edit
+
+```sh
+makepcb edited.dchxml --presentation-of original.dchxml --offline --json
+```
+
+Run on the edited file as the CAD saved and re-exported it, never on a file written by a
+script. Two gates (`presentation.py`):
+
+- SCH-PRESENTATION (blocking): the same circuit as the original (identity.py: every pin on
+  its net), every symbol with its own drawing, the same hierarchy records, net classes and
+  differential pairs, and every connection drawn as a wire still drawn as one. Part positions
+  and rotations, wire routes, frames, texts and group boxes may change. Flat designs only.
+  The command line lists no net whose wires may become ports or labels: `check_presentation`'s
+  `form_may_change` is for a caller in Python.
+- SCH-PRESENTATION-REVIEW (remark, `blocks=False`): the frames and descriptions of the edited
+  file listed for a human, with remarks on a frame with no part or no title, a part in two groups that do not nest,
+  and a description over a part or wire.
+  How a page reads is not machine-provable: a human reviews the reopened file at page fit and
+  detail zoom; an empty list is not proof.
 
 ### Linked sheets and buses: drawing delta, not electrical acceptance
 

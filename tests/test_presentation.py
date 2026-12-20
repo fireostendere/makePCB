@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -117,3 +118,21 @@ def test_reads_the_saved_files_not_the_object_in_memory(tmp_path: Path) -> None:
     assert result.status == "FAIL" and ("R9", "added in candidate") in messages(result)
     root = ET.fromstring(edited.read_bytes())
     assert root.find("Schematic/Components/Part[RefDes='R9']") is not None
+
+
+def test_the_cli_runs_both_presentation_gates_on_the_saved_file(tmp_path: Path, capsys) -> None:
+    from makepcb.run import main
+
+    (tmp_path / "original.dchxml").write_bytes(complete_schematic().xml())
+    edited = tmp_path / "edited.dchxml"
+    edited.write_bytes(complete_schematic(r2_at=(21, 0)).xml())
+    args = [str(edited), "--presentation-of", str(tmp_path / "original.dchxml"), "--json", "--offline"]
+    assert main(args) == 0
+    gates = {g["id"]: g for g in json.loads(capsys.readouterr().out)["gates"]}
+    assert gates["SCH-PRESENTATION"]["status"] == "PASS" and not gates["SCH-PRESENTATION-REVIEW"]["blocks"]
+    swapped = base_schematic()
+    swapped.part("C1", "TwoPin", (10, -15), ["+5V", "MID"], value="100n")
+    edited.write_bytes(swapped.xml())
+    assert main(args) == 1
+    gates = {g["id"]: g for g in json.loads(capsys.readouterr().out)["gates"]}
+    assert gates["SCH-PRESENTATION"]["status"] == "FAIL"
