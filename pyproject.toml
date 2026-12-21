@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "makepcb"
-version = "0.2.0"
+version = "0.3.0"
 description = "Quality gates for schematics and boards: what can stop the circuit fails, drawing defects are remarks"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,6 +27,7 @@ makepcb-memory = "makepcb.memory:main"
 makepcb-mcp = "makepcb.mcp_server:main"
 makepcb-live = "makepcb.live:main"
 makepcb-spice = "makepcb.spice.cli:main"
+makepcb-easyeda-apply = "makepcb.easyeda_apply:main"
 
 [project.optional-dependencies]
 mcp = [

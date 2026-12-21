@@ -22,7 +22,7 @@ from pathlib import Path
 
 from importlib.metadata import entry_points
 
-from . import altium, easyeda, interchange, kicad
+from . import altium, easyeda, easyeda_pro, interchange, kicad
 from .drawing import preserve
 from .pin_contract import check_pins
 from .xml_load import diptrace_export, parse_xml, read_bytes
@@ -43,7 +43,7 @@ def _design_bytes(path: Path) -> bytes:
 def run_gates(
     path: Path, *, native: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, adapter: str = "auto", refill: bool = False,
-    preserve_drawing: Path | None = None, pin_contract: Path | None = None,
+    preserve_drawing: Path | None = None, pin_contract: Path | None = None, document: str | None = None,
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
     ``schematic`` is the board's own schematic for PCB-NETLIST, or a reference schematic
@@ -90,8 +90,22 @@ def run_gates(
         if any(options.values()):
             raise ValueError("single-sheet Altium review does not accept sidecars")
         return altium.sheet(path)
+    if adapter == "auto" and easyeda_pro.is_project(path):  # read here; --adapter board-import still goes through KiCad
+        path, document = easyeda_pro._named(path, document)
+        if native:
+            raise ValueError("an EasyEDA Pro project has no DipTrace native evidence")
+        # one file holds the sheets and the boards: the board is checked against its own sheets
+        project = easyeda_pro.load(path)
+        sheets = easyeda_pro.read_schematic(path, name=document) if project.sheets else None
+        results = run_schematic_gates(sheets, None, rules) if sheets is not None else []
+        if project.boards:
+            board = easyeda_pro.read_board(path, name=document)
+            results += run_board_gates(board, None, rules, schematic or sheets, refill)
+        if not results:
+            raise ValueError("the project holds no sheet and no board")
+        return results
     board_import = adapter == "board-import" or (adapter == "auto" and ext in
-                   (".pcbdoc", ".epro", ".brd", ".cspcbdoc", ".cmpcbdoc"))
+                   (".pcbdoc", ".brd", ".cspcbdoc", ".cmpcbdoc"))
     if board_import or (adapter == "auto" and ext in (".kicad_sch", ".kicad_pcb")):
         if native or ((rules or schematic) and ext == ".kicad_sch"):
             raise ValueError("KiCad boards support routing rules and a reference schematic")
@@ -159,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refill", action="store_true",
                         help="judge freshly poured copper, not the fill saved in the file "
                         "(computed anyway for a DipTrace board whose saved fill is missing or stale)")
+    parser.add_argument("--document", help="the board to check when an EasyEDA Pro project holds several "
+                                           "(the same as project.eprj#NAME)")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--offline", action="store_true",
                         help="let NOT_RUN gates pass; the result is then not an acceptance")
@@ -166,7 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         results = run_gates(args.file, native=args.native, rules=args.rules,
                             schematic=args.schematic, adapter=args.adapter, refill=args.refill,
-                            preserve_drawing=args.preserve_drawing, pin_contract=args.pin_contract)
+                            preserve_drawing=args.preserve_drawing, pin_contract=args.pin_contract,
+                            document=args.document)
     except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2

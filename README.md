@@ -191,18 +191,33 @@ uv run --frozen --all-extras makepcb-mcp
 | Input | Checks | Requirements |
 |---|---|---|
 | DipTrace schematic or board XML | Existing schematic or board gates, rules and native evidence | Python |
+| EasyEDA Pro project: `.epro` archive, `.eprj` database or `.epro2` archive | The same schematic and board gates, read here: the board is compared with the sheets of the same file. Cleanup, the router and `makepcb-spice` take such a file too | Python |
 | KiCad `.kicad_sch` or `.kicad_pcb` | KiCad error-level ERC or DRC on the project | `kicad-cli` on PATH, tested with 9.0.2 |
-| Altium Designer `.PcbDoc`, EasyEDA Standard board JSON, EasyEDA Pro board archive | Import into a temporary KiCad project and run DRC on converted geometry | KiCad CLI and Python with matching `pcbnew` bindings |
+| Altium Designer `.PcbDoc`, EasyEDA Standard board JSON, an EasyEDA Pro archive with `--adapter board-import` | Import into a temporary KiCad project and run DRC on converted geometry | KiCad CLI and Python with matching `pcbnew` bindings |
 | Altium binary `.SchDoc`, EasyEDA Standard schematic and multi-sheet JSON | Missing and duplicate references. Altium multi-part sections are distinguished by section number | Python, plus `makepcb[altium]` for `.SchDoc` |
 | KiCad XML netlist, Protel/Altium text netlist, PADS ASCII netlist | Duplicate references, unknown components, conflicting pin assignments, optional reference connectivity comparison | Python |
 | Other CAD drivers and remote MCP tools | The same connectivity checks on inline JSON, or custom gates via an installed Python adapter | Python |
 
 ```sh
+makepcb project.eprj --json                      # sheets and board of an EasyEDA Pro project
+makepcb "project.eprj#PCB2" --json               # one board of a project that holds several
+makepcb-cleanup "project.eprj#PCB2" --out plan.json
+makepcb-easyeda-apply "project.eprj#PCB2" plan.json --out edited.eprj
 makepcb controller.kicad_pcb --json
 makepcb controller.PcbDoc --json
 makepcb --adapter board-import easyeda-pro-project.zip --json
 makepcb board.net --schematic reference.xml --offline --json
 ```
+
+An EasyEDA Pro project is read as saved: the `.epro` export, the editor's own `.eprj` file and the `.epro2` archive
+of editor 3 (read only: export `.epro` to write a proposal). Nets of the
+sheets are worked out from where pins and wires lie. `makepcb-easyeda-apply` writes a proposal into a copy, reads
+the copy back and keeps it only if it holds exactly the proposed board; the source is never written. Open the copy
+in EasyEDA Pro, rebuild the copper pours and run its DRC: makePCB does not run EasyEDA. Read from the board besides
+parts, tracks, vias and pours: copper fills, regions that prohibit routing (as keep-outs) and declared differential
+pairs. Not read: the poured copper saved in the file (it is computed here), cut-outs inside the outline, net classes,
+blind and buried via spans, hierarchy blocks, buses and no-connect marks; in an `.epro2` also routed arcs and regions. `SCH-WIRE-FORM` reads DipTrace's records and is
+`NOT_RUN` on such a schematic.
 
 Run these commands inside the installed environment, or prefix each with `uv run`. Keep KiCad project settings and hierarchical sheets alongside native input files. For board imports set `MAKEPCB_KICAD_PYTHON` to the absolute path to KiCad's Python executable if its bindings are outside the active Python or the system Python on Linux. Additional PCB formats depend on the importers in that KiCad installation. Use `--adapter board-import` to select the importer explicitly.
 

@@ -32,7 +32,7 @@ from .geom import (
     transform,
 )
 from .model import Finding, GateResult, not_run
-from .schematic_reader import read_schematic, hierarchy_nets
+from .schematic_reader import Schematic, read_schematic, hierarchy_nets
 from .text import GROUND_NAME, SUPPLY_NAME
 
 # PCB-UNROUTED
@@ -1831,7 +1831,7 @@ def _swap_unpolarized(sch_nets: dict[str, set[tuple[str, str]]],
     return swapped
 
 
-def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> GateResult:
+def netlist(board: Board, schematic: Path | Schematic | None, rules: Path | None = None) -> GateResult:
     """The board against its schematic: parts, values, and which pads are joined.
 
     Nets are compared by the pads they join, never by name: a renamed net is the same
@@ -1841,7 +1841,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
                       "connections")
     if schematic is None:
         return not_run(gate.id, gate.title, "no schematic given (--schematic)")
-    sch = read_schematic(schematic)
+    sch = schematic if isinstance(schematic, Schematic) else read_schematic(schematic)
     drawn_only = {str(name) for name in _rules_data(rules).get("no_footprint") or []}
     sch_values: dict[str, str] = {}
     sch_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -4046,7 +4046,7 @@ def pair_fanout(layout: Layout) -> GateResult:
 
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
-    schematic: Path | None = None, refill: bool = False,
+    schematic: Path | Schematic | None = None, refill: bool = False,
 ) -> list[GateResult]:
     """`refill`: judge the copper of every pour computed here (pour_fill.py), not the fill saved
     in the file. It is computed anyway when a poured pour has no fill in the file or the fill is
