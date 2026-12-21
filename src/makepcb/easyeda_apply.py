@@ -13,16 +13,21 @@ import argparse
 import base64
 import gzip
 import hashlib
+import itertools
 import json
 import math
+import os
+import secrets
 import shutil
 import sqlite3
 import sys
+import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import easyeda_pro
+from . import easyeda_history, easyeda_pro
 from .cleanup import apply
 from .easyeda_pro import MIL, copper_layers
 from .placement import _turn
@@ -30,60 +35,110 @@ from .placement import _turn
 TOLERANCE = 2e-3  # mm: a saved coordinate against one that went through the board model
 
 
-def _document(path: Path, name: str | None) -> tuple[str, str, bool]:
-    """(key, text, packed) of the board document."""
-    project = easyeda_pro.load(path)
-    key = easyeda_pro._board_key(project, name)
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            return key, archive.read(f"PCB/{key}.epcb").decode("utf-8"), False
-    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
-    try:
-        text = db.execute("select dataStr from documents where uuid = ?", (key,)).fetchone()[0]
-    finally:
-        db.close()
-    packed = text.startswith("base64")
-    return key, gzip.decompress(base64.b64decode(text[6:])).decode("utf-8") if packed else text, packed
+def _member(archive: zipfile.ZipFile, key: str) -> str:
+    """The archive's file that holds the board: the stream of an .epro2, the board's own file of an .epro."""
+    stream = sorted(n for n in archive.namelist() if n.endswith(".epru"))
+    return stream[0] if stream else f"PCB/{key}.epcb"
 
 
-def _save(source: Path, destination: Path, key: str, text: str, packed: bool) -> None:
+def _save(source: Path, destination: Path, project: easyeda_pro.Project, key: str, edits: list[dict[str, Any]]) -> None:
+    streamed = key in project.records
     if zipfile.is_zipfile(source):
         with zipfile.ZipFile(source) as old, zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as new:
+            member = _member(old, key)
+            text = old.read(member).decode("utf-8")
+            text = text.rstrip("\n") + "\n" + records(project, key, edits) if streamed else rewrite(text, edits)
             for item in old.infolist():
-                new.writestr(item, text.encode("utf-8") if item.filename == f"PCB/{key}.epcb" else old.read(item.filename))
+                new.writestr(item, text.encode("utf-8") if item.filename == member else old.read(item.filename))
         return
     shutil.copyfile(source, destination)
     db = sqlite3.connect(destination)
     try:
-        data = "base64" + base64.b64encode(gzip.compress(text.encode("utf-8"))).decode("ascii") if packed else text
-        db.execute("update documents set dataStr = ? where uuid = ?", (data, key))
+        if streamed:  # one more save after the last one, as the editor adds its own; nothing saved before is touched
+            easyeda_history.append(db, records(project, key, edits), secrets.token_hex(16), secrets.token_bytes(16))
+        else:
+            text = db.execute("select dataStr from documents where uuid = ?", (key,)).fetchone()[0]
+            packed = text.startswith("base64")
+            if packed:
+                text = gzip.decompress(base64.b64decode(text[6:])).decode("utf-8")
+            text = rewrite(text, edits)
+            if packed:
+                text = "base64" + base64.b64encode(gzip.compress(text.encode("utf-8"))).decode("ascii")
+            db.execute("update documents set dataStr = ? where uuid = ?", (text, key))
         db.commit()
     finally:
         db.close()
 
 
+def records(project: easyeda_pro.Project, key: str, edits: list[dict[str, Any]]) -> str:
+    """The edits as records to put after a stream: what is removed, what is new, and the parts that moved."""
+    head, before = project.records[key]
+    rows = project.boards[key]
+    gone, added, moved = _change(rows, edits, lambda: secrets.token_hex(8))
+    now = int(time.time() * 1000)
+    ticket = project.ticket
+    body: list[str] = []
+
+    def put(kind: str, ident: str, fields: dict[str, Any] | None) -> None:
+        nonlocal ticket
+        ticket += 1
+        start = json.dumps({"type": kind, "ticket": ticket, "id": ident}, ensure_ascii=False, separators=(",", ":"))
+        body.append(f"{start}||" + ("" if fields is None else json.dumps(fields, ensure_ascii=False, separators=(",", ":"))) + "|")
+
+    for i in sorted(gone):
+        put(rows[i][0], rows[i][1], None)
+    common = {"partitionId": "", "groupId": 0}
+    for row in added:
+        if row[0] == "LINE":
+            put("LINE", row[1], {**common, "netName": row[3], "layerId": row[4], "startX": row[5], "startY": row[6],
+                                 "endX": row[7], "endY": row[8], "width": row[9], "locked": False, "zIndex": -1})
+        else:
+            put("VIA", row[1], {**common, "netName": row[3], "ruleName": "", "centerX": row[5], "centerY": row[6],
+                                "holeDiameter": row[7], "viaDiameter": row[8], "viaType": "NORMAL", "topSolderExpansion": None,
+                                "bottomSolderExpansion": None, "locked": False, "zIndex": -1, "unusedInnerLayers": []})
+    for i in sorted(moved):
+        row = rows[i]
+        x, y, angle = (row[4], row[5], row[6]) if row[0] == "COMPONENT" else (row[5], row[6], row[17])
+        put(row[0], row[1], {**before[(row[0], str(row[1]))][1], "x": x, "y": y, "angle": angle})
+    opening = json.dumps({"type": "DOCHEAD", "ticket": ticket + 1}, separators=(",", ":"))
+    head = {**head, "client": secrets.token_hex(8), "updateTime": now, "version": str(now)}
+    edit = {"type": "EDIT_HEAD"}
+    return "\n".join([f"{json.dumps(edit, separators=(',', ':'))}||" + json.dumps(
+        {**{"uuid": "", "username": "", "nickname": ""}, **{k: v for k, v in (head.get("user") or {}).items() if k != "avatar"},
+         "updateTime": now}, ensure_ascii=False, separators=(",", ":")) + "|",
+        f"{opening}||{json.dumps(head, ensure_ascii=False, separators=(',', ':'))}|", *body]) + "\n"
+
+
 def rewrite(text: str, edits: list[dict[str, Any]]) -> str:
     """The board document with the edits made, row by row; rows no edit names are kept byte for byte."""
-    lines = text.splitlines()
+    lines = text.removesuffix("\n").split("\n")
     rows: list[Any] = []
-    start = 0
+    start = 0  # the board itself is the last document of the file
     for i, line in enumerate(lines):
         row = json.loads(line) if line.strip().startswith("[") else None
         rows.append(row)
         if row and row[0] == "DOCTYPE":
-            start = i  # the board itself is the last document of the file
-    live = [i for i in range(start, len(lines)) if rows[i]]
+            start = i
+    last = max((int(str(row[1])[1:]) for row in rows[start:] if row and isinstance(row[1], str)
+                and row[1].startswith("e") and row[1][1:].isdigit()), default=0)
+    ids = itertools.count(last + 1)
+    gone, added, moved = _change(rows, edits, lambda: f"e{next(ids)}", start)
+    for i in moved:
+        lines[i] = json.dumps(rows[i], ensure_ascii=False, separators=(",", ":"))
+    kept = [line for i, line in enumerate(lines) if i not in gone]
+    kept += [json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in added]
+    return "\n".join(kept) + ("\n" if text.endswith("\n") else "")
+
+
+def _change(rows: list[Any], edits: list[dict[str, Any]], new_id: Callable[[], str],
+            start: int = 0) -> tuple[set[int], list[list[Any]], set[int]]:
+    """Make the edits on a board's rows from `start` on: (rows removed, rows to add, rows changed in place)."""
+    live = [i for i in range(start, len(rows)) if rows[i]]
     index, names = copper_layers([rows[i] for i in live if rows[i][0] == "LAYER"])
     layer_id = {names[place]: layer for layer, place in index.items()}
-    last = max((int(str(rows[i][1])[1:]) for i in live if isinstance(rows[i][1], str) and str(rows[i][1])[1:].isdigit()
-                and str(rows[i][1]).startswith("e")), default=0)
     gone: set[int] = set()
     added: list[list[Any]] = []
-
-    def new_id() -> str:
-        nonlocal last
-        last += 1
-        return f"e{last}"
+    moved: set[int] = set()
 
     def mil(v: float) -> float:
         return round(v / MIL, 4)
@@ -119,6 +174,7 @@ def rewrite(text: str, edits: list[dict[str, Any]]) -> str:
             if hit is None:
                 raise ValueError(f"move of {edit['ref']}: no such part in the project")
             part = rows[hit][3]
+            under = any(rows[i][0] == "COMPONENT" and rows[i][1] == part and rows[i][3] == easyeda_pro.BOTTOM for i in live)
             about, deg, dx, dy = tuple(edit["about"]), edit.get("rotate", 0.0), edit["dx"], edit["dy"]
             for i in live:
                 row = rows[i]
@@ -128,9 +184,11 @@ def rewrite(text: str, edits: list[dict[str, Any]]) -> str:
                 elif row[0] == "ATTR" and row[3] == part and row[5] is not None and row[6] is not None:
                     x, y = _turn((row[5] * MIL, row[6] * MIL), about, deg, dx, dy)
                     row[5], row[6] = mil(x), mil(y)
+                    if len(row) > 17:  # a mark under the board is mirrored: it turns the other way
+                        row[17] = (row[17] or 0) + (-deg if under else deg)
                 else:
                     continue
-                lines[i] = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                moved.add(i)
         elif op == "add":
             points, layers = edit["points"], edit["layers"]
             layers = [names[x] if isinstance(x, int) else x for x in layers]
@@ -156,9 +214,7 @@ def rewrite(text: str, edits: list[dict[str, Any]]) -> str:
                 lay(edit["net"], edit["layer"], a, b, edit["width"])
         else:
             raise ValueError(f"unknown edit {op!r}")
-    kept = [line for i, line in enumerate(lines) if i not in gone]
-    kept += [json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in added if row]
-    return "\n".join(kept) + ("\n" if text.endswith("\n") else "")
+    return gone, [row for row in added if row], moved
 
 
 def _copper(board: Any) -> tuple[list[Any], list[Any], list[Any]]:
@@ -170,33 +226,33 @@ def _copper(board: Any) -> tuple[list[Any], list[Any], list[Any]]:
 
 def write_edits(source: Path, edits: list[dict[str, Any]], destination: Path) -> None:
     """`source` may name one board as project.eprj#PCB1. Raises ValueError and leaves no file when the copy read
-    back is not the board the edits describe."""
+    back is not the board the edits describe; a file that stood at `destination` is then still the old one."""
     real, name = easyeda_pro._named(source, None)
-    if real.suffix.lower() == ".epro2":
-        raise ValueError("an .epro2 archive is read, not written: export the project from EasyEDA Pro as .epro")
-    if destination.resolve() == real.resolve():
+    if destination.resolve() == real.resolve() or destination.exists() and destination.samefile(real):
         raise ValueError("the source project is never written: give another --out")
     before = hashlib.sha256(real.read_bytes()).hexdigest()
-    key, text, packed = _document(real, name)
-    _save(real, destination, key, rewrite(text, edits), packed)
+    project = easyeda_pro.load(real)
+    key = easyeda_pro._board_key(project, name)
+    draft = destination.with_name(f".{secrets.token_hex(6)}{destination.suffix}")
     try:
+        _save(real, draft, project, key, edits)
         if hashlib.sha256(real.read_bytes()).hexdigest() != before:
             raise ValueError("the source project changed while it was read")
         wanted = _copper(apply(easyeda_pro.read_board(source), edits))
-        found = _copper(easyeda_pro.read_board(destination, name=name))
+        found = _copper(easyeda_pro.read_board(draft, name=name))
         for what, a, b in zip(("tracks", "vias", "pads"), wanted, found):
             if a != b:
                 odd = [x for x in a if x not in b][:3] + [x for x in b if x not in a][:3]
                 raise ValueError(f"the written project's {what} are not the proposal's: {odd}")
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+        os.replace(draft, destination)
+    finally:
+        draft.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb-easyeda-apply", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("project", type=Path, help="EasyEDA Pro .epro or .eprj; project.eprj#BOARD names one board")
+    parser.add_argument("project", type=Path, help="EasyEDA Pro .epro, .epro2, .eprj or .eprj2; project.eprj#BOARD names one board")
     parser.add_argument("plan", type=Path, help="a makepcb.edits.v1 proposal made from this very project")
     parser.add_argument("--out", type=Path, required=True, help="the copy to write; never the project itself")
     args = parser.parse_args(argv)

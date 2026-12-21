@@ -1843,6 +1843,7 @@ def netlist(board: Board, schematic: Path | Schematic | None, rules: Path | None
         return not_run(gate.id, gate.title, "no schematic given (--schematic)")
     sch = schematic if isinstance(schematic, Schematic) else read_schematic(schematic)
     drawn_only = {str(name) for name in _rules_data(rules).get("no_footprint") or []}
+    drawn_only |= set(sch.stats.get("not_for_board", ()))  # the project itself keeps these off the board
     sch_values: dict[str, str] = {}
     sch_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
     root, _open = hierarchy_nets(sch)
