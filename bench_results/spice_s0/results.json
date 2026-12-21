@@ -1,0 +1,150 @@
+{
+ "schema": "makepcb.spice-s0-results.v0",
+ "bspice": {
+  "sha256": "ca45985c0025058b4970e3ecb6cd5e99084476c48145c84aae87bebb5d49c017",
+  "version": "bspice 1.2.0 (engine: linked)"
+ },
+ "inputs_sha256": {
+  "divider.bsc": "c9558fc47b4969f0a97398f38ad4c250d1486ba24c2f089db02adcb1061b50a9",
+  "divider.verify.json": "72cb9935579c966aa880cf2df70209c56205d3a1e3f1581368036a9ea9373ba3",
+  "divider_r2_2k.bsc": "64d8a37e87238a3d18f4a759bdf842ab526d80b4ffde9a7e525b0ec8ac069a2e",
+  "divider_r2_2k.verify.json": "72cb9935579c966aa880cf2df70209c56205d3a1e3f1581368036a9ea9373ba3",
+  "rc.bsc": "6266ecb5043090782c65fab34c0f1275d0369603aab881b466965d8db6b486c4",
+  "rc.verify.json": "3714eec4f6078c2d2afd7765f528f5e48eb028c8f093dab3a71cfef89081ff33",
+  "scenarios.json": "fcf6c550accfbb1ae75d30b8bd1920fef85674758311d5c4df2f46866aec9f8f"
+ },
+ "inputs_unchanged": true,
+ "check_counts": {
+  "FAIL": 1,
+  "ERROR": 0,
+  "NOT_RUN": 0,
+  "PASS": 8
+ },
+ "scenarios": [
+  {
+   "scenario": "divider.nominal",
+   "verdict": "PASS",
+   "reasons": [],
+   "expected": "PASS"
+  },
+  {
+   "scenario": "divider.r2_2k",
+   "verdict": "FAIL",
+   "reasons": [
+    "band:V(MID)@dc: FAIL outside_band"
+   ],
+   "expected": "FAIL"
+  },
+  {
+   "scenario": "rc.step10u",
+   "verdict": "PASS",
+   "reasons": [],
+   "expected": "PASS"
+  },
+  {
+   "scenario": "rc.step5u",
+   "verdict": "PASS",
+   "reasons": [],
+   "expected": "PASS"
+  }
+ ],
+ "rows": [
+  {
+   "scenario": "divider.nominal",
+   "check": "band:V(MID)@dc",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "measured": 2.5,
+   "unit": "V",
+   "min": 2.499,
+   "max": 2.501,
+   "comparator": "analytical"
+  },
+  {
+   "scenario": "divider.nominal",
+   "check": "compare.ngspice:V(MID)",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "comparator": "ngspice"
+  },
+  {
+   "scenario": "divider.r2_2k",
+   "check": "band:V(MID)@dc",
+   "execution": "executed",
+   "verdict": "FAIL",
+   "reason": "outside_band",
+   "measured": 3.3333333333333335,
+   "unit": "V",
+   "min": 2.499,
+   "max": 2.501,
+   "comparator": "analytical"
+  },
+  {
+   "scenario": "divider.r2_2k",
+   "check": "compare.ngspice:V(MID)",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "comparator": "ngspice"
+  },
+  {
+   "scenario": "rc.step10u",
+   "check": "band:V(OUT)@0.0009",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "measured": 0.0,
+   "unit": "V",
+   "min": -0.001,
+   "max": 0.001,
+   "comparator": "analytical"
+  },
+  {
+   "scenario": "rc.step10u",
+   "check": "band:V(OUT)@0.002",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "measured": 0.6319377384280339,
+   "unit": "V",
+   "min": 0.6271,
+   "max": 0.6371,
+   "comparator": "analytical"
+  },
+  {
+   "scenario": "rc.step10u",
+   "check": "compare.ngspice:V(OUT)",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "comparator": "ngspice"
+  },
+  {
+   "scenario": "rc.step5u",
+   "check": "band:V(OUT)@0.0009",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "measured": 0.0,
+   "unit": "V",
+   "min": -0.001,
+   "max": 0.001,
+   "comparator": "analytical"
+  },
+  {
+   "scenario": "rc.step5u",
+   "check": "band:V(OUT)@0.002",
+   "execution": "executed",
+   "verdict": "PASS",
+   "reason": "",
+   "measured": 0.6319369620935826,
+   "unit": "V",
+   "min": 0.6271,
+   "max": 0.6371,
+   "comparator": "analytical"
+  }
+ ],
+ "ok": true
+}

@@ -1,0 +1,3 @@
+verify divider_r2_2k.bsc
+Simulated on 1 thread (1 circuits in 0.0 s)
+wrote divider.r2_2k.compare.json

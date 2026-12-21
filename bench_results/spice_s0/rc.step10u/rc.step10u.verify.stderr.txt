@@ -1,0 +1,3 @@
+verify rc.bsc
+Simulated on 1 thread (1 circuits in 0.0 s)
+wrote rc.step10u.compare.json

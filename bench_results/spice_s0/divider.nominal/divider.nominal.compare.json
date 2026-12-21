@@ -1,0 +1,78 @@
+{
+  "results": [
+    {
+      "analyses": [
+        {
+          "kind": "op",
+          "label": "op",
+          "ng_ms": 3.762078,
+          "ng_points": 1,
+          "ours_ms": 0.02116,
+          "ours_points": 1,
+          "pass": true,
+          "signals": [
+            {
+              "at": 0.0,
+              "detail": "ours 2.5000 V vs ngspice 2.5000 V (|err| 0 V, rel 0.00e0); tolerance 1.0000 uV or 1e-6 relative",
+              "max_abs": 0.0,
+              "name": "V(MID)",
+              "ours_at": 2.5,
+              "pass": true,
+              "ref_at": 2.5,
+              "rms": 0.0,
+              "secondary": 0.0,
+              "tol": 2.4999999999999998e-6,
+              "unit": "V"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        "res",
+        "vdc"
+      ],
+      "file": "divider.bsc",
+      "name": "makePCB S0 divider, 5 V over 1k + 1k",
+      "netlist": "* makePCB S0 divider, 5 V over 1k + 1k\n* exported by bs-engine for ngspice\nV1 VIN 0 DC 5e0\nR1 VIN MID 1e3\nR2 MID 0 1e3\n",
+      "note": "Divider DC, explicit ngspice comparison",
+      "pass": true
+    }
+  ],
+  "summary": {
+    "analyses": 1,
+    "analyses_pass": 1,
+    "by_device": [
+      {
+        "ac_max_db": 0.0,
+        "ac_max_deg": 0.0,
+        "analyses": 1,
+        "analyses_pass": 1,
+        "circuits": 1,
+        "circuits_pass": 1,
+        "class": "exact",
+        "dc_max_v": 0.0,
+        "device": "res",
+        "op_max_v": 0.0,
+        "tran_max_frac": 0.0
+      },
+      {
+        "ac_max_db": 0.0,
+        "ac_max_deg": 0.0,
+        "analyses": 1,
+        "analyses_pass": 1,
+        "circuits": 1,
+        "circuits_pass": 1,
+        "class": "exact",
+        "dc_max_v": 0.0,
+        "device": "vdc",
+        "op_max_v": 0.0,
+        "tran_max_frac": 0.0
+      }
+    ],
+    "circuits": 1,
+    "circuits_pass": 1,
+    "signals": 1,
+    "signals_pass": 1
+  },
+  "threads": 1
+}

@@ -1,0 +1,1 @@
+{"argv": ["bspice", "tran", "rc.bsc", "--stop", "5m", "--max-step", "10u", "--out", "rc.step10u.tran.json"], "returncode": 0, "failure": "", "seconds": 0.002}

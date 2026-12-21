@@ -1,0 +1,1 @@
+{"argv": ["bspice", "verify", "divider_r2_2k.bsc", "--json", "divider.r2_2k.compare.json"], "returncode": 0, "failure": "", "seconds": 0.004}

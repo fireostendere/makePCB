@@ -65,6 +65,9 @@ def fake(mode: str = "good"):
         result = {"file": args[1], "analyses": [{"kind": kind, "signals": [signal], "ng_points": 1, "pass": True}], "pass": True}
         if mode == "ngspice_skipped":
             result = {"file": args[1], "analyses": [], "skipped": "no reference simulator", "pass": False}
+        if mode == "ngspice_missing":
+            result["analyses"][0] |= {"error": "ngspice op failed: libngspice.so was not found (looked in $BSPICE_NGSPICE)", "ng_points": 0, "signals": []}
+            result["pass"] = False
         if mode == "empty_analyses":
             result["analyses"] = []
         if mode == "ngspice_disagrees":
@@ -120,6 +123,7 @@ def test_no_bspice_is_not_run_for_every_required_check(tmp_path):
 
 @pytest.mark.parametrize(("scenario", "mode", "want", "reason"), [
     ("divider.nominal", "ngspice_skipped", "NOT_RUN", "ngspice_skipped"),  # the band passed; the job still does not
+    ("divider.nominal", "ngspice_missing", "NOT_RUN", "missing_ngspice"),
     ("divider.nominal", "ngspice_disagrees", "FAIL", "ngspice_disagrees:pointwise"),
     ("divider.nominal", "empty_analyses", "ERROR", "missing_analysis:op"),
     ("divider.nominal", "malformed", "ERROR", "malformed_json"),

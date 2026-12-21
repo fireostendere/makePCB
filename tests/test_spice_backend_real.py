@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -29,3 +30,17 @@ def test_real_bspice_measures_the_divider_and_the_rc_and_fails_the_seeded_fault(
     assert report["check_counts"] == {"FAIL": 1, "ERROR": 0, "NOT_RUN": 0, "PASS": 8} and code == 0
     mid = next(r for r in report["rows"] if r["scenario"] == "divider.r2_2k" and r["check"].startswith("band"))
     assert mid["measured"] == pytest.approx(10 / 3, abs=1e-3)
+
+
+def test_real_bspice_without_its_ngspice_leaves_the_comparison_not_run(tmp_path, monkeypatch):
+    exe = backend.find()
+    if exe is None:
+        pytest.skip("optional lane: no local bspice")
+    bare = tmp_path / "bare" / "bspice"  # the program alone, away from its vendor/ngspice folder
+    bare.parent.mkdir()
+    shutil.copy(exe, bare)
+    monkeypatch.delenv("BSPICE_NGSPICE", raising=False)
+    s = next(s for s in evaluate.load_scenarios(FIXTURES / "scenarios.json") if s["id"] == "divider.nominal")
+    rows = evaluate.run_scenario(s, FIXTURES, tmp_path / "work", str(bare))
+    assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", ""), ("NOT_RUN", "missing_ngspice")]
+    assert evaluate.aggregate(s, rows)["verdict"] == "NOT_RUN"  # an analytical pass alone is not a passing job

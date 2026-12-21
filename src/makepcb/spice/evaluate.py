@@ -4,7 +4,7 @@ PASS: measured and inside the frozen band. FAIL: measured and outside it. NOT_RU
 produced (no bspice, no ngspice comparison). ERROR: the tool or its output failed (timeout, bad JSON, missing signal).
 
 The JSON shapes are those of BetterSPICE e249ea80 (bs-engine types.rs OpResult / Waves, bs-verify CircuitResult),
-read from its source.
+read from its source and confirmed on bspice 1.2.0 with ngspice-47.
 """
 from __future__ import annotations
 
@@ -93,12 +93,14 @@ def ngspice_compare(text: str, kind: str, probe: str) -> tuple[str, str]:
     if circuit.get("skipped"):
         return "NOT_RUN", "ngspice_skipped"
     if circuit.get("error"):
-        # shortcut: a missing ngspice is expected to arrive here as an error text; map it to NOT_RUN once a real run shows the wording
         return "ERROR", "verify_error"
     analyses = [a for a in circuit.get("analyses") or [] if isinstance(a, dict) and a.get("kind") == kind]
     if len(analyses) != 1:
         raise BadOutput(f"missing_analysis:{kind}")
-    if analyses[0].get("error"):
+    error = str(analyses[0].get("error") or "")
+    if "libngspice" in error and "not found" in error:  # bspice 1.2.0's wording, seen on a real run without the library
+        return "NOT_RUN", "missing_ngspice"
+    if error:
         return "ERROR", "verify_analysis_error"
     if not analyses[0].get("ng_points"):
         return "NOT_RUN", "ngspice_no_points"
