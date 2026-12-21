@@ -285,9 +285,67 @@ def test_a_project_with_two_boards_asks_which(project, tmp_path):
             dst.writestr(item, data)
         dst.writestr("PCB/b2.epcb", text([r for r in board() if r[0] != "LINE"]))
         dst.writestr("SHEET/sch2/1.esch", text([r for r in sheet() if r[:2] != ["WIRE", "w1"]]))
-    with pytest.raises(ValueError, match="holds 2 boards"):
+    with pytest.raises(ValueError, match="holds 2 boards.*two.epro#PCB1"):
         run_gates(two)
     first = {g.id: g for g in run_gates(two, document="PCB1")}
-    second = {g.id: g for g in run_gates(two, document="pcb2")}
+    second = {g.id: g for g in run_gates(two.with_name("two.epro#pcb2"))}
     assert first["PCB-NETLIST"].status == "PASS"
     assert second["PCB-NETLIST"].status == "FAIL"  # its own sheet lacks the wire the board's nets still have
+
+
+# --- edits written back -----------------------------------------------------------------------------------------
+
+def edits_for(b):
+    sig = [s for s in b.segments if s.net == "SIG" and s.layer == 0]
+    a, corner, c = sig[0].a, sig[0].b, sig[1].b
+    return [
+        {"net": "SIG", "layer": "Top", "width": 0.3, "old": [list(a), list(corner), list(c)], "new": [list(a), list(c)]},
+        {"op": "add", "net": "GND", "width": 0.25, "via": {"pad": 0.6, "drill": 0.3},
+         "points": [[5.0, 5.0], [8.0, 5.0], [8.0, 9.0]], "layers": ["Top", "Bottom"]},
+        {"op": "remove", "net": "SIG", "layer": "Bottom", "points": [list(s) for s in (b.segments[2].a, b.segments[2].b)]},
+        {"op": "move", "ref": "R1", "dx": 1.0, "dy": 0.5, "rotate": 90.0, "about": [500 * MIL, 500 * MIL]},
+    ]
+
+
+@pytest.mark.parametrize("form", ["archive", "database"])
+def test_edits_go_into_a_copy_that_reads_back_as_the_proposal(tmp_path, epro, form):
+    from makepcb.cleanup import apply
+    from makepcb.easyeda_apply import write_edits
+    source = epro
+    if form == "database":
+        source = tmp_path / "demo.eprj"
+        db = sqlite3.connect(source)
+        db.execute("create table documents (uuid, title, docType, dataStr)")
+        db.execute("create table components (uuid, title, docType, dataStr)")
+        db.execute("create table attributes (key, value, device_uuid)")
+        pack = "base64" + base64.b64encode(gzip.compress(text(board()).encode())).decode()
+        db.execute("insert into documents values ('b1', 'PCB1', 3, ?)", (pack,))
+        db.executemany("insert into components values (?, ?, 4, ?)", [("fp-r", "R0603", text(R0603)), ("fp-j", "HDR", text(HEADER))])
+        db.commit()
+        db.close()
+    before = source.read_bytes()
+    b = read_board(source)
+    edits = edits_for(b)
+    out = tmp_path / ("out" + source.suffix)
+    write_edits(source, edits, out)
+    assert source.read_bytes() == before
+    got, want = read_board(out), apply(b, edits)
+    key = lambda s: (s.net, s.layer, *sorted((tuple(round(v, 3) for v in s.a), tuple(round(v, 3) for v in s.b))), round(s.width, 3))  # noqa: E731
+    assert sorted(map(key, got.segments)) == sorted(map(key, want.segments))
+    assert sum(p.via for p in got.pads) == 2 and len(got.segments) == len(b.segments) - 1 + 2 - 1
+    assert pad(got, "R1", "2").at == pytest.approx(pad(want, "R1", "2").at, abs=1e-3)
+    assert pad(got, "R1", "2").at == pytest.approx((500 * MIL - 10 * MIL + 1.0, 500 * MIL + 30 * MIL + 0.5), abs=1e-3)
+    assert got.outline == b.outline and len(got.pours) == 1  # what no edit names is still there
+
+
+def test_an_edit_that_does_not_fit_leaves_no_file(tmp_path, epro):
+    from makepcb.easyeda_apply import main, write_edits
+    out = tmp_path / "out.epro"
+    with pytest.raises(ValueError, match="no track from"):
+        write_edits(epro, [{"op": "remove", "net": "SIG", "layer": "Top", "points": [[1.0, 1.0], [2.0, 2.0]]}], out)
+    assert not out.exists()
+    with pytest.raises(ValueError, match="never written"):
+        write_edits(epro, edits_for(read_board(epro)), epro)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"schema": "makepcb.edits.v1", "source_sha256": "0" * 64, "edits": edits_for(read_board(epro))}))
+    assert main([str(epro), str(plan), "--out", str(out)]) == 2 and not out.exists()  # made from another revision

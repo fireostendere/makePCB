@@ -225,8 +225,8 @@ def _part_shapes(lib: ET.Element, place: Any, boxed: Counter[str]) -> list[Shape
 
 
 def read_schematic(path: Path, *, export: Export | None = None) -> Schematic:
-    if export is None and path.suffix.lower() in (".epro", ".eprj"):
-        from . import easyeda_pro  # it builds this module's Schematic
+    from . import easyeda_pro  # it builds this module's Schematic
+    if export is None and easyeda_pro.is_project(path):
         return easyeda_pro.read_schematic(path)
     if export is None:
         export = load_export(path)

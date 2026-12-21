@@ -46,6 +46,16 @@ class Project:
     pairs: dict[str, str] = field(default_factory=dict)  # board id -> the id of its schematic, where the file says
 
 
+def is_project(path: Path) -> bool:
+    return path.name.lower().partition("#")[0].endswith(SUFFIXES)
+
+
+def _named(path: Path, name: str | None) -> tuple[Path, str | None]:
+    """`project.eprj#PCB2` names one board of a project for every tool that takes just a path."""
+    stem, mark, fragment = path.name.partition("#")
+    return (path.with_name(stem), name or fragment) if mark else (path, name)
+
+
 def _rows(text: str) -> Rows:
     if text.startswith("base64"):  # the editor's database packs a document: gzip, then base64 behind this word
         text = gzip.decompress(base64.b64decode(text[6:])).decode("utf-8")
@@ -216,18 +226,32 @@ def _attrs(rows: Rows) -> dict[str, dict[str, Any]]:
     return found
 
 
+def copper_layers(rows: Rows) -> tuple[dict[int, int], dict[int, str]]:
+    """Copper layers, top first: {the file's layer id: its place}, {place: name}. Top, the inner ones the board
+    uses, Bottom."""
+    used = {row[1] for row in rows if row[2] in ("TOP", "BOTTOM") or (row[2] == "SIGNAL" and row[4] & 1)}
+    order = [TOP, *sorted(used - {TOP, BOTTOM}), BOTTOM]
+    index = {layer: i for i, layer in enumerate(order)}
+    titles = {row[1]: row[3] for row in rows}
+    return index, {i: {TOP: "Top", BOTTOM: "Bottom"}.get(layer, titles.get(layer, f"Inner{i}"))
+                   for layer, i in index.items()}
+
+
 def _board_key(project: Project, name: str | None) -> str:
     if not project.boards:
         raise ValueError(f"{project.path} holds no board")
     wanted = [k for k in project.boards if name is None or name.lower() in (k.lower(), project.names.get(k, "").lower())]
     if len(wanted) != 1:
         titles = sorted(project.names.get(k, k) for k in project.boards)
-        raise ValueError(f"{project.path} holds {len(project.boards)} boards {titles}; name one of them (--document)")
+        raise ValueError(f"{project.path} holds {len(project.boards)} boards {titles}; name one of them: "
+                         f"{project.path.name}#{titles[0]}")
     return wanted[0]
 
 
 def read_board(path: Path, *, name: str | None = None) -> Board:
     """The board of an EasyEDA Pro project; `name` picks one when the project holds several."""
+    given = path
+    path, name = _named(path, name)
     project = load(path)
     wanted = [_board_key(project, name)]
     # a board file may open with footprints changed on this board alone, each a document of its own
@@ -244,14 +268,8 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
     for row in rows:
         by_kind.setdefault(row[0], []).append(row)
 
-    # copper layers, top first: Top, the inner ones the board uses, Bottom
-    used = {row[1] for row in by_kind.get("LAYER", []) if row[2] in ("TOP", "BOTTOM") or (row[2] == "SIGNAL" and row[4] & 1)}
-    order = [TOP, *sorted(used - {TOP, BOTTOM}), BOTTOM]
-    index = {layer: i for i, layer in enumerate(order)}
-    layers = list(range(len(order)))
-    titles = {row[1]: row[3] for row in by_kind.get("LAYER", [])}
-    layer_names = {i: {TOP: "Top", BOTTOM: "Bottom"}.get(layer, titles.get(layer, f"Inner{i}"))
-                   for layer, i in index.items()}
+    index, layer_names = copper_layers(by_kind.get("LAYER", []))
+    layers = list(range(len(index)))
 
     def copper(layer: int) -> frozenset[int] | None:
         return None if layer == MULTI else frozenset({index[layer]}) if layer in index else frozenset()
@@ -404,7 +422,7 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
                  via_marks_not_drilled=0, copper_shapes=0, drc_done=False, design_errors=0,
                  pour_fills_not_read=sum(poured.values()), source="EasyEDA Pro")
     return Board(
-        path=path, source_sha256=project.sha256, outline=outline, layers=layers, layer_names=layer_names,
+        path=given, source_sha256=project.sha256, outline=outline, layers=layers, layer_names=layer_names,
         pads=pads, segments=segments, turns=[], pours=pours, texts=texts, strokes=strokes, holes=holes,
         ratlines=0, ratline_ends=[], clearances=clearances, silk_clearance=None, class_clearance=None,
         stats=stats, sizes=sizes, parts=parts, footprints=footprints,
@@ -477,6 +495,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
     """The sheets of an EasyEDA Pro project as one schematic; `name` is the board whose schematic is wanted when
     the project holds several. The file names a net only on its wires and flags; which pin is on which net is
     worked out here from where the pins and wires lie."""
+    path, name = _named(path, name)
     project = load(path)
     chosen = _sheets_of(project, name)
     if not chosen:

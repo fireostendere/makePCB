@@ -90,7 +90,8 @@ def run_gates(
         if any(options.values()):
             raise ValueError("single-sheet Altium review does not accept sidecars")
         return altium.sheet(path)
-    if adapter == "auto" and ext in (".epro", ".eprj"):  # read here; --adapter board-import still goes through KiCad
+    if adapter == "auto" and easyeda_pro.is_project(path):  # read here; --adapter board-import still goes through KiCad
+        path, document = easyeda_pro._named(path, document)
         if native:
             raise ValueError("an EasyEDA Pro project has no DipTrace native evidence")
         # one file holds the sheets and the boards: the board is checked against its own sheets
@@ -172,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refill", action="store_true",
                         help="judge freshly poured copper, not the fill saved in the file "
                         "(computed anyway for a DipTrace board whose saved fill is missing or stale)")
-    parser.add_argument("--document", help="the board to check when an EasyEDA Pro project holds several")
+    parser.add_argument("--document", help="the board to check when an EasyEDA Pro project holds several "
+                                           "(the same as project.eprj#NAME)")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--offline", action="store_true",
                         help="let NOT_RUN gates pass; the result is then not an acceptance")
