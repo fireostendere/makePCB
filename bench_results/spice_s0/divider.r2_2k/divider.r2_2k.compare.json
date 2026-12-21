@@ -1,0 +1,78 @@
+{
+  "results": [
+    {
+      "analyses": [
+        {
+          "kind": "op",
+          "label": "op",
+          "ng_ms": 2.3709629999999997,
+          "ng_points": 1,
+          "ours_ms": 0.0253,
+          "ours_points": 1,
+          "pass": true,
+          "signals": [
+            {
+              "at": 0.0,
+              "detail": "ours 3.3333 V vs ngspice 3.3333 V (|err| 4.441e-16 V, rel 1.33e-16); tolerance 1.0000 uV or 1e-6 relative",
+              "max_abs": 4.440892098500626e-16,
+              "name": "V(MID)",
+              "ours_at": 3.3333333333333335,
+              "pass": true,
+              "ref_at": 3.333333333333333,
+              "rms": 4.440892098500626e-16,
+              "secondary": 1.332267629550188e-16,
+              "tol": 3.333333333333333e-6,
+              "unit": "V"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        "res",
+        "vdc"
+      ],
+      "file": "divider_r2_2k.bsc",
+      "name": "makePCB S0 divider, 5 V over 1k + 2k (seeded fault)",
+      "netlist": "* makePCB S0 divider, 5 V over 1k + 2k (seeded fault)\n* exported by bs-engine for ngspice\nV1 VIN 0 DC 5e0\nR1 VIN MID 1e3\nR2 MID 0 2e3\n",
+      "note": "Divider DC, explicit ngspice comparison",
+      "pass": true
+    }
+  ],
+  "summary": {
+    "analyses": 1,
+    "analyses_pass": 1,
+    "by_device": [
+      {
+        "ac_max_db": 0.0,
+        "ac_max_deg": 0.0,
+        "analyses": 1,
+        "analyses_pass": 1,
+        "circuits": 1,
+        "circuits_pass": 1,
+        "class": "exact",
+        "dc_max_v": 0.0,
+        "device": "res",
+        "op_max_v": 4.440892098500626e-16,
+        "tran_max_frac": 0.0
+      },
+      {
+        "ac_max_db": 0.0,
+        "ac_max_deg": 0.0,
+        "analyses": 1,
+        "analyses_pass": 1,
+        "circuits": 1,
+        "circuits_pass": 1,
+        "class": "exact",
+        "dc_max_v": 0.0,
+        "device": "vdc",
+        "op_max_v": 4.440892098500626e-16,
+        "tran_max_frac": 0.0
+      }
+    ],
+    "circuits": 1,
+    "circuits_pass": 1,
+    "signals": 1,
+    "signals_pass": 1
+  },
+  "threads": 1
+}

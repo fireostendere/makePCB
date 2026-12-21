@@ -1,0 +1,3 @@
+verify divider.bsc
+Simulated on 1 thread (1 circuits in 0.0 s)
+wrote divider.nominal.compare.json

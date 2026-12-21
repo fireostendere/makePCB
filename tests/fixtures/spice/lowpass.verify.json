@@ -1,0 +1,1 @@
+{"note": "RC low-pass AC, explicit ngspice comparison", "reference": "ngspice", "analyses": [{"type": "ac", "source": "V1", "fstart": 1.5915494309189535, "fstop": 15915.494309189535, "ppd": 10}], "signals": ["V(OUT)"]}

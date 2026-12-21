@@ -1,0 +1,19 @@
+{
+  "schema": "makepcb.spice-scenario.v1",
+  "scenarios": [
+    {"id": "divider.nominal", "fixture": "divider.bsc", "analysis": {"kind": "op"},
+     "required": [{"probe": "V(MID)", "unit": "V", "measure": "dc", "min": 2.499, "max": 2.501}],
+     "comparators": ["analytical", "ngspice"]},
+    {"id": "divider.r2_2k", "fixture": "divider_r2_2k.bsc", "analysis": {"kind": "op"},
+     "required": [{"probe": "V(MID)", "unit": "V", "measure": "dc", "min": 2.499, "max": 2.501}],
+     "comparators": ["analytical", "ngspice"], "expect_verdict": "FAIL"},
+    {"id": "rc.step10u", "fixture": "rc.bsc", "analysis": {"kind": "tran", "stop": "5m", "max_step": "10u"},
+     "required": [{"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.0009, "min": -0.001, "max": 0.001},
+                  {"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.002, "min": 0.6271, "max": 0.6371}],
+     "comparators": ["analytical", "ngspice"]},
+    {"id": "rc.step5u", "fixture": "rc.bsc", "analysis": {"kind": "tran", "stop": "5m", "max_step": "5u"},
+     "required": [{"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.0009, "min": -0.001, "max": 0.001},
+                  {"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.002, "min": 0.6271, "max": 0.6371}],
+     "comparators": ["analytical"]}
+  ]
+}

@@ -60,6 +60,46 @@ SCHEMATIC_LIBRARY = """
    ElectricType="Undefined"><Name>1</Name><PadNumber>1</PadNumber></Pin></Pins>
   <Shapes><Shape Type="Polyline"><Points><Point X="0" Y="1.27"/><Point X="1.27" Y="0"/>
    <Point X="0" Y="-1.27"/></Points></Shape></Shapes></Part></Component>
+ <Component Id="6" ComponentStyle="FourPin"><Part Id="0" RefDes="Q" PartType="Normal">
+  <Pattern Style="Chip"/><Pins>
+   <Pin X="-2.54" Y="1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="1">
+    <Name>1</Name><PadNumber>1</PadNumber></Pin>
+   <Pin X="-2.54" Y="-1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="2">
+    <Name>2</Name><PadNumber>2</PadNumber></Pin>
+   <Pin X="2.54" Y="-1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="3">
+    <Name>3</Name><PadNumber>3</PadNumber></Pin>
+   <Pin X="2.54" Y="1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="4">
+    <Name>4</Name><PadNumber>4</PadNumber></Pin>
+  </Pins>
+  <Shapes><Shape Type="Rectangle"><Points><Point X="-2.54" Y="-2"/><Point X="2.54" Y="2"/>
+  </Points></Shape></Shapes></Part></Component>
+ <Component Id="7" ComponentStyle="SixPin"><Part Id="0" RefDes="U" PartType="Normal">
+  <Pattern Style="Chip"/><Pins>
+   <Pin X="-2.54" Y="-2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="1">
+    <Name>1</Name><PadNumber>1</PadNumber></Pin>
+   <Pin X="-2.54" Y="0.0" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="2">
+    <Name>2</Name><PadNumber>2</PadNumber></Pin>
+   <Pin X="-2.54" Y="2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="3">
+    <Name>3</Name><PadNumber>3</PadNumber></Pin>
+   <Pin X="2.54" Y="-2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="4">
+    <Name>4</Name><PadNumber>4</PadNumber></Pin>
+   <Pin X="2.54" Y="0.0" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="5">
+    <Name>5</Name><PadNumber>5</PadNumber></Pin>
+   <Pin X="2.54" Y="2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="6">
+    <Name>6</Name><PadNumber>6</PadNumber></Pin>
+  </Pins>
+  <Shapes><Shape Type="Rectangle"><Points><Point X="-2.54" Y="-4"/><Point X="2.54" Y="4"/>
+  </Points></Shape></Shapes></Part></Component>
 </Components></Library>"""
 
 
@@ -71,6 +111,7 @@ class Sch:
         self.nets: dict[str, dict[str, list[str]]] = {}
         self.shapes: list[str] = []
         self.sheet = (297.0, 210.0, 10.0)  # width, height, margin
+        self.sheets = ["Main"]  # a part's `sheet` is a position in this list
 
     def _net(self, name: str) -> tuple[int, dict[str, list[str]]]:
         net = self.nets.setdefault(name, {"pins": [], "wires": []})
@@ -135,9 +176,11 @@ class Sch:
                           for side in ("Left", "Top", "Right", "Bottom"))
         return (
             '<Source Type="DipTrace-Schematic" Version="5.3.0.3" Units="mm">'
-            f"{SCHEMATIC_LIBRARY}<Schematic><SheetSettings><Sheets><Sheet><Id>0</Id>"
-            f"<Name>Main</Name><SheetWidth>{w}</SheetWidth><SheetHeight>{h}</SheetHeight>"
-            f"{margins}</Sheet></Sheets></SheetSettings><Settings><Markings>"
+            f"{SCHEMATIC_LIBRARY}<Schematic><SheetSettings><Sheets>"
+            + "".join(f"<Sheet><Id>{i}</Id><Name>{name}</Name><SheetWidth>{w}</SheetWidth>"
+                      f"<SheetHeight>{h}</SheetHeight>{margins}</Sheet>"
+                      for i, name in enumerate(self.sheets))
+            + "</Sheets></SheetSettings><Settings><Markings>"
             "<FontSizeFloat>8</FontSizeFloat></Markings></Settings>"
             f'<Components>{"".join(self.parts)}</Components><Nets>{nets}</Nets>'
             f'<Shapes>{"".join(self.shapes)}</Shapes></Schematic></Source>').encode()

@@ -10,6 +10,7 @@ the rest of this package; DipTrace's own files number their sheets that way.
 
 from __future__ import annotations
 
+from collections import defaultdict
 import math
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -460,3 +461,37 @@ def _int(raw: str | None) -> int | None:
 def _template(erc: ET.Element | None, tag: str) -> frozenset[str]:
     raw = erc.findtext(tag) if erc is not None else None
     return frozenset(name.strip() for name in (raw or "").split(";") if name.strip())
+
+
+def hierarchy_nets(sch):
+    """(root, open): `root(net)` is the one name of a net that runs through hierarchy blocks, `open` the block pins
+    "<refdes>.<pin>" that reach no connector. A block's pin and its connector in the block's sheet are one net,
+    whatever each side calls it. DipTrace links them by the pin's PadId, the connector part's Id (a block may have
+    two pins of one name); without it, by the connector's name in the block's sheet."""
+    same: dict[str, str] = {}
+    unlinked: list[str] = []
+
+    def root(net: str) -> str:
+        while same.get(net, net) != net:
+            net = same[net]
+        return net
+
+    connectors = defaultdict(list)
+    for part in sch.parts.values():
+        if part.hierarchy == "connector" and part.pins and part.pins[0].net:
+            connectors[(part.sheet, part.name)].append(part.pins[0].net)
+    for part in sch.parts.values():
+        if part.hierarchy == "block":
+            for pin in part.pins:
+                linked = sch.parts.get(pin.pad)
+                if linked is not None and linked.hierarchy == "connector":
+                    inners = [linked.pins[0].net] if linked.pins and linked.pins[0].net else []
+                else:
+                    inners = connectors.get((part.subsheet, pin.name), [])
+                if pin.net and not inners:
+                    unlinked.append(f"{part.refdes}.{pin.name}")
+                for inner in inners if pin.net else []:
+                    a, b = root(pin.net), root(inner)
+                    if a != b:
+                        same[b] = a
+    return root, unlinked

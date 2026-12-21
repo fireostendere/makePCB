@@ -1,0 +1,4 @@
+circuit        analysis  signal  max err                    tolerance              result
+divider_r2_2k  op        V(MID)  4.441e-16 V (1.3e-16 rel)  1.0000 uV or 1e-6 rel  PASS
+
+1 / 1 circuits, 1 / 1 analyses, 1 / 1 signals pass

@@ -1,0 +1,1 @@
+{"argv": ["bspice", "verify", "rc.bsc", "--json", "rc.step10u.compare.json"], "returncode": 0, "failure": "", "seconds": 0.006}

@@ -1,0 +1,4 @@
+circuit  analysis  signal  max err                tolerance            result
+rc       tran      V(OUT)  19.4661 uV (0.0020 %)  981.6758 uV (0.1 %)  PASS
+
+1 / 1 circuits, 1 / 1 analyses, 1 / 1 signals pass
