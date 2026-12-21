@@ -336,6 +336,8 @@ def test_edits_go_into_a_copy_that_reads_back_as_the_proposal(tmp_path, epro, fo
     assert pad(got, "R1", "2").at == pytest.approx(pad(want, "R1", "2").at, abs=1e-3)
     assert pad(got, "R1", "2").at == pytest.approx((500 * MIL - 10 * MIL + 1.0, 500 * MIL + 30 * MIL + 0.5), abs=1e-3)
     assert got.outline == b.outline and len(got.pours) == 1  # what no edit names is still there
+    if form == "archive":
+        assert b"\n\n" not in zipfile.ZipFile(out).read("PCB/b1.epcb")
 
 
 def test_an_edit_that_does_not_fit_leaves_no_file(tmp_path, epro):

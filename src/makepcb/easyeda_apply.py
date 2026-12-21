@@ -111,7 +111,7 @@ def records(project: easyeda_pro.Project, key: str, edits: list[dict[str, Any]])
 
 def rewrite(text: str, edits: list[dict[str, Any]]) -> str:
     """The board document with the edits made, row by row; rows no edit names are kept byte for byte."""
-    lines = text.split("\n")
+    lines = text.removesuffix("\n").split("\n")
     rows: list[Any] = []
     start = 0  # the board itself is the last document of the file
     for i, line in enumerate(lines):
