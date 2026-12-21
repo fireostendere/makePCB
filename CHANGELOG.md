@@ -2,12 +2,25 @@
 
 ## Unreleased
 
+## 0.3.1
+
+- EasyEDA Pro 4: an `.eprj2` is read from its save history, which is what the editor
+  itself opens. The tables beside it go out of date with the first save, so 0.3.0 could
+  read an old board there and its edits did not show in the editor. A proposal is now
+  added to the copy as one more save on top of the editor's own.
+- `makepcb-easyeda-apply` writes `.epro2` archives too. Routed arcs and regions are read
+  from `.epro2` and `.eprj2`.
+- `makepcb-easyeda-apply` writes beside `--out` and replaces that file only when the copy
+  reads back right. The source named by another path (a hard link, a second mount) is
+  refused: it could be damaged before.
+- Read as the editor does: a part stands on its footprint's origin, the default design
+  rule is the one marked so, and the markings of a moved part turn with it.
+- PCB-NETLIST leaves out schematic parts the EasyEDA project marks "Convert to PCB: no".
+
 ## 0.3.0
 
-- EasyEDA Pro projects are read here, without KiCad: the `.epro` export and
-  the `.eprj` database of editor 2, the `.epro2` archive of editors 3 and 4, and the
-  `.eprj2` database of editor 4, read from its save history, which is what the editor
-  itself opens (the tables beside it go out of date). `makepcb project.eprj`
+- EasyEDA Pro projects are read here, without KiCad: the `.epro` export, the editor's
+  own `.eprj` database and the `.epro2` archive of editor 3. `makepcb project.eprj`
   runs the schematic gates on the sheets and the board gates on the board, with
   PCB-NETLIST comparing the board with the sheets of the same file. `project.eprj#PCB2`
   names one board of a project wherever a board path is taken (cleanup, router,
@@ -18,8 +31,7 @@
   buses and no-connect marks. SCH-WIRE-FORM is NOT_RUN on such a schematic.
 
 - `makepcb-easyeda-apply project.eprj#PCB2 plan.json --out edited.eprj` writes a
-  `makepcb.edits.v1` proposal into a copy of a project in any of the four forms;
-  in an `.eprj2` it is one more save on top of the editor's own. The copy
+  `makepcb.edits.v1` proposal into a copy of an `.epro` or `.eprj` project. The copy
   is read back and kept only when it holds exactly the proposed board; the source is
   never written. Rebuild the pours and run DRC in EasyEDA Pro after opening the copy.
 
