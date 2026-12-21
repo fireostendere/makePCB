@@ -287,3 +287,15 @@ def test_a_net_through_a_hierarchy_block_is_one_net_of_the_circuit(tmp_path):
     scenario = SCENARIO_X | {"loads": [], "required": [{"probe": "V(OUTER)", "unit": "V", "measure": "dc", "min": 1.6, "max": 1.7}]}
     made = compiler.compile_scenario(g, models, scenario)  # 5 V, 1k source, 1k, 1k: 1.667 V
     assert sorted(p["type"] for p in json.loads(made.bsc)["parts"]) == ["gnd", "res", "res", "res", "vdc"]
+
+
+def test_a_row_may_name_its_model_terminal(tmp_path):
+    """The diode drawn cathode first: the manifest says which pad is which, the drawing order does not."""
+    read(tmp_path)
+    models = d.models()
+    rows = models["instances"]["/Main/D1"]["terminals"]
+    made = compiler.compile_scenario(read(tmp_path), models, d.SCENARIO)
+    models["instances"]["/Main/D1"]["terminals"] = [rows[0] | {"terminal": 2}, rows[1] | {"terminal": 1}]
+    turned = compiler.compile_scenario(read(tmp_path), models, d.SCENARIO)
+    nodes = lambda m: [t["node"] for t in m.node_map["terminals"] if t["owner"] == "/Main/D1"]
+    assert nodes(turned) == nodes(made)[::-1]

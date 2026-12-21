@@ -133,7 +133,7 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
                 raise Blocked("ERROR", f"terminal_mismatch:{key}.{row['ordinal']}")
             ends.append((found[0].pad, found[0].net))
         more: list[list[str]] = []
-        if kind and len(set(which)) != len(which):  # paralleled pads: one model terminal each group
+        if kind and any("terminal" in r for r in rows):  # the manifest's own order; paralleled pads share a terminal
             grouped = []
             for t in sorted(set(which)):
                 group = [e for e, w in zip(ends, which) if w == t]
