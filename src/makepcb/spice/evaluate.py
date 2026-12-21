@@ -160,15 +160,26 @@ def _failure(run: backend.Run) -> str:
 
 
 def run_scenario(scenario: dict, fixtures: Path, work: Path, exe: str | None, timeout: float = 120.0) -> list[dict]:
-    """Run one scenario on copies in `work`; the raw output of every command stays there. One row per check."""
-    checks = expected_checks(scenario)
+    """Run one fixture scenario on copies in `work`; the raw output of every command stays there. One row per check."""
     if exe is None:
-        return [_row(scenario, c, "NOT_RUN", "missing_bspice") for c in checks]
+        return blocked(scenario, "NOT_RUN", "missing_bspice")
     name = scenario["fixture"]
-    stem = name.removesuffix(".bsc")
     work.mkdir(parents=True, exist_ok=True)
-    for f in (name, f"{stem}.verify.json"):
+    for f in (name, f"{name.removesuffix('.bsc')}.verify.json"):
         shutil.copyfile(fixtures / f, work / f)
+    return measure(scenario, work, name, exe, timeout)
+
+
+def blocked(scenario: dict, verdict: str, reason: str) -> list[dict]:
+    """Every required check of a scenario that could not be run, with the one reason."""
+    return [_row(scenario, c, verdict, reason) for c in expected_checks(scenario)]
+
+
+def measure(scenario: dict, work: Path, name: str, exe: str, timeout: float = 120.0,
+            solver: dict[str, str] | None = None) -> list[dict]:
+    """Run the scenario's analysis and comparison on `work/name` (with its sidecar). `solver` maps a scenario probe
+    to the signal name the circuit file uses; without it they are the same."""
+    solver = solver or {r["probe"]: r["probe"] for r in scenario["required"]}
     analysis = scenario["analysis"]
     if analysis["kind"] == "op":
         out, args = None, ["op", name]
@@ -185,11 +196,13 @@ def run_scenario(scenario: dict, fixtures: Path, work: Path, exe: str | None, ti
             rows.append(_row(scenario, check, "ERROR", _failure(done), ran=True, **band))
             continue
         try:
+            if r["probe"] not in solver:
+                raise BadOutput(f"missing_signal:{r['probe']}")
             if out is None:
-                value = op_value(done.stdout, r["probe"])
+                value = op_value(done.stdout, solver[r["probe"]])
             else:
                 text = out.read_text(encoding="utf-8") if out.is_file() else ""
-                value = tran_value(text, r["probe"], r["at_s"], si(analysis["max_step"]))
+                value = tran_value(text, solver[r["probe"]], r["at_s"], si(analysis["max_step"]))
         except BadOutput as e:
             rows.append(_row(scenario, check, "ERROR", str(e), ran=True, **band))
             continue
@@ -207,7 +220,9 @@ def run_scenario(scenario: dict, fixtures: Path, work: Path, exe: str | None, ti
                     raise BadOutput(done.failure)
                 if not report.is_file():
                     raise BadOutput(_failure(done) or "no_verify_report")
-                verdict, reason = ngspice_compare(report.read_text(encoding="utf-8"), analysis["kind"], probe)
+                if probe not in solver:
+                    raise BadOutput(f"missing_signal:{probe}")
+                verdict, reason = ngspice_compare(report.read_text(encoding="utf-8"), analysis["kind"], solver[probe])
             except BadOutput as e:
                 verdict, reason = "ERROR", str(e)
             rows.append(_row(scenario, check, verdict, reason, ran=True, comparator="ngspice"))

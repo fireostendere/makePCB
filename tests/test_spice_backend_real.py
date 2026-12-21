@@ -44,3 +44,60 @@ def test_real_bspice_without_its_ngspice_leaves_the_comparison_not_run(tmp_path,
     rows = evaluate.run_scenario(s, FIXTURES, tmp_path / "work", str(bare))
     assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", ""), ("NOT_RUN", "missing_ngspice")]
     assert evaluate.aggregate(s, rows)["verdict"] == "NOT_RUN"  # an analytical pass alone is not a passing job
+
+
+# --- S1: a schematic compiled to a scratch circuit, measured by the real bspice ---
+
+import copy  # noqa: E402
+
+import spice_design as d  # noqa: E402
+from makepcb.spice import graph, runner  # noqa: E402
+
+
+def design(tmp_path, name, sch=None, models=None, scenario=None):
+    exe = backend.find()
+    if exe is None:
+        if os.environ.get("MAKEPCB_SPICE_REQUIRED") == "1":
+            pytest.fail("required lane: no bspice")
+        pytest.skip("optional lane: no local bspice")
+    source = (sch or d.schematic()).write(tmp_path, f"{name}.dchxml")
+    before = evaluate.sha256(source)
+    scenario = scenario or d.SCENARIO
+    rows = runner.run_design_scenario(graph.read(source), models or d.models(), scenario, tmp_path / name, exe)
+    assert evaluate.sha256(source) == before
+    return rows, evaluate.aggregate(scenario, rows)["verdict"]
+
+
+def test_real_design_scenario_passes_and_reads_back_to_the_schematic(tmp_path):
+    rows, verdict = design(tmp_path, "nominal")
+    assert verdict == "PASS" and len(rows) == 6 and {r["verdict"] for r in rows} == {"PASS"}, rows
+    measured = {r["check"]: r["measured"] for r in rows if "measured" in r}
+    assert measured["band:V(VSYS)@dc"] == pytest.approx(4.3184, abs=5e-3)
+    shuffled, verdict = design(tmp_path, "shuffled", d.schematic(order=list(reversed(range(len(d.PARTS))))))
+    assert verdict == "PASS" and {r["check"]: r["measured"] for r in shuffled if "measured" in r} == measured
+
+
+def test_real_design_faults_fail_the_unchanged_expectation(tmp_path):
+    flipped_parts = list(d.PARTS)
+    flipped_parts[1] = ("D1", 0, "DIODE", ("VSYS", "VIN"))  # the diode drawn the other way round, mapped faithfully
+    flipped_models = d.models()
+    rows = flipped_models["instances"]["/Main/D1"]["terminals"]
+    rows[0]["net"], rows[1]["net"] = "VSYS", "VIN"
+    got, verdict = design(tmp_path, "reversed", d.schematic(flipped_parts), flipped_models)
+    assert verdict == "FAIL" and got[0]["verdict"] == "FAIL" and got[0]["measured"] < 0.1, got
+
+    no_terminator = copy.deepcopy(d.SCENARIO)
+    no_terminator["loads"] = []
+    got, verdict = design(tmp_path, "open", scenario=no_terminator)
+    assert verdict == "FAIL" and [r["verdict"] for r in got[:3]] == ["PASS", "FAIL", "FAIL"], got
+
+    fitted = d.models()
+    fitted["instances"]["/Main/R9"] = d._two("builtin:R", {"r": 10}, ("VSYS", "GND"))
+    got, verdict = design(tmp_path, "r9", models=fitted)
+    assert verdict == "FAIL" and got[0]["measured"] == pytest.approx(3.808, abs=0.01), got
+
+    broken = d.models()
+    broken["instances"]["/Main/D1"] = {"fitted": False}  # the diode missing: nothing feeds VSYS
+    got, verdict = design(tmp_path, "broken", models=broken)
+    print("diode absent:", verdict, sorted({r["reason"] for r in got}))
+    assert verdict != "PASS" and not any(r["verdict"] == "PASS" and r["check"].startswith("band") for r in got), got
