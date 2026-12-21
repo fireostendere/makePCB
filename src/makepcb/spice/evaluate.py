@@ -53,9 +53,10 @@ def op_value(text: str, probe: str) -> float:
     names, volts = data.get("net_names"), data.get("node_v")
     if not isinstance(names, list) or not isinstance(volts, list) or not names or len(names) != len(volts):
         raise BadOutput("empty_or_incomplete_op")
-    if names.count(net) != 1:
+    hits = [i for i, n in enumerate(names) if str(n).lower() == net.lower()]  # ngspice answers in upper case
+    if len(hits) != 1:
         raise BadOutput(f"missing_signal:{probe}")
-    return _finite(volts[names.index(net)])
+    return _finite(volts[hits[0]])
 
 
 def tran_value(text: str, probe: str, at: float, max_step: float) -> float:
@@ -64,7 +65,7 @@ def tran_value(text: str, probe: str, at: float, max_step: float) -> float:
     t, series = data.get("t"), data.get("series")
     if not isinstance(t, list) or not isinstance(series, list) or len(t) < 2:
         raise BadOutput("empty_or_incomplete_tran")
-    found = [s for s in series if isinstance(s, dict) and s.get("name") == probe]
+    found = [s for s in series if isinstance(s, dict) and str(s.get("name")).lower() == probe.lower()]
     if len(found) != 1:
         raise BadOutput(f"missing_signal:{probe}")
     if found[0].get("unit") != "V":
@@ -148,6 +149,9 @@ def ngspice_compare(text: str, kind: str, probe: str) -> tuple[str, str]:
     circuit = results[0]
     if circuit.get("skipped"):
         return "NOT_RUN", "ngspice_skipped"
+    if circuit.get("approximate") is not None:
+        # a vendor subcircuit runs in ngspice alone: there is no second engine to compare it with
+        return "NOT_RUN", "vendor_model_single_engine"
     if circuit.get("error"):
         return "ERROR", "verify_error"
     analyses = [a for a in circuit.get("analyses") or [] if isinstance(a, dict) and a.get("kind") == kind]

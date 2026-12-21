@@ -13,7 +13,7 @@ from . import backend, compiler, evaluate
 from .graph import Graph, read
 
 EVIDENCE_SCHEMA = "makepcb.spice-evidence.v1"
-ADAPTER_VERSION = "3"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
+ADAPTER_VERSION = "4"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
 NAME = "circuit.bsc"
 
 
@@ -84,7 +84,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
     before = [evaluate.sha256(p) for p in inputs]
     graph = read(design)
     scenarios = evaluate.load_scenarios(scenarios_path)
-    models = compiler.load_models(models_path.read_text(encoding="utf-8"))
+    models = compiler.load_models(models_path.read_text(encoding="utf-8"), models_path.parent)
     identity = backend_identity(exe)
     old = {}
     if baseline is not None:
@@ -107,6 +107,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
             rows = evaluate.blocked(scenario, stop.verdict, stop.reason)
         else:
             fp = record["physics_fingerprint"] = physics_fingerprint(made, scenario, identity)
+            record["external_models"] = made.node_map["external_models"]
             was = old.get(scenario["id"]) or {}
             kept = baseline / scenario["id"] if baseline is not None else None
             if exe is None:
@@ -135,6 +136,8 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
         "counts": {"scenarios": len(records), "executed": sum(r["execution"] == "executed" for r in records),
                    "cached": sum(r["execution"] == "cached" for r in records),
                    "required_checks": len(rows), **{v: sum(r["verdict"] == v for r in rows) for v in evaluate.RANK}},
+        "note": "scenario folders hold the generated circuit, with the text of any external model: share them only "
+                "as that model's licence allows; evidence.json itself holds hashes, not model text",
         "scenarios": records,
         "ok": unchanged and bool(records) and all(r["verdict"] == "PASS" for r in records),
     }

@@ -3,6 +3,7 @@
   makepcb-spice run design.dchxml --scenarios scenarios.json --models models.json --out evidence/
   makepcb-spice run ... --baseline evidence/ --out next/     reuse unchanged scenarios (ECO)
   makepcb-spice impact before.dchxml after.dchxml --scenarios ... --models ... --baseline evidence/ --out next/
+  makepcb-spice draft-models design.dchxml --out models.draft.json        a manifest to review; refused until reviewed
   makepcb-spice propose-classes evidence/ --stack stack.json --out proposal.json     a proposal, nothing is changed
   makepcb-spice verify-route proposal.json routed.dipxml --approve <proposal_id> --stack stack.json --out readback.json
   makepcb-spice run ... --interconnect readback.json --out routed-evidence/      the same scenarios on the real copper
@@ -14,9 +15,42 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from . import backend, evaluate, runner
+from .graph import read as read_graph
+
+
+_VALUE = re.compile(r"(\d+(?:\.\d+)?)([pnuµmRkKM]?)(\d*)(?:F|Ω|ohm)?\Z")
+_SCALE = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "R": 1.0, "": 1.0, "k": 1e3, "K": 1e3, "M": 1e6}
+
+
+def plain_value(text: str, kind: str) -> float | None:
+    """A resistance or capacitance written as one plain token (4k7, 100n, 0R); anything with more in it is None."""
+    m = _VALUE.match(text.strip())
+    if not m or (kind == "R" and m.group(2) in ("p", "n", "u", "µ", "m")) or (kind == "C" and m.group(2) in ("R", "k", "K", "M", "")):
+        return None
+    return float(f"{m.group(1)}.{m.group(3)}" if m.group(3) else m.group(1)) * _SCALE[m.group(2)]
+
+
+def draft_models(design: Path) -> dict:
+    """A manifest to REVIEW, never to run as is: every instance with its pins as the schematic has them, a builtin R
+    or C only where the refdes and a plain value say so, everything else left without a model."""
+    graph = read_graph(design)
+    instances = {}
+    for key, inst in sorted(graph.instances.items()):
+        rows = [{"ordinal": i + 1, "cad_pin_number": p.number, "pad": p.pad, "net": p.net} for i, p in enumerate(inst.pins)]
+        letter = key.rsplit("/", 1)[1][:1]
+        value = plain_value(inst.value, letter) if letter in "RC" and len(rows) == 2 and key.rsplit("/", 1)[1][1:].isdigit() else None
+        if value is None:
+            instances[key] = {"model": None, "value": inst.value, "terminals": rows,
+                              "note": "choose: a builtin model, a subckt file, builtin:port with stated loads, or fitted false"}
+        else:
+            instances[key] = {"model": f"builtin:{letter}", "params": {letter.lower(): value}, "terminals": rows,
+                              "origin": f"drafted from the schematic value '{inst.value}': review it"}
+    return {"schema": "makepcb.spice-models.v1", "reviewed_by": "", "schematic_sha256": graph.sha256,
+            "problems": graph.problems, "instances": instances}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -35,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--full", action="store_true", help="simulate everything, ignore the baseline")
         p.add_argument("--interconnect", type=Path, help="a verify-route report: its extracted copper resistance "
                        "replaces the ideal nets")
+    p = sub.add_parser("draft-models", help="a model manifest to review, from the schematic; not usable until reviewed")
+    p.add_argument("design", type=Path)
+    p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("verify-route", help="judge a routed candidate against an approved proposal; changes nothing")
     p.add_argument("proposal", type=Path)
     p.add_argument("board", type=Path)
@@ -50,6 +87,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--constraints", type=Path, help='{"<net>": {"width_max_mm": .., "why": ".."}}')
     p.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "draft-models":
+        if args.out.exists():
+            parser.error(f"{args.out} exists")
+        draft = draft_models(args.design)
+        args.out.write_text(json.dumps(draft, indent=1), encoding="utf-8")
+        open_ = sum(e["model"] is None for e in draft["instances"].values())
+        print(json.dumps({"instances": len(draft["instances"]), "without_model": open_, "problems": draft["problems"],
+                          "next": "review every row, fill the open models, then set reviewed_by"}))
+        return 0
     if args.command == "verify-route":
         from . import readback
         if args.out.exists():

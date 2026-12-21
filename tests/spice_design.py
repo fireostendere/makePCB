@@ -40,7 +40,7 @@ def _two(model: str, params: dict, nets: tuple[str, str]) -> dict:
 
 
 def models() -> dict:
-    return {"schema": "makepcb.spice-models.v1", "instances": {
+    return {"schema": "makepcb.spice-models.v1", "reviewed_by": "written by hand for this fixture", "instances": {
         "/Main/J1": _two("builtin:port", {}, ("VIN", "GND")),
         "/Main/D1": _two("builtin:D", {"is": 1e-14, "n": 1}, ("VIN", "VSYS")),  # terminal 1 is the anode
         "/Main/R1": _two("builtin:R", {"r": 1000}, ("VSYS", "AUX+")),
@@ -91,7 +91,7 @@ LOAD_U2 = {"id": "U2", "ohms": 50 / 7, "positive": "/Main/J3.1", "negative": "/M
 
 
 def models_t() -> dict:
-    return {"schema": "makepcb.spice-models.v1", "instances": {
+    return {"schema": "makepcb.spice-models.v1", "reviewed_by": "written by hand for this fixture", "instances": {
         "/Main/J1": _two("builtin:port", {}, ("VIN", "GND")), "/Main/F1": _two("builtin:R", {"r": 0.01}, ("VIN", "VLOAD")),
         "/Main/J2": _two("builtin:port", {}, ("VLOAD", "GND")), "/Main/J3": _two("builtin:port", {}, ("VLOAD", "GND"))}}
 
@@ -114,7 +114,7 @@ PARTS_RC = [("J1", 0, "CONN2", ("VIN", "GND")), ("R1", 0, "1k", ("VIN", "OUT")),
 
 
 def models_rc() -> dict:
-    return {"schema": "makepcb.spice-models.v1", "instances": {
+    return {"schema": "makepcb.spice-models.v1", "reviewed_by": "written by hand for this fixture", "instances": {
         "/Main/J1": _two("builtin:port", {}, ("VIN", "GND")), "/Main/R1": _two("builtin:R", {"r": 1000}, ("VIN", "OUT")),
         "/Main/C1": _two("builtin:C", {"c": 1e-6, "ic": 0}, ("OUT", "GND"))}}
 

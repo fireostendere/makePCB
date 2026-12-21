@@ -50,6 +50,9 @@ def demand(evidence_dir: Path) -> tuple[dict[str, dict], list[str], dict]:
             problems.append(f"no_operating_point:{sid}")
             continue
         net_of = {node: net for net, node in node_map["nets"].items()} | node_map.get("aliases", {})
+        if not {t["element"] for t in node_map["terminals"]} <= set(op.get("part_ids") or []):
+            problems.append(f"no_terminal_currents:{sid}")  # a run with a vendor model reports node voltages only
+            continue
         volts = dict(zip(op["net_names"], op["node_v"]))
         for t in node_map["terminals"]:
             if t["node"] not in net_of or (t["owner"].startswith("@") and not t["endpoint"]):

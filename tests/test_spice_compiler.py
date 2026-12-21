@@ -136,4 +136,91 @@ def test_a_deck_with_two_nodes_swapped_does_not_match_the_source(tmp_path):
     turned = compiler.deck_incidence(deck.replace(f"D1 {a} {b} 1", f"D1 {b} {a} 1"), "n0")
     assert turned != made.incidence
     with pytest.raises(compiler.Blocked):
-        compiler.deck_incidence(deck + "X1 n1 n2 sub\n", "n0")
+        compiler.deck_incidence(deck + "Q1 n1 n2 n3 npn\n", "n0")
+
+
+def test_a_manifest_nobody_reviewed_and_every_missing_model_are_named(tmp_path):
+    draft = d.models() | {"reviewed_by": ""}
+    assert stop(tmp_path, models=draft) == ("NOT_RUN", "manifest_not_reviewed")
+    holes = d.models()
+    del holes["instances"]["/Main/R3"]
+    holes["instances"]["/Main/D1"] = {"model": None, "note": "choose a model"}
+    assert stop(tmp_path, models=holes) == ("NOT_RUN", "missing_model:/Main/D1,/Main/R3")
+
+
+def test_draft_models_reads_plain_values_and_leaves_the_rest_open(tmp_path):
+    from makepcb.spice import cli
+    design = d.schematic().write(tmp_path)
+    assert cli.main(["draft-models", str(design), "--out", str(tmp_path / "draft.json")]) == 0
+    draft = json.loads((tmp_path / "draft.json").read_text())
+    assert draft["reviewed_by"] == "" and set(draft["instances"]) == set(d.models()["instances"])
+    assert draft["instances"]["/Main/R1"] == d.models()["instances"]["/Main/R1"] | {"origin": "drafted from the schematic value '1k': review it"}
+    assert draft["instances"]["/Main/R2"]["params"] == {"r": 100.0} and draft["instances"]["/Aux/R1"]["params"] == {"r": 10000.0}
+    for key in ("/Main/J1", "/Main/D1", "/Main/R9"):  # a connector, a diode, "10R DNP": a person decides
+        assert draft["instances"][key]["model"] is None and len(draft["instances"][key]["terminals"]) == 2
+    with pytest.raises(compiler.Blocked) as e:
+        compiler.compile_scenario(read(tmp_path), compiler.load_models((tmp_path / "draft.json").read_text()), d.SCENARIO)
+    assert e.value.reason == "manifest_not_reviewed"
+    for text, want in (("4k7", 4700.0), ("0R", 0.0), ("1R5", 1.5), ("2M2", 2.2e6), ("100", 100.0), ("47k 1%", None), ("NTC", None)):
+        assert cli.plain_value(text, "R") == want
+    for text, want in (("100n", 1e-7), ("4.7uF", 4.7e-6), ("22p", 2.2e-11), ("1u 16V", None)):
+        assert cli.plain_value(text, "C") == pytest.approx(want) if want else cli.plain_value(text, "C") is None
+
+
+HALF = ".subckt HALF top mid bot\nR1 top mid 1k\nR2 mid bot 1k\n.ends\n"
+
+
+def external(tmp_path, text=HALF, **change):
+    """A three-pin part U1 (TOP, MIDDLE, GND) with a self-authored subcircuit file next to the manifest."""
+    import hashlib
+    from makepcb.synthetic import Sch
+    sch = Sch()
+    sch.part("J1", "TwoPin", (0, 0), ["TOP", "GND"], value="CONN2")
+    sch.part("U1", "TwoPin", (20, 0), ["TOP", "MIDDLE"], value="HALF")
+    xml = sch.xml()
+    folder = tmp_path / f"ext{len(list(tmp_path.glob('ext*')))}"
+    (folder / "models").mkdir(parents=True)
+    (folder / "design.dchxml").write_bytes(xml)
+    (folder / "models" / "half.lib").write_text(text)
+    entry = {"model": "subckt:PAIR", "file": "models/half.lib", "sha256": hashlib.sha256(text.encode()).hexdigest(),
+             "origin": "self-authored for this test", "license": "Apache-2.0, redistributable",
+             "terminals": [{"ordinal": 1, "cad_pin_number": "1", "pad": "1", "net": "TOP"},
+                           {"ordinal": 2, "cad_pin_number": "2", "pad": "2", "net": "MIDDLE"}]} | change
+    manifest = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "instances": {
+        "/Main/J1": d._two("builtin:port", {}, ("TOP", "GND")), "/Main/U1": entry}}
+    (folder / "models.json").write_text(json.dumps(manifest))
+    return folder
+
+
+PAIR = ".subckt PAIR a b\nR1 a b 1k\n.ends\n"
+SCENARIO_X = {"id": "ext.divider", "analysis": {"kind": "op"}, "ground": "/Main/J1.2",
+              "sources": [{"id": "S", "volts_dc": 5.0, "series_ohm": 1000.0, "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+              "loads": [{"id": "L", "ohms": 2000.0, "positive": "/Main/U1.2", "negative": "/Main/J1.2"}],
+              "required": [{"probe": "V(MIDDLE)", "unit": "V", "measure": "dc", "min": 2.499, "max": 2.501}],  # 5 * 2k / 4k
+              "comparators": ["analytical"]}
+
+
+def blocked_ext(folder):
+    models = compiler.load_models((folder / "models.json").read_text(), folder)
+    with pytest.raises(compiler.Blocked) as e:
+        compiler.compile_scenario(graph.read(folder / "design.dchxml"), models, SCENARIO_X)
+    return e.value.verdict, e.value.reason
+
+
+def test_an_external_model_needs_its_file_digest_provenance_and_pin_count(tmp_path):
+    good = external(tmp_path, PAIR)
+    made = compiler.compile_scenario(graph.read(good / "design.dchxml"), compiler.load_models((good / "models.json").read_text(), good), SCENARIO_X)
+    part = next(p for p in json.loads(made.bsc)["parts"] if p["type"] == "subckt")
+    assert part["p"]["modelText"] == PAIR and part["p"]["pinmap"] == [0, 1]
+    assert made.node_map["external_models"]["/Main/U1"]["license"] == "Apache-2.0, redistributable"
+    assert blocked_ext(external(tmp_path, PAIR, sha256="0" * 64)) == ("ERROR", "model_digest_mismatch:/Main/U1")
+    assert blocked_ext(external(tmp_path, PAIR, license="")) == ("NOT_RUN", "model_without_provenance:/Main/U1")
+    assert blocked_ext(external(tmp_path, PAIR, file="models/absent.lib")) == ("NOT_RUN", "model_file_missing:/Main/U1")
+    assert blocked_ext(external(tmp_path, PAIR, file="../models.json")) == ("ERROR", "model_path_outside_root:/Main/U1")
+    assert blocked_ext(external(tmp_path, ".include other.lib\n" + PAIR)) == ("NOT_RUN", "model_has_includes:/Main/U1")
+    assert blocked_ext(external(tmp_path, HALF.replace("HALF", "PAIR"))) == ("ERROR", "subckt_pin_count:/Main/U1")
+    assert blocked_ext(external(tmp_path, HALF)) == ("ERROR", "subckt_not_in_file:/Main/U1:PAIR")
+    missing_root = compiler.load_models((good / "models.json").read_text())
+    with pytest.raises(compiler.Blocked) as e:
+        compiler.compile_scenario(graph.read(good / "design.dchxml"), missing_root, SCENARIO_X)
+    assert e.value.reason == "model_file_missing:/Main/U1"

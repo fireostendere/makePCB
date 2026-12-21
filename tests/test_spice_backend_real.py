@@ -126,3 +126,23 @@ def test_real_transient_design_scenario_and_its_fault(tmp_path):
     slow["instances"]["/Main/C1"]["params"]["c"] = 2e-6
     rows, verdict = design(tmp_path, "rc2", d.schematic(d.PARTS_RC), slow, d.SCENARIO_RC)
     assert verdict == "FAIL" and rows[1]["measured"] == pytest.approx(1 - math.exp(-0.5 / 1.001), abs=5e-4)
+
+
+def test_real_external_subckt_model_is_measured_and_has_no_second_engine(tmp_path):
+    import test_spice_compiler as c
+    from makepcb.spice import compiler
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    folder = c.external(tmp_path, c.PAIR)
+    models = compiler.load_models((folder / "models.json").read_text(), folder)
+    g = graph.read(folder / "design.dchxml")
+    rows = runner.run_design_scenario(g, models, c.SCENARIO_X, tmp_path / "w1", backend.find())
+    assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", "")] and rows[0]["measured"] == pytest.approx(2.5, abs=1e-6)
+    both = c.SCENARIO_X | {"comparators": ["analytical", "ngspice"]}
+    rows = runner.run_design_scenario(g, models, both, tmp_path / "w2", backend.find())
+    assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", ""), ("NOT_RUN", "vendor_model_single_engine")]
+    assert evaluate.aggregate(both, rows)["verdict"] == "NOT_RUN"  # ngspice alone ran it: that is not a comparison
+    other = c.external(tmp_path, c.PAIR.replace("1k", "2k"))  # the model file changed: the old claim fails
+    rows = runner.run_design_scenario(graph.read(other / "design.dchxml"), compiler.load_models((other / "models.json").read_text(), other),
+                                      c.SCENARIO_X, tmp_path / "w3", backend.find())
+    assert rows[0]["verdict"] == "FAIL" and rows[0]["measured"] == pytest.approx(2.0, abs=1e-6)

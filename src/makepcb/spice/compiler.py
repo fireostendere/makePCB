@@ -7,9 +7,11 @@ ideal one, and the only sources are the ones the scenario states.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .graph import Graph
 
@@ -39,30 +41,65 @@ class Compiled:
     incidence: dict[str, frozenset[tuple[str, int]]]  # solver node -> {(element, ordinal)}, from the SOURCE relation
 
 
-def load_models(text: str) -> dict:
+def load_models(text: str, root: Path | None = None) -> dict:
+    """`root`: the manifest's own folder; a model file must lie inside it."""
     doc = json.loads(text)
     if doc.get("schema") != MODELS_SCHEMA or not isinstance(doc.get("instances"), dict):
         raise ValueError(f"model manifest: schema is not {MODELS_SCHEMA}")
+    doc["_root"] = str(root) if root else None
     return doc
+
+
+def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
+    """(subcircuit name, model text) of an external model file, or the reason it may not be used."""
+    name = entry["model"].split(":", 1)[1]
+    if not entry.get("origin") or not entry.get("license"):
+        raise Blocked("NOT_RUN", f"model_without_provenance:{key}")
+    if root is None or not entry.get("file"):
+        raise Blocked("NOT_RUN", f"model_file_missing:{key}")
+    path = (Path(root) / entry["file"]).resolve()
+    if Path(root).resolve() not in path.parents:
+        raise Blocked("ERROR", f"model_path_outside_root:{key}")
+    if not path.is_file():
+        raise Blocked("NOT_RUN", f"model_file_missing:{key}")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
+        raise Blocked("ERROR", f"model_digest_mismatch:{key}")
+    text = raw.decode("utf-8", errors="replace")
+    if re.search(r"(?im)^\s*\.(include|inc|lib)\b", text):
+        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # shortcut: no transitive includes; hash each when a real model needs one
+    head = re.search(rf"(?im)^\s*\.subckt\s+{re.escape(name)}\s+(.*)$", text)
+    if not head:
+        raise Blocked("ERROR", f"subckt_not_in_file:{key}:{name}")
+    if len([t for t in head.group(1).split() if "=" not in t]) != len(entry.get("terminals") or []):
+        raise Blocked("ERROR", f"subckt_pin_count:{key}")
+    return name, text
 
 
 def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str, dict, list[tuple[str, str]]]]:
     """(instance key, model, params, [(pad, net) in model terminal order]) for every fitted, modelled part of `keys`."""
     entries = models["instances"]
+    if not models.get("reviewed_by"):
+        raise Blocked("NOT_RUN", "manifest_not_reviewed")  # a draft made from the schematic proves nothing about it
+    missing = sorted(k for k in keys if entries.get(k) is None or (entries[k].get("fitted") is not False and not entries[k].get("model")))
+    if missing:
+        raise Blocked("NOT_RUN", "missing_model:" + ",".join(missing))
     out = []
     for key in sorted(keys):
-        entry = entries.get(key)
-        if entry is None:
-            raise Blocked("NOT_RUN", f"missing_model:{key}")
+        entry = entries[key]
         if entry.get("fitted") is False:
             continue  # declared not fitted: no element, and no ideal stand-in
         model = entry.get("model")
-        if model not in BUILTIN:
+        if str(model).startswith("subckt:"):
+            name, text = _subckt(key, entry, models.get("_root"))
+            entry = entry | {"params": {"model": name, "pinmap": list(range(len(entry["terminals"]))), "modelText": text}}
+        elif model not in BUILTIN:
             raise Blocked("NOT_RUN", f"unsupported_model:{key}:{model}")
         rows = entry.get("terminals") or []
         if [r.get("ordinal") for r in rows] != list(range(1, len(rows) + 1)):
             raise Blocked("ERROR", f"terminal_order:{key}")
-        if BUILTIN[model][0] and len(rows) != len(BUILTIN[model][2]):
+        kind = "subckt" if str(model).startswith("subckt:") else BUILTIN[model][0]
+        if model in BUILTIN and kind and len(rows) != len(BUILTIN[model][2]):
             raise Blocked("ERROR", f"terminal_count:{key}")
         if len(rows) != len(graph.instances[key].pins):
             raise Blocked("NOT_RUN", f"unmapped_pins:{key}")  # a dropped pin is a dropped connection
@@ -74,7 +111,7 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
             if (found[0].pad, found[0].net) != (row.get("pad"), row.get("net")):
                 raise Blocked("ERROR", f"terminal_mismatch:{key}.{row['ordinal']}")
             ends.append((found[0].pad, found[0].net))
-        if len(set(ends)) != len(ends) and BUILTIN[model][0]:
+        if len(set(ends)) != len(ends) and kind:
             raise Blocked("ERROR", f"terminal_repeated:{key}")
         out.append((key, model, entry.get("params") or {}, ends))
     return out
@@ -167,8 +204,12 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
             terminals.append({"element": name, "ordinal": k + 1, "node": n, "owner": owner, "pad": pads[k],
                               "endpoint": endpoints[k]})  # the board pad a boundary element stands at
 
+    used_models = {}
     for key, model, params, ends in elements:
-        kind, letter, _order = BUILTIN[model]
+        kind, letter, _order = BUILTIN.get(model, ("subckt", "X", ()))
+        if kind == "subckt":
+            entry = models["instances"][key]
+            used_models[key] = {k: entry.get(k) for k in ("model", "file", "sha256", "origin", "license")}
         if kind:
             emit(kind, letter, params, [at(net, pad_id(key, pad)) for pad, net in ends], key, [pad for pad, _net in ends])
     for i, src in enumerate(scenario.get("sources", [])):
@@ -213,6 +254,7 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
         "signals": sorted(set(solver.values()))})
     node_map = {"schematic_sha256": graph.sha256, "electrical_identity": graph.identity(), "ground": ground,
                 "nets": node, "aliases": aliases, "terminals": terminals,
+                "external_models": used_models,
                 "instances": {k: graph.instances[k].value for k in sorted(keys)}}
     return Compiled(bsc, sidecar, node_map, solver, {n: frozenset(e) for n, e in incidence.items()})
 
@@ -220,21 +262,33 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
 def deck_incidence(deck: str, ground: str) -> dict[str, frozenset[tuple[str, int]]]:
     """solver node -> {(element, ordinal)} as bspice's exported SPICE deck has it; node 0 is the ground node."""
     seen: dict[str, set[tuple[str, int]]] = {}
+    inside = False  # the body of a vendor .subckt is the model's own business
     for line in deck.splitlines():
         tokens = line.split()
-        if not tokens or tokens[0][0] in "*.":
+        if not tokens or tokens[0][0] == "*":
             continue
-        if tokens[0][0].upper() not in "RCDV" or len(tokens) < 3:
+        word = tokens[0].lower()
+        if word in (".subckt", ".ends"):
+            inside = word == ".subckt"
+            continue
+        if inside or word[0] == ".":
+            continue
+        letter = word[0].upper()
+        if letter == "X" and len(tokens) >= 3:
+            name, nodes = tokens[0][1:], tokens[1:-1]  # bspice writes X<part id> <nodes> <subckt>
+        elif letter in "RCDV" and len(tokens) >= 3:
+            name, nodes = tokens[0], tokens[1:3]
+        else:
             raise Blocked("ERROR", f"deck_line_not_understood:{tokens[0]}")
-        for k, n in enumerate(tokens[1:3]):
-            seen.setdefault(ground if n == "0" else n, set()).add((tokens[0], k + 1))
+        for k, n in enumerate(nodes):
+            seen.setdefault(ground if n == "0" else n, set()).add((name, k + 1))
     return {n: frozenset(e) for n, e in seen.items()}
 
 
 def source_relation(graph: Graph, models: dict, keys: set[str] | None = None) -> dict[str, frozenset[tuple[str, str]]]:
     """net -> {(instance, pad)} straight from the schematic, for the parts (of `keys`) that become circuit elements."""
-    live = {k for k, e in models["instances"].items() if (keys is None or k in keys)
-            and e.get("fitted") is not False and BUILTIN.get(e.get("model"), (None,))[0]}
+    live = {k for k, e in models["instances"].items() if (keys is None or k in keys) and e.get("fitted") is not False
+            and (str(e.get("model")).startswith("subckt:") or BUILTIN.get(e.get("model"), (None,))[0])}
     kept = {net: frozenset(e for e in ends if e[0] in live) for net, ends in graph.nets.items()}
     return {net: ends for net, ends in kept.items() if ends}
 
