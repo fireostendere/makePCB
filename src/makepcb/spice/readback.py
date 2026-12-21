@@ -16,7 +16,7 @@ import math
 from pathlib import Path
 
 from ..board_gates import (COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, Layout, ipc2221_width_mm, neck_rise_c)
-from ..geom import distance
+from ..geom import Shape, distance
 from ..board_reader import Board, read_board
 
 READBACK_SCHEMA = "makepcb.route-readback.v1"
@@ -27,8 +27,12 @@ def _key(p: tuple[float, float], layer: int) -> tuple[float, float, int]:
     return (round(p[0], 3), round(p[1], 3), layer)
 
 
-def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: float | None):
-    """node -> [(other, ohms, edge)] for one net's traces and vias, and pad id -> node."""
+def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: float | None, cell: float = 0.5):
+    """node -> [(other, ohms, edge)] for one net's traces, vias and poured copper, and pad id -> node.
+
+    Poured copper the file holds becomes a mesh of `cell` mm squares, one sheet square of resistance per step. The
+    least-resistance path through it is a strip one cell wide, so its resistance is an upper bound of the plane's:
+    the current really spreads. A pad joins through one spoke, a via directly."""
     edges: dict[object, list] = {}
 
     def join(a: object, b: object, ohms: float, info: dict) -> None:
@@ -58,6 +62,39 @@ def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: floa
                      {"kind": "via" if via else "pad", "hole": pad.hole, "at": pad.at})
         if not pad.via:
             pads[f"{pad.owner}.{pad.number}"] = hub
+    mine = [p for p in board.pads if p.net == net]
+    for k, pour in enumerate(board.pours):
+        t = thickness.get(pour.layer)
+        if pour.net != net or not pour.poured or pour.fill is None or t is None:
+            continue  # without the poured copper in the file nothing is assumed about where it is
+        square = COPPER_RESISTIVITY_OHM_M / t
+        xs, ys = [q[0] for q in pour.outline], [q[1] for q in pour.outline]
+        cells: dict[tuple[int, int], int] = {}
+        for i in range(int((max(xs) - min(xs)) / cell) + 1):
+            for j in range(int((max(ys) - min(ys)) / cell) + 1):
+                island = pour.fill.island_at((min(xs) + (i + 0.5) * cell, min(ys) + (j + 0.5) * cell))
+                if island is not None:
+                    cells[i, j] = island
+        where = lambda i, j: (min(xs) + (i + 0.5) * cell, min(ys) + (j + 0.5) * cell)
+        for (i, j), island in cells.items():
+            for other in ((i + 1, j), (i, j + 1)):
+                a, b = where(i, j), where(*other) if other in cells else (0.0, 0.0)
+                if cells.get(other) == island and pour.fill.island_at(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)) == island:
+                    join(("cell", k, i, j), ("cell", k, *other), square, {"kind": "plane", "layer": pour.layer})
+
+        def enter(node: object, at: tuple[float, float], islands: set[int], ohms: float) -> None:
+            near = [(math.dist(at, where(*c)), c) for c, island in cells.items() if island in islands]
+            if near:
+                join(node, ("cell", k, *min(near)[1]), ohms, {"kind": "plane", "layer": pour.layer})
+        spoke = square * pour.clearance / max(pour.spoke_width, 1e-6)  # one spoke of the relief carries it all
+        for i, pad in enumerate(mine):
+            if pad.on(pour.layer):
+                enter(("pad", i), pad.at, pour.fill.islands_of(pad.shape, 1e-3),
+                      square if pad.via and pour.via_direct else square + spoke)
+        for node in [n for n in edges if isinstance(n[0], float) and n[2] == pour.layer]:
+            island = pour.fill.island_at((node[0], node[1]))
+            if island is not None:
+                enter(node, (node[0], node[1]), {island}, square)
     return edges, pads
 
 
@@ -85,14 +122,32 @@ def _copper(board: Board, net: str) -> list:
     return [sorted((s.layer, s.width, *sorted((s.a, s.b)), s.arc, s.arc_length) for s in board.segments if s.net == net),
             sorted((p.owner, p.number, sorted(p.layers) if p.layers else None, p.shape.box, p.via, p.drilled, p.hole)
                    for p in board.pads if p.net == net),
-            sorted((p.layer, p.poured, p.outline) for p in board.pours if p.net == net),
+            sorted((p.layer, p.poured, p.outline, p.clearance, p.spoke_width, p.via_direct,
+                    sorted(p.fill.rows.items()) if p.fill else None, len(p.fill.spokes) if p.fill else None)
+                   for p in board.pours if p.net == net),
             sorted((i, n) for i, n in board.layer_names.items()), board.net_classes.get(net)]
 
 
 def _near(layout: Layout, net: str, reach: float) -> list:
     """Copper of other nets within `reach` of this net's traces and vias: (gap, layer, mine, other, other's net).
-    shortcut: poured copper is not in this index, so a pour of another net is not measured; add it with the planes."""
+    Poured copper of another net counts where the file holds it: sampled every quarter of `reach`."""
     found = []
+    for pour in layout.board.pours:
+        if pour.net in (None, net) or pour.fill is None or pour.layer not in layout.layers:
+            continue
+        for item in layout.layers[pour.layer][0]:
+            if item.net != net or item.kind not in ("trace", "via", "shape"):
+                continue
+            # shortcut: the pour is sampled every reach/4 over the item's box; index the fill when a big board is slow
+            x0, y0, x1, y1 = item.shape.box
+            step, gaps = reach / 4, []
+            for i in range(int((x1 - x0 + 2 * reach) / step) + 2):
+                for j in range(int((y1 - y0 + 2 * reach) / step) + 2):
+                    q = (x0 - reach + i * step, y0 - reach + j * step)
+                    if pour.fill.island_at(q) is not None:
+                        gaps.append(distance(item.shape, Shape((q, q))))
+            if gaps and min(gaps) < reach:
+                found.append((round(max(min(gaps), 0.0), 6), layout.board.layer_name(pour.layer), item.label, "pour", pour.net))
     for layer in sorted(layout.layers):
         for a, b in layout.pairs(layer, reach):
             if (a.net == net) == (b.net == net) or None in (a.net, b.net) or not {"trace", "via", "shape"} & {a.kind, b.kind}:
@@ -143,7 +198,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         if via:
             barrel = COPPER_RESISTIVITY_OHM_M * via["board_thickness_mm"] * 1e-3 / (
                 math.pi * 1e-6 * ((via["finished_drill_mm"] / 2 + via["plating_um_min"] * 1e-3) ** 2 - (via["finished_drill_mm"] / 2) ** 2))
-        edges, pads = _graph(board, net, thickness, barrel)
+        edges, pads = _graph(board, net, thickness, barrel, stack.get("plane_cell_mm", 0.5))
         missing = [p for p in [root, *leaves] if p not in pads]
         if missing:
             say("routed", "FAIL", "no such pad on this net of the board: " + ", ".join(missing))
@@ -153,7 +208,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         if lost:
             poured = any(p.net == net and p.poured for p in board.pours)
             say("routed", "not_evaluated" if poured else "FAIL",
-                ("the path may run through a poured plane, which this check does not model: " if poured else
+                ("the path may run through a pour whose poured copper is not in the file: " if poured else
                  "no trace-and-via path from " + root + " to ") + ", ".join(lost))
             return report
         say("routed", "PASS", f"{len(leaves)} of {len(leaves)} paths from {root}")
@@ -215,6 +270,9 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         most = max(drop.values())
         if budget is None:
             say("drop", "not_evaluated", f"{most * 1e3:.2f} mV at the worst load; no drop budget was given for this net")
+        elif any(i["kind"] == "plane" for i in info_of.values()):
+            say("drop", "PASS" if most <= budget else "not_evaluated",  # a bound over the budget proves nothing
+                f"at most {most * 1e3:.2f} mV at the worst load (upper bound through poured copper), budget {budget * 1e3:.2f} mV")
         else:
             say("drop", "PASS" if most <= budget else "FAIL", f"{most * 1e3:.2f} mV at the worst load, budget {budget * 1e3:.2f} mV")
         counts["paths_checked"] += len(leaves)
@@ -239,7 +297,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
             close = [c for c in near[net] if c[0] < need - 1e-6]
             say("clearance", "FAIL" if close else "PASS",
                 f"{close[0][2]} is {close[0][0]} mm from {close[0][3]} ({close[0][4]}) on {close[0][1]}, {need} mm asked; {len(close)} such place(s)"
-                if close else f"no trace, via or pad of another net within {need} mm; pours are not measured")
+                if close else f"no trace, via, pad or poured copper of another net within {need} mm")
         if report["class_readback"] is None:
             report["differences"].append("the board file holds no net class for this net")
         elif report["class_readback"][1] + 1e-9 < max(entry["widths_mm"].values()):

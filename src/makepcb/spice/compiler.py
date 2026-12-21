@@ -89,7 +89,7 @@ def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
     head = re.search(rf"(?im)^\s*\.subckt\s+{re.escape(name)}\s+(.*)$", text)
     if not head:
         raise Blocked("ERROR", f"subckt_not_in_file:{key}:{name}")
-    if len([t for t in head.group(1).split() if "=" not in t]) != len(entry.get("terminals") or []):
+    if len([t for t in head.group(1).split() if "=" not in t]) != len({r.get("terminal", r.get("ordinal")) for r in entry.get("terminals") or []}):
         raise Blocked("ERROR", f"subckt_pin_count:{key}")
     return name, text
 
@@ -112,7 +112,8 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
         model = entry.get("model")
         if str(model).startswith("subckt:"):
             name, text = _subckt(key, entry, models.get("_root"))
-            entry = entry | {"params": {"model": name, "pinmap": list(range(len(entry["terminals"]))), "modelText": text}}
+            entry = entry | {"params": {"model": name, "pinmap": list(range(len({r.get("terminal", r.get("ordinal")) for r in entry["terminals"]}))),
+                                       "modelText": text}}
         elif model not in BUILTIN:
             raise Blocked("NOT_RUN", f"unsupported_model:{key}:{model}")
         rows = entry.get("terminals") or []

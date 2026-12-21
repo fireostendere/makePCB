@@ -1,6 +1,7 @@
 """S6b: a routed candidate read back against an approved proposal, and the same scenarios on the real copper."""
 from __future__ import annotations
 
+import math
 import copy
 import json
 
@@ -229,3 +230,48 @@ def test_clearance_comes_from_the_voltage_table_and_is_measured_on_the_route(tmp
     assert verdict == {"GND": "PASS", "VIN": "PASS", "VLOAD": "FAIL"} and full["status"] == "FAIL"
     assert {n for n, r in eco["nets"].items() if r["execution"] == "executed"} == {"VLOAD"}  # the neighbour came close
     assert eco["nets"]["VLOAD"]["checks"] == full["nets"]["VLOAD"]["checks"]
+
+
+def plane_board(fill=True):
+    """The T board with its return on a bottom pour instead of traces."""
+    from makepcb.synthetic import Pcb
+    pcb = Pcb((40.0, 25.0))
+    pcb.comp("J1", "Header", (3, 5), {1: "VIN", 2: "GND"})
+    pcb.comp("F1", "Chip", (8, 10), {1: "VIN", 2: "VLOAD"})
+    pcb.comp("J2", "Header", (30, 10), {1: "VLOAD", 2: "GND"})
+    pcb.comp("J3", "Header", (30, 20), {1: "VLOAD", 2: "GND"})
+    pcb.trace("VIN", [(1.73, 5), (1.73, 10, 0, 1.0), (7, 10, 0, 1.0)])
+    pcb.trace("VLOAD", [(9, 10), (20, 10, 0, 1.0), (28.73, 10, 0, 1.0)])
+    pcb.trace("VLOAD", [(20, 10), (20, 20, 0, 1.0), (28.73, 20, 0, 1.0)])
+    pcb.pour(1, net="GND", fill=([(1.0, 1.0, 39.0, 24.0, 0)], []) if fill else None)
+    return pcb
+
+
+def test_a_return_through_poured_copper_is_routed_and_its_drop_is_an_upper_bound(tmp_path, approved):
+    report, verdicts = check(tmp_path, approved, plane_board(), "plane", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 1.0}})
+    assert verdicts["GND"] == {"routed": "PASS", "width": "PASS", "via": "PASS", "drop": "PASS"}
+    assert "upper bound" in next(c["detail"] for c in report["nets"]["GND"]["checks"] if c["check"] == "drop")
+    sheet = readback.COPPER_RESISTIVITY_OHM_M / (1.0 * readback.MIL_PER_OZ * readback.MM_PER_MIL * 1e-3)  # one square, 1 oz
+    for path in report["nets"]["GND"]["paths"]:
+        far = {"J2.2": (27.0, 5.0), "J3.2": (27.0, 15.0)}[path["to"] if path["from"] == "J1.2" else path["from"]]
+        true_floor = sheet * math.hypot(*far) / 23.0  # the whole 23 mm of plane carrying it evenly: less than any real path
+        strip = sheet * (sum(far) / 0.5 + 6)  # the one-cell staircase plus the two spokes and entries
+        assert true_floor < path["ohms"] <= strip, (path, true_floor, strip)
+    tight, v = check(tmp_path, approved, plane_board(), "tight", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 0.001}})
+    assert v["GND"]["drop"] == "not_evaluated" and tight["status"] == "not_evaluated"  # a bound over the budget is no FAIL
+    _r, v = check(tmp_path, approved, plane_board(fill=False), "unfilled")
+    assert v["GND"] == {"routed": "not_evaluated"}  # no poured copper in the file: nothing is assumed
+
+
+def test_poured_copper_of_another_net_counts_for_clearance(tmp_path):
+    real()
+    out = evidence(tmp_path, "both", BOTH)[0]
+    path = tmp_path / "stack_c.json"
+    path.write_text(json.dumps(d.STACK | TABLE))
+    proposal = classes.propose(out, path)
+    board = d.board_t(1.0)
+    board.comp("R7", "Chip", (14, 14), {1: "SIG_A", 2: "SIG_B"})
+    board.pour(0, net="SIG_A", fill=([(11.0, 10.6, 18.0, 12.0, 0)], []), box=(11.0, 10.6, 18.0, 12.0))  # 0.1 mm from the trunk
+    report = readback.verify_route(proposal, proposal["proposal_id"], board.write(tmp_path, "poured.dipxml"), d.STACK | TABLE, d.REQUIREMENTS)
+    found = {n: next(c for c in r["checks"] if c["check"] == "clearance") for n, r in report["nets"].items()}
+    assert found["VLOAD"]["verdict"] == "FAIL" and "pour" in found["VLOAD"]["detail"] and found["VIN"]["verdict"] == "PASS"

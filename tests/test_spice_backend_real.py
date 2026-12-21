@@ -272,3 +272,49 @@ def test_real_inductor_is_a_short_at_the_operating_point(tmp_path):
                 "required": [{"probe": "V(MID)", "unit": "V", "measure": "dc", "min": 2.499, "max": 2.501}]}
     rows = runner.run_design_scenario(graph.read(sch.write(tmp_path)), models, scenario, tmp_path / "w", backend.find())
     assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", ""), ("PASS", "")]
+
+
+def test_real_averaged_buck_settles_where_its_divider_says(tmp_path):
+    """5 V in, the self-authored averaged regulator on two paralleled input pads, 76.8k / 24k feedback: 3.36 V."""
+    import hashlib
+    import shutil
+    import spice_design as d
+    from makepcb.spice import compiler
+    from makepcb.synthetic import Sch
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    sch = Sch()
+    sch.part("J1", "TwoPin", (0, 0), ["VIN", "GND"], value="CONN2")
+    sch.part("U1", "SixPin", (20, 0), ["FB", "VIN", "VIN", "GND", "SW", "BST"], value="BUCK")
+    for i, (ref, value, nets) in enumerate((("L1", "4.7u", ("SW", "OUT")), ("C1", "44u", ("OUT", "GND")), ("R1", "76.8k", ("OUT", "FB")),
+                                            ("R2", "24k", ("FB", "GND")), ("R3", "6.6", ("OUT", "GND")), ("C2", "100n", ("BST", "SW")))):
+        sch.part(ref, "TwoPin", (40 + 20 * i, 0), list(nets), value=value)
+    design = sch.write(tmp_path)
+    shutil.copy(Path(__file__).parent / "fixtures" / "spice" / "avgbuck.lib", tmp_path / "avgbuck.lib")
+    g = graph.read(design)
+    file = {"file": "avgbuck.lib", "sha256": hashlib.sha256((tmp_path / "avgbuck.lib").read_bytes()).hexdigest(),
+            "origin": "self-authored in makePCB", "license": "Apache-2.0"}
+    rows = lambda key, which: [{"ordinal": i + 1, "terminal": t, "cad_pin_number": p.number, "pad": p.pad, "net": p.net}
+                               for i, (p, t) in enumerate(zip(g.instances[key].pins, which))]
+    two = lambda model, params, nets: d._two(model, params, nets)
+    models = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "_root": str(tmp_path), "instances": {
+        "/Main/J1": two("builtin:port", {}, ("VIN", "GND")),
+        "/Main/U1": {"model": "subckt:AVGBUCK", **file, "terminals": rows("/Main/U1", (1, 2, 2, 3, 4, 5))},
+        "/Main/L1": two("builtin:L", {"l": 4.7e-6}, ("SW", "OUT")), "/Main/C1": two("builtin:C", {"c": 44e-6}, ("OUT", "GND")),
+        "/Main/R1": two("builtin:R", {"r": 76800.0}, ("OUT", "FB")), "/Main/R2": two("builtin:R", {"r": 24000.0}, ("FB", "GND")),
+        "/Main/R3": two("builtin:R", {"r": 6.6}, ("OUT", "GND")), "/Main/C2": two("builtin:C", {"c": 1e-7}, ("BST", "SW"))}}
+    scenario = {"id": "buck.start", "analysis": {"kind": "tran", "stop": "50m", "max_step": "20u"}, "ground": "/Main/J1.2", "loads": [],
+                "sources": [{"id": "S", "step": {"from": 0.0, "to": 5.0, "delay_s": 0.001, "rise_s": 1e-4}, "series_ohm": 0.05,
+                             "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+                "required": [{"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.0009, "min": -0.01, "max": 0.01},
+                             {"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.04, "min": 3.35, "max": 3.37}],
+                "comparators": ["analytical"]}
+    got = runner.run_design_scenario(g, models, scenario, tmp_path / "w", backend.find())
+    assert [(r["verdict"], r["reason"]) for r in got] == [("PASS", ""), ("PASS", "")], got
+    assert got[1]["measured"] == pytest.approx(3.36, abs=0.002)  # 0.8 V * (1 + 76.8k / 24k)
+    models["instances"]["/Main/R1"]["params"]["r"] = 75000.0  # the earlier divider of the same design: 3.30 V
+    assert runner.run_design_scenario(g, models, scenario, tmp_path / "w2", backend.find())[1]["verdict"] == "FAIL"
+    models["instances"]["/Main/U1"]["terminals"] = rows("/Main/U1", (1, 2, 2, 3, 4, 4))  # five model pins, four mapped
+    with pytest.raises(compiler.Blocked) as e:
+        compiler.compile_scenario(g, models, scenario)
+    assert e.value.reason == "subckt_pin_count:/Main/U1"

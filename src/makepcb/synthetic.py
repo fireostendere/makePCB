@@ -77,6 +77,29 @@ SCHEMATIC_LIBRARY = """
   </Pins>
   <Shapes><Shape Type="Rectangle"><Points><Point X="-2.54" Y="-2"/><Point X="2.54" Y="2"/>
   </Points></Shape></Shapes></Part></Component>
+ <Component Id="7" ComponentStyle="SixPin"><Part Id="0" RefDes="U" PartType="Normal">
+  <Pattern Style="Chip"/><Pins>
+   <Pin X="-2.54" Y="-2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="1">
+    <Name>1</Name><PadNumber>1</PadNumber></Pin>
+   <Pin X="-2.54" Y="0.0" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="2">
+    <Name>2</Name><PadNumber>2</PadNumber></Pin>
+   <Pin X="-2.54" Y="2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="3">
+    <Name>3</Name><PadNumber>3</PadNumber></Pin>
+   <Pin X="2.54" Y="-2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="4">
+    <Name>4</Name><PadNumber>4</PadNumber></Pin>
+   <Pin X="2.54" Y="0.0" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="5">
+    <Name>5</Name><PadNumber>5</PadNumber></Pin>
+   <Pin X="2.54" Y="2.54" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="6">
+    <Name>6</Name><PadNumber>6</PadNumber></Pin>
+  </Pins>
+  <Shapes><Shape Type="Rectangle"><Points><Point X="-2.54" Y="-4"/><Point X="2.54" Y="4"/>
+  </Points></Shape></Shapes></Part></Component>
 </Components></Library>"""
 
 

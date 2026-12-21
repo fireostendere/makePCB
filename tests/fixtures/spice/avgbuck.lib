@@ -1,0 +1,21 @@
+* Averaged step-down regulator, self-authored for makePCB (Apache-2.0). Not a model of any real part:
+* it settles where fb equals vref and starts softly, and says nothing of ripple, efficiency, limits or stability.
+* The duty is an integrator of (reference - fb), held between 0 and dmax, idle while vin is under uvlo;
+* the reference rises to vref over about tss; the switch node is duty * vin; the input draws duty * I(sw).
+.subckt AVGBUCK fb vin gnd sw bst vref=0.8 dmax=0.95 gain=1m uvlo=3.5 tss=1m
+Bss gnd ss I = v(vin,gnd) > uvlo ? 1u : -1m * v(ss,gnd)
+Css ss gnd {1u * tss}
+Dss ss one DCLAMP
+Vone one gnd 1
+Bint gnd d I = v(vin,gnd) > uvlo ? gain * (vref * min(max(v(ss,gnd), 0), 1) - v(fb,gnd)) : -1m * v(d,gnd)
+Cint d gnd 1u
+Rint d gnd 1g
+Dhi d hi DCLAMP
+Vhi hi gnd {dmax}
+Dlo gnd d DCLAMP
+Bsw x gnd V = min(max(v(d,gnd), 0), dmax) * v(vin,gnd)
+Vs x sw 0
+Bin vin gnd I = min(max(v(d,gnd), 0), dmax) * i(Vs)
+Rbst bst sw 1meg
+.model DCLAMP D(is=1e-9 n=0.02)
+.ends
