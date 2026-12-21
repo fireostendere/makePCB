@@ -23,7 +23,7 @@ from .board_reader import Board, BoardText, Pad, Pour, Segment
 from .geom import Point, Shape, point_segment_distance, polygon_area, transform
 from .schematic_reader import Net, Part, Pin, Schematic, Sheet, Wire, WireEnd
 
-SUFFIXES = (".epro", ".eprj")
+SUFFIXES = (".epro", ".eprj", ".epro2")
 MIL = 0.0254
 ARC_STEP = math.radians(15)  # an arc is laid as chords no longer than this turn
 TOP, BOTTOM, OUTLINE, MULTI = 1, 2, 11, 12
@@ -95,6 +95,10 @@ def load(path: Path) -> Project:
         raise ValueError(f"{path}: not an EasyEDA Pro project (.epro archive or .eprj database)")
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
+        stream = sorted(n for n in names if n.endswith(".epru"))
+        if stream:  # the archive of editor 3: one stream of records with named fields
+            _stream(project, archive.read(stream[0]).decode("utf-8"))
+            return project
         if "project.json" not in names:
             raise ValueError(f"{path}: no project.json; this EasyEDA archive is not the .epro export")
         index = json.loads(archive.read("project.json"))
@@ -120,6 +124,118 @@ def load(path: Path) -> Project:
             if target is not None and dot:
                 target[stem] = _rows(archive.read(name).decode("utf-8"))
     return project
+
+
+def _stream(project: Project, text: str) -> None:
+    """Editor 3's records, `{"type", "id"}||{fields}|` a line, turned into the rows the older forms hold, so that
+    one reader serves all three. A sheet and a symbol have Y down there and are turned over to match."""
+    docs: list[tuple[dict[str, Any], list[tuple[dict[str, Any], Any]]]] = []
+    for line in text.splitlines():
+        head, mark, body = line.partition("||")
+        if not mark or not head.startswith("{"):
+            continue
+        record = json.loads(head)
+        fields = json.loads(body.rstrip("|")) if body.rstrip("|") else {}
+        if record.get("type") == "DOCHEAD":
+            docs.append((fields, []))
+        elif docs:
+            docs[-1][1].append((record, fields))
+    sheets: list[tuple[int, str, str, Rows]] = []
+    board_of: dict[str, str] = {}  # schematic id or board document id -> the id of its "board" (a pairing)
+    for head, records in docs:
+        kind, uuid = head.get("docType"), str(head.get("uuid"))
+        meta = next((f for r, f in records if r.get("type") == "META"), {})
+        project.names[uuid] = str(meta.get("title", ""))
+        rows: Rows = []
+        if kind == "DEVICE":
+            project.devices[uuid] = dict(meta.get("attributes") or {})
+        elif kind == "SCH":
+            board_of[uuid] = str(meta.get("board") or "")
+        elif kind in ("PCB", "FOOTPRINT"):
+            if kind == "PCB":
+                board_of[uuid] = str(meta.get("board") or "")
+            for r, f in records:
+                t, i = r.get("type"), r.get("id")
+                key = json.loads(i) if isinstance(i, str) and i.startswith("[") else None
+                if t == "LAYER" and key:
+                    rows.append(["LAYER", key[1], f.get("layerType"), f.get("layerName"), 3 if f.get("use") else 0])
+                elif t == "COMPONENT":
+                    rows.append(["COMPONENT", i, 0, f.get("layerId"), f.get("x"), f.get("y"), f.get("angle"), f.get("attrs") or {}, 0])
+                elif t == "ATTR":
+                    rows.append(["ATTR", i, 0, f.get("parentId") or "", f.get("layerId"), f.get("x"), f.get("y"), f.get("key"),
+                                 f.get("value"), f.get("keyVisible"), f.get("valueVisible"), f.get("fontFamily"),
+                                 f.get("fontSize"), f.get("strokeWidth"), 0, 0, 0, f.get("angle")])
+                elif t == "PAD":
+                    hole, land = f.get("hole"), f.get("defaultPad") or {}
+                    shape = ["POLY", land.get("path")] if "path" in land else \
+                        [land.get("padType"), land.get("width"), land.get("height"), land.get("radius", 0)]
+                    rows.append(["PAD", i, 0, f.get("netName"), f.get("layerId"), f.get("num"), f.get("centerX"), f.get("centerY"),
+                                 f.get("padAngle"), [hole.get("holeType"), hole.get("width"), hole.get("height")] if hole else None,
+                                 shape])
+                elif t == "PAD_NET" and key:
+                    rows.append(["PAD_NET", key[1], key[2], f.get("padNet")])
+                elif t == "VIA":
+                    rows.append(["VIA", i, 0, f.get("netName"), "", f.get("centerX"), f.get("centerY"), f.get("holeDiameter"),
+                                 f.get("viaDiameter")])
+                elif t == "LINE":
+                    rows.append(["LINE", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
+                                 f.get("endY"), f.get("width"), 0])
+                elif t == "ARC" and "arcAngle" in f:
+                    rows.append(["ARC", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
+                                 f.get("endY"), f.get("arcAngle"), f.get("width"), 0])
+                elif t == "POLY":
+                    rows.append(["POLY", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), f.get("path"), 0])
+                elif t == "FILL":
+                    rows.append(["FILL", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), 0, f.get("path")])
+                elif t == "POUR":
+                    rows.append(["POUR", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), f.get("name"), f.get("order"),
+                                 f.get("path")])
+                elif t == "POURED" and key:
+                    rows.append(["POURED", "", key[1]])
+                elif t == "NET" and key:
+                    rows.append(["NET", key[1], None, None, 1, f.get("differentialName"), f.get("isPositiveNet"), None])
+                elif t == "RULE" and key:
+                    context = f.get("ruleContext") or {}
+                    if key[1] == "SAFE" and context.get("safeSpacing"):
+                        rows.append(["RULE", "1", key[2], 1, ["mm", context["safeSpacing"][0].get("content")]])
+                    elif key[1] == "TRACK" and (context.get("track") or {}).get("content"):
+                        rows.append(["RULE", "3", key[2], 1, ["mm", context["track"]["content"][0].get("stroMin")]])
+            (project.boards if kind == "PCB" else project.footprints)[uuid] = rows
+        elif kind == "SYMBOL":
+            rows.append(["HEAD", {"symbolType": meta.get("docType", PART)}])
+            section = None
+            for r, f in sorted(((r, f) for r, f in records if r.get("type") == "PIN"), key=lambda rf: str(rf[1].get("partId"))):
+                if f.get("partId") != section:
+                    section = f.get("partId")
+                    rows.append(["PART", section])
+                rows.append(["PIN", r.get("id"), 1, None, f.get("x"), -(f.get("y") or 0), f.get("length"), -(f.get("rotation") or 0)])
+            old = {"Pin Number": "NUMBER", "Pin Name": "NAME"}
+            rows += [["ATTR", r.get("id"), f.get("parentId"), old.get(f.get("key"), f.get("key")), f.get("value")]
+                     for r, f in records if r.get("type") == "ATTR" and f.get("parentId")]
+            project.symbols[uuid] = rows
+        elif kind == "SCH_PAGE":
+            runs: dict[str, list[list[float]]] = {}
+            for r, f in records:
+                t = r.get("type")
+                if t == "COMPONENT":
+                    rows.append(["COMPONENT", r.get("id"), "" if str(f.get("partId", "")).startswith("pid") else f.get("partId"),
+                                 f.get("x"), -(f.get("y") or 0), f.get("rotation"), 1 if f.get("isMirror") else 0])
+                elif t == "ATTR":
+                    rows.append(["ATTR", r.get("id"), f.get("parentId"), f.get("key"), f.get("value")])
+                elif t == "WIRE":
+                    runs[str(r.get("id"))] = []
+                elif t == "LINE" and str(f.get("lineGroup")) in runs:
+                    runs[str(f["lineGroup"])].append([f.get("startX"), -(f.get("startY") or 0), f.get("endX"), -(f.get("endY") or 0)])
+            rows += [["WIRE", wire, run] for wire, run in runs.items()]
+            sheets.append((int(meta.get("zIndex") or 0), str(meta.get("schematic") or ""), uuid, rows))
+    for order, schematic, uuid, rows in sorted(sheets, key=lambda s: (s[1], s[0], s[2])):
+        key = f"{schematic}/{order:04d}-{uuid}"
+        project.sheets[key] = rows
+        project.names[key] = project.names.get(uuid, "")
+    by_pairing = {pairing: sch for sch, pairing in board_of.items() if sch not in project.boards and pairing}
+    for board in project.boards:
+        if board_of.get(board) in by_pairing:
+            project.pairs[board] = by_pairing[board_of[board]]
 
 
 def _path(raw: list[Any]) -> tuple[list[Point], bool]:
@@ -390,6 +506,24 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             strokes.append((SIDE_LAYERS[row[4]], Shape(_mm(points + points[:1] if closed else points), row[5] * MIL / 2),
                             f"board {SIDE_LAYERS[row[4]]} line #{row[1]}"))
 
+    drawn_copper = 0
+    for row in by_kind.get("FILL", []):  # id, group, net, layer, line width, ?, [outline, holes...]
+        ring = _path(row[7][0])[0] if row[4] in index and len(row) > 7 and row[7] else []
+        if len(ring) >= 3:
+            # shortcut: holes cut in a fill (its further paths) are not kept, read them when a board has one
+            shape = Shape(tuple(_mm(ring)), filled=True)
+            pads.append(Pad("copper shape", str(row[1]), row[3] or None, frozenset({index[row[4]]}), shape, shape.centre(),
+                            copper=True))
+            drawn_copper += 1
+
+    keepouts = []
+    for row in by_kind.get("REGION", []):  # id, group, layer, line width, what it prohibits, [outline]
+        ring = _path(row[6][0])[0] if len(row) > 6 and row[6] else []
+        # of what a region prohibits (EasyEDA's format pages) only routing keeps copper out: 1 routing and fills, 5 routing.
+        # A region that prohibits pours alone (7) or parts (2) is no copper keep-out
+        if len(ring) >= 3 and {1, 5} & set(row[5] or ()) and (row[3] in index or row[3] == MULTI):
+            keepouts.append((None if row[3] == MULTI else frozenset({index[row[3]]}), Shape(tuple(_mm(ring)), filled=True)))
+
     rings = _rings(edge)
     # shortcut: cut-outs inside the board (the smaller rings) are not kept, the Board has one outline
     outline = _mm(max(rings, key=lambda r: abs(polygon_area(r)))) if rings else ()
@@ -416,16 +550,21 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         elif kind == "3" and len(value) > 1:
             sizes[None] = {"MinTrace": float(value[1]) * MIL}
     net_rows = by_kind.get("NET", [])
+    halves: dict[str, dict[bool, str]] = {}
+    for row in net_rows:  # name, ?, ?, ?, the pair it belongs to, 1 for the pair's positive net
+        if len(row) > 6 and row[5]:
+            halves.setdefault(str(row[5]), {})[bool(row[6])] = str(row[1])
+    diff_pairs = [(pair[True], pair[False], 0.0) for pair in halves.values() if len(pair) == 2]
     stats.update(components=len(parts), bottom_components=bottom_parts, footprints_missing=missing, arc_segments_as_chords=arcs,
                  outline_arcs_as_chords=0, trace_points_with_via=0,
                  lines_off_copper=off_copper, pad_shapes_as_rectangle=unknown, nets=len(net_rows),
-                 via_marks_not_drilled=0, copper_shapes=0, drc_done=False, design_errors=0,
+                 via_marks_not_drilled=0, copper_shapes=drawn_copper, drc_done=False, design_errors=0,
                  pour_fills_not_read=sum(poured.values()), source="EasyEDA Pro")
     return Board(
         path=given, source_sha256=project.sha256, outline=outline, layers=layers, layer_names=layer_names,
         pads=pads, segments=segments, turns=[], pours=pours, texts=texts, strokes=strokes, holes=holes,
         ratlines=0, ratline_ends=[], clearances=clearances, silk_clearance=None, class_clearance=None,
-        stats=stats, sizes=sizes, parts=parts, footprints=footprints,
+        stats=stats, sizes=sizes, parts=parts, footprints=footprints, diff_pairs=diff_pairs, keepouts=keepouts,
     )
 
 

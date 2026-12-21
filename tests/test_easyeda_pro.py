@@ -349,3 +349,106 @@ def test_an_edit_that_does_not_fit_leaves_no_file(tmp_path, epro):
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"schema": "makepcb.edits.v1", "source_sha256": "0" * 64, "edits": edits_for(read_board(epro))}))
     assert main([str(epro), str(plan), "--out", str(out)]) == 2 and not out.exists()  # made from another revision
+
+
+# --- the archive of editor 3, and what else a board holds ------------------------------------------------------------
+
+def stream(kind, uuid, meta, rows):
+    """The rows above as editor 3 writes them: records with named fields, a sheet and a symbol with Y down."""
+    out = [({"type": "DOCHEAD"}, {"docType": kind, "uuid": uuid}), ({"type": "META", "id": "META"}, meta)]
+    for r in rows:
+        t, f = r[0], None
+        key = lambda *k: json.dumps([t, *k])  # noqa: E731, B023
+        if kind in ("PCB", "FOOTPRINT"):
+            if t == "LAYER":
+                out.append(({"type": t, "id": key(r[1])}, {"layerType": r[2], "layerName": r[3], "use": bool(r[4] & 1)}))
+            elif t == "COMPONENT":
+                f = {"layerId": r[3], "x": r[4], "y": r[5], "angle": r[6], "attrs": {}}
+            elif t == "ATTR":
+                f = {"parentId": r[3], "layerId": r[4], "x": r[5], "y": r[6], "key": r[7], "value": r[8], "fontSize": 45, "strokeWidth": 6}
+            elif t == "PAD":
+                land = {"padType": "POLYGON", "path": r[10][1]} if r[10][0] == "POLY" else \
+                    {"padType": r[10][0], "width": r[10][1], "height": r[10][2]}
+                f = {"netName": r[3], "layerId": r[4], "num": r[5], "centerX": r[6], "centerY": r[7], "padAngle": r[8],
+                     "hole": {"holeType": r[9][0], "width": r[9][1], "height": r[9][2]} if r[9] else None, "defaultPad": land}
+            elif t == "PAD_NET":
+                out.append(({"type": t, "id": key(r[1], r[2], "x")}, {"padNet": r[3]}))
+            elif t == "VIA":
+                f = {"netName": r[3], "centerX": r[5], "centerY": r[6], "holeDiameter": r[7], "viaDiameter": r[8]}
+            elif t == "LINE":
+                f = {"netName": r[3], "layerId": r[4], "startX": r[5], "startY": r[6], "endX": r[7], "endY": r[8], "width": r[9]}
+            elif t == "POLY":
+                f = {"netName": r[3], "layerId": r[4], "width": r[5], "path": r[6]}
+            elif t == "POUR":
+                f = {"netName": r[3], "layerId": r[4], "width": r[5], "name": r[6], "order": r[7], "path": r[8]}
+            elif t == "POURED":
+                out.append(({"type": t, "id": key(r[2])}, {"pourFill": []}))
+            elif t == "NET":
+                out.append(({"type": t, "id": key(r[1])}, {"differentialName": r[5], "isPositiveNet": bool(r[6])}))
+            elif t == "RULE" and r[1] == "1":
+                out.append(({"type": t, "id": json.dumps([t, "SAFE", r[2]])}, {"ruleContext": {"safeSpacing": [{"content": r[4][1]}]}}))
+            elif t == "RULE":
+                out.append(({"type": t, "id": json.dumps([t, "TRACK", r[2]])}, {"ruleContext": {"track": {"content": [{"stroMin": r[4][1]}]}}}))
+        elif kind == "SYMBOL":
+            if t == "PIN":
+                f = {"partId": "S.1", "x": r[4], "y": -r[5], "length": r[6], "rotation": -r[7]}
+            elif t == "ATTR":
+                f = {"parentId": r[2], "key": {"NUMBER": "Pin Number", "NAME": "Pin Name"}.get(r[3], r[3]), "value": r[4]}
+        elif t == "COMPONENT":
+            f = {"partId": r[2] or "pid1", "x": r[3], "y": -r[4], "rotation": r[5], "isMirror": bool(r[6])}
+        elif t == "ATTR":
+            f = {"parentId": r[2], "key": r[3], "value": r[4]}
+        elif t == "WIRE":
+            out.append(({"type": t, "id": r[1]}, {}))
+            out += [({"type": "LINE", "id": f"{r[1]}-{i}"}, {"lineGroup": r[1], "startX": a, "startY": -b, "endX": c, "endY": -d})
+                    for i, (a, b, c, d) in enumerate(r[2])]
+        if f is not None:
+            out.append(({"type": t, "id": r[1]}, f))
+    return "".join(f"{json.dumps(h)}||{json.dumps(f)}|\n" for h, f in out)
+
+
+def test_the_archive_of_editor_3_reads_as_the_same_project(project, tmp_path):
+    from makepcb.schematic_reader import read_schematic
+    path = tmp_path / "full.epro2"
+    rows = [r for r in board() if r[0] != "ARC"]  # no routed arc of that editor was seen: its fields are not guessed
+    parts = [stream("BOARD", "pair1", {"title": "main"}, []), stream("SCH", "sch1", {"title": "Main", "board": "pair1"}, []),
+             stream("PCB", "b1", {"title": "PCB1", "board": "pair1"}, rows),
+             stream("PCB", "b2", {"title": "PCB1_1", "board": ""}, rows),  # a copy of the board tied to no schematic
+             stream("SCH_PAGE", "u1", {"title": "Power", "schematic": "sch1", "zIndex": 1}, sheet()),
+             stream("FOOTPRINT", "fp-r", {"title": "R0603"}, R0603), stream("FOOTPRINT", "fp-j", {"title": "HDR"}, HEADER),
+             stream("DEVICE", "dev-fp-r", {"title": "R", "attributes": {"Footprint": "fp-r", "Value": "10k"}}, []),
+             stream("DEVICE", "dev-fp-j", {"title": "J", "attributes": {"Footprint": "fp-j"}}, []),
+             stream("SYMBOL", "sym-frame", {"title": "frame", "docType": 20}, [])]
+    parts += [stream("SYMBOL", name, {"title": name, "docType": kind}, sym)
+              for name, kind, sym in (("sym-r", 2, TWO_PIN), ("sym-j", 2, BENT), ("sym-flag", 18, FLAG), ("sym-port", 19, PORT))]
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("full.epru", "".join(parts))
+    old, new = read_board(project), read_board(tmp_path / "full.epro2#PCB1")
+    facts = lambda b: sorted((p.owner, p.number, p.net or "", tuple(sorted(p.layers or ())), p.at, round(p.hole, 6)) for p in b.pads)  # noqa: E731
+    assert facts(new) == facts(old) and new.outline == old.outline and len(new.pours) == 1
+    assert [s for s in new.segments] == [s for s in old.segments if not s.arc]
+    assert new.clearances == old.clearances and new.sizes == old.sizes
+    nets = lambda s: sorted((n.name, sorted((s.parts[p].refdes, s.parts[p].pins[i].number) for p, i in n.pins)) for n in s.nets)  # noqa: E731
+    assert nets(read_schematic(tmp_path / "full.epro2#PCB1")) == nets(read_schematic(project))
+    by_id = {g.id: g for g in run_gates(tmp_path / "full.epro2#PCB1")}
+    assert by_id["PCB-NETLIST"].status == "PASS", by_id["PCB-NETLIST"].findings
+
+
+def test_copper_fills_and_declared_pairs_are_read(tmp_path):
+    rows = board() + [["FILL", "e90", 0, "GND", 1, 0.2, 0, [["R", 1700, 300, 100, 50, 0, 0]], 0],
+                      ["FILL", "e91", 0, "", 3, 0.2, 0, [["R", 0, 0, 10, 10, 0, 0]], 0],  # silk: no copper
+                      ["REGION", "e92", 0, 1, 0.2, [5], [["R", 100, 900, 50, 50, 0, 0]], 0],
+                      ["REGION", "e93", 0, 2, 0.2, [7], [["R", 100, 900, 50, 50, 0, 0]], 0],  # no pours here: tracks may pass
+                      ["NET", "USB_P", None, None, 1, "USB", 1, None], ["NET", "USB_N", None, None, 1, "USB", 0, None]]
+    path = tmp_path / "more.epro"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("project.json", json.dumps({"pcbs": {"b1": "PCB1"}}))
+        z.writestr("PCB/b1.epcb", text(rows))
+        z.writestr("FOOTPRINT/fp-r.efoo", text(R0603))
+        z.writestr("FOOTPRINT/fp-j.efoo", text(HEADER))
+    b = read_board(path)
+    copper = [p for p in b.pads if p.copper]
+    assert [(p.net, p.layers) for p in copper] == [("GND", frozenset({0}))] and b.stats["copper_shapes"] == 1
+    assert copper[0].shape.filled and copper[0].shape.box == pytest.approx((1700 * MIL, 250 * MIL, 1800 * MIL, 300 * MIL))
+    assert b.diff_pairs == [("USB_P", "USB_N", 0.0)]
+    assert [(on, area.box) for on, area in b.keepouts] == [(frozenset({0}), pytest.approx((100 * MIL, 850 * MIL, 150 * MIL, 900 * MIL)))]

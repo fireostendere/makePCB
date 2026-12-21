@@ -172,6 +172,8 @@ def write_edits(source: Path, edits: list[dict[str, Any]], destination: Path) ->
     """`source` may name one board as project.eprj#PCB1. Raises ValueError and leaves no file when the copy read
     back is not the board the edits describe."""
     real, name = easyeda_pro._named(source, None)
+    if real.suffix.lower() == ".epro2":
+        raise ValueError("an .epro2 archive is read, not written: export the project from EasyEDA Pro as .epro")
     if destination.resolve() == real.resolve():
         raise ValueError("the source project is never written: give another --out")
     before = hashlib.sha256(real.read_bytes()).hexdigest()
