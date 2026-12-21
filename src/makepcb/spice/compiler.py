@@ -237,7 +237,11 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
         return f"{node[net]}{local}"
 
     def pad_id(key_or_endpoint: str, pad: str | None = None) -> str:
-        return key_or_endpoint.rsplit("/", 1)[1] + (f".{pad}" if pad is not None else "")
+        """ "RefDes.pad" as the board names it."""
+        if pad is None:
+            key_or_endpoint, pad = _ENDPOINT.match(key_or_endpoint).groups()
+        named = [p.board for p in graph.instances[key_or_endpoint].pins if p.pad == pad and p.board]
+        return f"{key_or_endpoint.rsplit('/', 1)[1]}.{named[0] if named else pad}"
     incidence: dict[str, set[tuple[str, int]]] = {}
     count: dict[str, int] = {}
 
@@ -250,7 +254,9 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
             labels.append({"name": n, "at": [x, 4 * k]})
             incidence.setdefault(n, set()).add((name, k + 1))
             terminals.append({"element": name, "ordinal": k + 1, "node": n, "owner": owner, "pad": pads[k],
-                              "also": (more or [[]] * len(nodes))[k], "endpoint": endpoints[k] if k < len(endpoints) else None})  # the board pad a boundary element stands at
+                              "also": (more or [[]] * len(nodes))[k], "endpoint": endpoints[k] if k < len(endpoints) else None,
+                              "board": pad_id(endpoints[k]) if k < len(endpoints) and endpoints[k] else
+                              pad_id(owner, pads[k]) if not owner.startswith("@") else None})  # the board pad a boundary element stands at
 
     used_models = {}
     for key, model, params, more, ends in elements:

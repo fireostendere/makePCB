@@ -39,30 +39,58 @@ def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: floa
         edges.setdefault(a, []).append((b, ohms, info))
         edges.setdefault(b, []).append((a, ohms, info))
 
-    # shortcut: a trace that ends on the middle of another trace's segment is not joined (reported as not routed,
-    # never as connected); split segments at such points when a real board needs it
-    for s in board.segments:
-        if s.net != net:
-            continue
+    mine = [s for s in board.segments if s.net == net]
+    ends = {(s.layer, e, s.width) for s in mine for e in (s.a, s.b)}
+    own = [p for p in board.pads if p.net == net]
+    taps: dict[int, list] = {}  # pad -> points of traces whose copper lies on it without ending in it
+    for s in mine:
         length = s.arc_length if s.arc and s.arc_length else math.dist(s.a, s.b)
         t = thickness.get(s.layer)
-        # an unknown layer still connects; its nets are then reported not_evaluated, never given a resistance
-        ohms = 0.0 if t is None else COPPER_RESISTIVITY_OHM_M * length * 1e-3 / (s.width * 1e-3 * t)
-        join(_key(s.a, s.layer), _key(s.b, s.layer),
-             ohms, {"kind": "trace", "layer": s.layer, "width": s.width, "length": length})
+        # a trace that ends on the middle of this one is a junction: the segment is cut there (straight ones only)
+        cuts = [0.0, 1.0]
+        if not s.arc and length > 1e-6:
+            for layer, e, wide in ends:
+                at = ((e[0] - s.a[0]) * (s.b[0] - s.a[0]) + (e[1] - s.a[1]) * (s.b[1] - s.a[1])) / length ** 2
+                foot = (s.a[0] + at * (s.b[0] - s.a[0]), s.a[1] + at * (s.b[1] - s.a[1]))
+                # its round end reaches this trace's copper: the two half widths, as DipTrace joins them
+                if layer == s.layer and 1e-6 < at < 1 - 1e-6 and math.dist(e, foot) <= (s.width + wide) / 2 + 1e-6:
+                    cuts.append(at)
+                    if math.dist(e, foot) > 1e-6:  # off the centre line; shortcut: two traces that only cross mid-run are not joined
+                        join(_key(e, s.layer), _key(foot, s.layer), 0.0, {"kind": "pad", "hole": None, "at": foot})
+            for i, pad in enumerate(own):
+                x0, y0, x1, y1 = pad.shape.box
+                if not pad.on(s.layer) or min(s.a[0], s.b[0]) - s.width > x1 or max(s.a[0], s.b[0]) + s.width < x0 \
+                        or min(s.a[1], s.b[1]) - s.width > y1 or max(s.a[1], s.b[1]) + s.width < y0 \
+                        or distance(pad.shape, s.shape) > 1e-3:
+                    continue
+                at = ((pad.at[0] - s.a[0]) * (s.b[0] - s.a[0]) + (pad.at[1] - s.a[1]) * (s.b[1] - s.a[1])) / length ** 2
+                at = min(max(at, 0.0), 1.0)  # the trace passes over the pad: it is tapped where it is nearest the pad's centre
+                cuts.append(at)
+                taps.setdefault(i, []).append(_key(s.a if at == 0.0 else s.b if at == 1.0 else
+                                                   (s.a[0] + at * (s.b[0] - s.a[0]), s.a[1] + at * (s.b[1] - s.a[1])), s.layer))
+        cuts.sort()
+        for a, b in zip(cuts, cuts[1:]):
+            if b - a < 1e-9:
+                continue
+            part = length * (b - a)
+            # an unknown layer still connects; its nets are then reported not_evaluated, never given a resistance
+            ohms = 0.0 if t is None else COPPER_RESISTIVITY_OHM_M * part * 1e-3 / (s.width * 1e-3 * t)
+            point = lambda f: s.a if f == 0.0 else s.b if f == 1.0 else (s.a[0] + f * (s.b[0] - s.a[0]), s.a[1] + f * (s.b[1] - s.a[1]))
+            join(_key(point(a), s.layer), _key(point(b), s.layer),
+                 ohms, {"kind": "trace", "layer": s.layer, "width": s.width, "length": part})
     pads = {}
     for i, pad in enumerate(p for p in board.pads if p.net == net):
         hub = ("pad", i)
         x0, y0, x1, y1 = pad.shape.box
         for node in [n for n in edges if isinstance(n[0], float)]:
-            if x0 - 1e-3 <= node[0] <= x1 + 1e-3 and y0 - 1e-3 <= node[1] <= y1 + 1e-3 \
+            if node in taps.get(i, ()) or x0 - 1e-3 <= node[0] <= x1 + 1e-3 and y0 - 1e-3 <= node[1] <= y1 + 1e-3 \
                     and (pad.layers is None or node[2] in pad.layers):
                 via = pad.via and pad.drilled
                 join(hub, node, (barrel_ohm or 0.0) / 2 if via else 0.0,
                      {"kind": "via" if via else "pad", "hole": pad.hole, "at": pad.at})
         if not pad.via:
             pads[f"{pad.owner}.{pad.number}"] = hub
-    mine = [p for p in board.pads if p.net == net]
+    mine_pads = [p for p in board.pads if p.net == net]
     for k, pour in enumerate(board.pours):
         t = thickness.get(pour.layer)
         if pour.net != net or not pour.poured or pour.fill is None or t is None:
@@ -87,7 +115,7 @@ def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: floa
             if near:
                 join(node, ("cell", k, *min(near)[1]), ohms, {"kind": "plane", "layer": pour.layer})
         spoke = square * pour.clearance / max(pour.spoke_width, 1e-6)  # one spoke of the relief carries it all
-        for i, pad in enumerate(mine):
+        for i, pad in enumerate(mine_pads):
             if pad.on(pour.layer):
                 enter(("pad", i), pad.at, pour.fill.islands_of(pad.shape, 1e-3),
                       square if pad.via and pour.via_direct else square + spoke)
@@ -370,6 +398,8 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
     near = {net: _near(layout, net, entry["clearance_mm"]) if entry.get("clearance_mm") is not None else []
             for net, entry in proposal["nets"].items()}  # a neighbour that comes close changes the net's fingerprint
     for net, entry in sorted(proposal["nets"].items()):
+        if entry["status"] == "no_demand":
+            continue  # nothing was proposed for it, nothing is read back
         fingerprint = _sha([{k: v for k, v in entry.items() if k != "fingerprint"}, _copper(board, net), stack,
                             requirements.get(net), near[net]])
         was = old.get(net) or {}

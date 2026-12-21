@@ -65,7 +65,7 @@ def demand(evidence_dir: Path) -> tuple[dict[str, dict], list[str], dict]:
                 sid, {"amps": 0.0, "from": {}, "to": {}, "volts": volts.get(t["node"])})
             if abs(amps) > 1e-12:  # into the part: the part draws from the net; out of it: the part feeds the net
                 side = mine["to" if amps > 0 else "from"]
-                pad = _pad(t["owner"], t["pad"], t["endpoint"])
+                pad = t.get("board") or _pad(t["owner"], t["pad"], t["endpoint"])
                 side[pad] = side.get(pad, 0.0) + abs(amps)
         for net, per in nets.items():
             if sid in per:
@@ -116,7 +116,10 @@ def propose(evidence_dir: Path, stack_path: Path | None, rules_path: Path | None
         entry["existing_rule_amps"] = old_amps
         refs = {p.split(".")[0] for p in entry["from"] + list(to)}
         mine = sorted(p for p in problems if p.startswith("ambiguous_refdes") and p.split(":")[1] in refs)
-        if blocked or stack is None or mine or amps <= 0:
+        if amps <= 0 and not (blocked or mine):
+            out[net] = entry | {"status": "no_demand", "unresolved": ["no current in any scenario: a signal net, no class is proposed"]}
+            continue
+        if blocked or stack is None or mine:
             entry |= {"status": "not_evaluated", "unresolved": entry["unresolved"] + (mine or problems or ["no_current_in_any_scenario"])}
             if blocked:
                 entry |= {"envelope_amps": None, "to": {}, "from": []}  # a missing case is not a zero
@@ -149,7 +152,7 @@ def propose(evidence_dir: Path, stack_path: Path | None, rules_path: Path | None
     depends = {"evidence_run_id": doc["run_id"], "schematic_sha256": doc["inputs"]["schematic_sha256"],
                "scenario_fingerprints": {s["id"]: s["physics_fingerprint"] for s in doc["scenarios"]},
                "stack_sha256": _sha(stack_path), "rules_sha256": _sha(rules_path), "constraints_sha256": _sha(constraints_path)}
-    statuses = sorted({e["status"] for e in out.values()}) or ["not_evaluated"]
+    statuses = sorted({e["status"] for e in out.values()} - {"no_demand"}) or ["not_evaluated"]
     return {"schema": PROPOSAL_SCHEMA, "proposal_id": hashlib.sha256(json.dumps([depends, out], sort_keys=True).encode()).hexdigest()[:16],
             "status": "proposed" if statuses == ["proposed"] else "conflict" if "conflict" in statuses else "not_evaluated",
             "note": "a proposal for review: no rule, class or board was changed, and no width here is a routed width",

@@ -297,3 +297,24 @@ def test_poured_copper_of_another_net_counts_for_clearance(tmp_path):
     report = readback.verify_route(proposal, proposal["proposal_id"], board.write(tmp_path, "poured.dipxml"), d.STACK | TABLE, d.REQUIREMENTS)
     found = {n: next(c for c in r["checks"] if c["check"] == "clearance") for n, r in report["nets"].items()}
     assert found["VLOAD"]["verdict"] == "FAIL" and "pour" in found["VLOAD"]["detail"] and found["VIN"]["verdict"] == "PASS"
+
+
+def test_a_branch_that_leaves_the_middle_of_a_trace_is_a_junction(tmp_path, approved):
+    """The T board with J3's branch tapped 5 mm before the trunk's own corner point: same copper, no shared endpoint."""
+    from makepcb.synthetic import Pcb
+    pcb = Pcb((40.0, 25.0))
+    pcb.comp("J1", "Header", (3, 5), {1: "VIN", 2: "GND"})
+    pcb.comp("F1", "Chip", (8, 10), {1: "VIN", 2: "VLOAD"})
+    pcb.comp("J2", "Header", (30, 10), {1: "VLOAD", 2: "GND"})
+    pcb.comp("J3", "Header", (30, 20), {1: "VLOAD", 2: "GND"})
+    pcb.trace("VIN", [(1.73, 5), (1.73, 10, 0, 1.0), (7, 10, 0, 1.0)])
+    pcb.trace("VLOAD", [(9, 10), (28.73, 10, 0, 1.0)])  # one segment, no point at x = 20
+    pcb.trace("VLOAD", [(20, 10.3), (20, 20, 0, 1.0), (28.73, 20, 0, 1.0)])  # starts inside the trunk's copper
+    pcb.trace("GND", [(31.27, 10), (35, 10, 1, 1.0), (35, 2, 1, 1.0), (4.27, 2, 1, 1.0), (4.27, 5, 1, 1.0)])
+    pcb.trace("GND", [(31.27, 20), (35, 20, 1, 1.0), (35, 6, 1, 1.0)])  # ends on the middle of the other return
+    report, verdicts = check(tmp_path, approved, pcb, "tee")
+    plain, _v = check(tmp_path, approved, d.board_t(1.0), "plain")
+    assert report["status"] == "PASS" and all(set(v.values()) == {"PASS"} for v in verdicts.values()), verdicts
+    drops = lambda r: {(q["from"], q["to"]): q["drop_v"] for q in r["nets"]["VLOAD"]["paths"]}
+    for key, value in drops(plain).items():  # the same copper: the same drops, the 0.3 mm stub aside
+        assert drops(report)[key] == pytest.approx(value, rel=0.03)

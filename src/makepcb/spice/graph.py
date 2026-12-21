@@ -18,6 +18,7 @@ class Pin:
     number: str  # the CAD pin number shown on the symbol
     pad: str  # the footprint pad Id the pin lands on; "" when the library names none
     net: str | None
+    board: str = ""  # the pad's name on the board, as the netlist gate reads it: the pattern's pad number, else the pin's
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,10 @@ def read(path: Path) -> Graph:
             graph.problems.append(f"duplicate_instance:{key}")
         sections[key].add(part.section)
         values[key] = part.value
-        pins.setdefault(key, []).extend(Pin(p.number, p.pad, root(p.net) if p.net else None) for p in part.pins)
+        names = next((sch.patterns[q.pattern][1] for q in sch.parts.values()
+                      if q.refdes == part.refdes and not q.port and q.pattern in sch.patterns), {})
+        pins.setdefault(key, []).extend(Pin(p.number, p.pad, root(p.net) if p.net else None,
+                                            (names.get(p.pad) or p.number).rstrip("@")) for p in part.pins)
     for key, mine in pins.items():
         for what, seen in (("pin", [p.number for p in mine]), ("pad", [p.pad for p in mine if p.pad])):
             graph.problems += sorted(f"ambiguous_{what}:{key}.{x}" for x in set(seen) if seen.count(x) > 1)
