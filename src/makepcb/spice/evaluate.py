@@ -1,0 +1,264 @@
+"""Turn raw bspice output into per-check verdicts. An exit code or a plot is never a verdict.
+
+PASS: measured and inside the frozen band. FAIL: measured and outside it. NOT_RUN: the evidence could not be
+produced (no bspice, no ngspice comparison). ERROR: the tool or its output failed (timeout, bad JSON, missing signal).
+
+The JSON shapes are those of BetterSPICE e249ea80 (bs-engine types.rs OpResult / Waves, bs-verify CircuitResult),
+read from its source.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import shutil
+import sys
+from pathlib import Path
+
+from . import backend
+
+SCHEMA = "makepcb.spice-scenario.v1"
+RANK = {"FAIL": 3, "ERROR": 2, "NOT_RUN": 1, "PASS": 0}
+_SI = {"m": 1e-3, "u": 1e-6, "n": 1e-9}
+_PROBE = re.compile(r"V\((\w+)\)\Z")
+
+
+class BadOutput(Exception):
+    """The tool answered, but not with data a verdict can stand on. The message is the machine-readable reason."""
+
+
+def si(text: str) -> float:
+    return float(text[:-1]) * _SI[text[-1]] if text[-1] in _SI else float(text)
+
+
+def _load(text: str) -> dict:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise BadOutput("malformed_json") from None
+    if not isinstance(data, dict):
+        raise BadOutput("malformed_json")
+    return data
+
+
+def _finite(x: object) -> float:
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        raise BadOutput("non_finite_value")
+    return float(x)
+
+
+def op_value(text: str, probe: str) -> float:
+    data, net = _load(text), _net(probe)
+    names, volts = data.get("net_names"), data.get("node_v")
+    if not isinstance(names, list) or not isinstance(volts, list) or not names or len(names) != len(volts):
+        raise BadOutput("empty_or_incomplete_op")
+    if names.count(net) != 1:
+        raise BadOutput(f"missing_signal:{probe}")
+    return _finite(volts[names.index(net)])
+
+
+def tran_value(text: str, probe: str, at: float, max_step: float) -> float:
+    """V(probe) at time `at`, linear between the two samples around it; the gap there may not exceed max_step."""
+    data = _load(text)
+    t, series = data.get("t"), data.get("series")
+    if not isinstance(t, list) or not isinstance(series, list) or len(t) < 2:
+        raise BadOutput("empty_or_incomplete_tran")
+    found = [s for s in series if isinstance(s, dict) and s.get("name") == probe]
+    if len(found) != 1:
+        raise BadOutput(f"missing_signal:{probe}")
+    if found[0].get("unit") != "V":
+        raise BadOutput(f"wrong_unit:{probe}")
+    v = found[0].get("values")
+    if not isinstance(v, list) or len(v) != len(t):
+        raise BadOutput("empty_or_incomplete_tran")
+    t = [_finite(x) for x in t]
+    if any(b <= a for a, b in zip(t, t[1:])):
+        raise BadOutput("time_not_increasing")
+    if not t[0] <= at <= t[-1]:
+        raise BadOutput("time_not_covered")
+    i = max(k for k in range(len(t) - 1) if t[k] <= at)
+    if t[i + 1] - t[i] > max_step * (1 + 1e-6):
+        raise BadOutput("sample_gap_over_max_step")
+    a, b = _finite(v[i]), _finite(v[i + 1])
+    return a + (b - a) * (at - t[i]) / (t[i + 1] - t[i])
+
+
+def ngspice_compare(text: str, kind: str, probe: str) -> tuple[str, str]:
+    """(verdict, reason) of `bspice verify --json` for one signal of one analysis of the one circuit it ran."""
+    results = _load(text).get("results")
+    if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
+        raise BadOutput("verify_result_count")
+    circuit = results[0]
+    if circuit.get("skipped"):
+        return "NOT_RUN", "ngspice_skipped"
+    if circuit.get("error"):
+        # shortcut: a missing ngspice is expected to arrive here as an error text; map it to NOT_RUN once a real run shows the wording
+        return "ERROR", "verify_error"
+    analyses = [a for a in circuit.get("analyses") or [] if isinstance(a, dict) and a.get("kind") == kind]
+    if len(analyses) != 1:
+        raise BadOutput(f"missing_analysis:{kind}")
+    if analyses[0].get("error"):
+        return "ERROR", "verify_analysis_error"
+    if not analyses[0].get("ng_points"):
+        return "NOT_RUN", "ngspice_no_points"
+    rows = [s for s in analyses[0].get("signals") or [] if isinstance(s, dict) and s.get("name") == probe]
+    if len(rows) != 1:
+        raise BadOutput(f"missing_signal:{probe}")
+    _finite(rows[0].get("max_abs"))
+    if rows[0].get("pass") is True and not rows[0].get("reference"):
+        return "PASS", ""
+    # a starred pass (converged / edge / fine / known) is not the plain point-by-point agreement S0 asks for
+    return "FAIL", f"ngspice_disagrees:{rows[0].get('reference') or 'pointwise'}"
+
+
+def _net(probe: str) -> str:
+    m = _PROBE.match(probe)
+    if not m:
+        raise BadOutput(f"unsupported_probe:{probe}")
+    return m.group(1)
+
+
+def load_scenarios(path: Path) -> list[dict]:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc.get("schema") != SCHEMA:
+        raise ValueError(f"{path}: schema is not {SCHEMA}")
+    scenarios = doc["scenarios"]
+    ids = [s["id"] for s in scenarios]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{path}: duplicate scenario id")
+    for s in scenarios:
+        if s["analysis"]["kind"] not in ("op", "tran") or not s["required"]:
+            raise ValueError(f"{path}: {s['id']}: unsupported analysis or no required probe")
+        if set(s["comparators"]) - {"analytical", "ngspice"} or "analytical" not in s["comparators"]:
+            raise ValueError(f"{path}: {s['id']}: comparators")
+        for r in s["required"]:
+            if r["unit"] != "V" or not r["min"] <= r["max"]:
+                raise ValueError(f"{path}: {s['id']}: band or unit")
+    return scenarios
+
+
+def expected_checks(scenario: dict) -> list[str]:
+    """Every check the scenario requires, from the scenario alone: the denominator of the verdict."""
+    out = [f"band:{r['probe']}@{r.get('at_s', 'dc')}" for r in scenario["required"]]
+    if "ngspice" in scenario["comparators"]:
+        out += [f"compare.ngspice:{p}" for p in sorted({r["probe"] for r in scenario["required"]})]
+    return out
+
+
+def _row(scenario: dict, check: str, verdict: str, reason: str = "", **more) -> dict:
+    ran = more.pop("ran", False)
+    execution = "executed" if ran or verdict in ("PASS", "FAIL") else "not_executed"
+    return {"scenario": scenario["id"], "check": check, "execution": execution, "verdict": verdict,
+            "reason": reason, **more}
+
+
+def _failure(run: backend.Run) -> str:
+    return run.failure or (f"nonzero_exit:{run.returncode}" if run.returncode else "")
+
+
+def run_scenario(scenario: dict, fixtures: Path, work: Path, exe: str | None, timeout: float = 120.0) -> list[dict]:
+    """Run one scenario on copies in `work`; the raw output of every command stays there. One row per check."""
+    checks = expected_checks(scenario)
+    if exe is None:
+        return [_row(scenario, c, "NOT_RUN", "missing_bspice") for c in checks]
+    name = scenario["fixture"]
+    stem = name.removesuffix(".bsc")
+    work.mkdir(parents=True, exist_ok=True)
+    for f in (name, f"{stem}.verify.json"):
+        shutil.copyfile(fixtures / f, work / f)
+    analysis = scenario["analysis"]
+    if analysis["kind"] == "op":
+        out, args = None, ["op", name]
+    else:
+        out = work / f"{scenario['id']}.tran.json"
+        args = ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out.name]
+    done = backend.run(exe, args, work, timeout)
+    _keep(work, scenario["id"], done)
+    rows = []
+    for r in scenario["required"]:
+        check = f"band:{r['probe']}@{r.get('at_s', 'dc')}"
+        band = {"unit": r["unit"], "min": r["min"], "max": r["max"], "comparator": "analytical"}
+        if _failure(done):
+            rows.append(_row(scenario, check, "ERROR", _failure(done), ran=True, **band))
+            continue
+        try:
+            if out is None:
+                value = op_value(done.stdout, r["probe"])
+            else:
+                text = out.read_text(encoding="utf-8") if out.is_file() else ""
+                value = tran_value(text, r["probe"], r["at_s"], si(analysis["max_step"]))
+        except BadOutput as e:
+            rows.append(_row(scenario, check, "ERROR", str(e), ran=True, **band))
+            continue
+        inside = r["min"] <= value <= r["max"]
+        rows.append(_row(scenario, check, "PASS" if inside else "FAIL", "" if inside else "outside_band",
+                         measured=value, **band))
+    if "ngspice" in scenario["comparators"]:
+        report = work / f"{scenario['id']}.compare.json"
+        done = backend.run(exe, ["verify", name, "--json", report.name], work, timeout)
+        _keep(work, scenario["id"] + ".verify", done)
+        for probe in sorted({r["probe"] for r in scenario["required"]}):
+            check = f"compare.ngspice:{probe}"
+            try:
+                if done.failure:  # exit 1 is how verify reports a disagreement, so only a process failure stops here
+                    raise BadOutput(done.failure)
+                if not report.is_file():
+                    raise BadOutput(_failure(done) or "no_verify_report")
+                verdict, reason = ngspice_compare(report.read_text(encoding="utf-8"), analysis["kind"], probe)
+            except BadOutput as e:
+                verdict, reason = "ERROR", str(e)
+            rows.append(_row(scenario, check, verdict, reason, ran=True, comparator="ngspice"))
+    return rows
+
+
+def _keep(work: Path, stem: str, run: backend.Run) -> None:
+    (work / f"{stem}.stdout.txt").write_text(run.stdout, encoding="utf-8")
+    (work / f"{stem}.stderr.txt").write_text(run.stderr, encoding="utf-8")
+    (work / f"{stem}.command.json").write_text(json.dumps(
+        {"argv": ["bspice", *run.argv[1:]], "returncode": run.returncode, "failure": run.failure,
+         "seconds": round(run.seconds, 3)}), encoding="utf-8")
+
+
+def aggregate(scenario: dict, rows: list[dict]) -> dict:
+    """One verdict for the scenario. A FAIL is kept over everything; a missing or doubled check is an ERROR."""
+    want, got = expected_checks(scenario), [r["check"] for r in rows]
+    reasons = [f"{r['check']}: {r['verdict']} {r['reason']}".strip() for r in rows if r["verdict"] != "PASS"]
+    verdicts = [r["verdict"] for r in rows]
+    if sorted(want) != sorted(got) or len(set(got)) != len(got):
+        verdicts.append("ERROR")
+        reasons.append(f"checks expected {sorted(want)}, got {sorted(got)}")
+    return {"scenario": scenario["id"], "verdict": max(verdicts, key=RANK.__getitem__), "reasons": reasons}
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m makepcb.spice.evaluate <fixtures dir> <out dir>`: run every scenario, write results.json, exit 0 only
+    when every scenario got the verdict it expects (PASS unless the scenario is a seeded fault)."""
+    fixtures, out = (Path(p) for p in (argv if argv is not None else sys.argv[1:]))
+    before = {p.name: sha256(p) for p in sorted(fixtures.iterdir()) if p.is_file()}
+    exe = backend.find()
+    version = backend.run(exe, ["--version"], fixtures).stdout.strip() if exe else None
+    out.mkdir(parents=True, exist_ok=True)
+    scenarios = load_scenarios(fixtures / "scenarios.json")
+    rows, summary = [], []
+    for s in scenarios:
+        mine = run_scenario(s, fixtures, out / s["id"], exe)
+        rows += mine
+        summary.append(aggregate(s, mine) | {"expected": s.get("expect_verdict", "PASS")})
+    after = {p.name: sha256(p) for p in sorted(fixtures.iterdir()) if p.is_file()}
+    counts = {v: sum(r["verdict"] == v for r in rows) for v in RANK}
+    ok = before == after and all(s["verdict"] == s["expected"] for s in summary)
+    (out / "results.json").write_text(json.dumps(
+        {"schema": "makepcb.spice-s0-results.v0", "bspice": {"sha256": sha256(Path(exe)) if exe else None,
+         "version": version}, "inputs_sha256": before, "inputs_unchanged": before == after, "check_counts": counts,
+         "scenarios": summary, "rows": rows, "ok": ok}, indent=1), encoding="utf-8")
+    print(json.dumps({"ok": ok, "check_counts": counts, "scenarios": {s["scenario"]: s["verdict"] for s in summary}}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

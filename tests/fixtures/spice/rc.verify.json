@@ -1,0 +1,1 @@
+{"note": "RC step, explicit ngspice comparison", "reference": "ngspice", "analyses": [{"type": "tran", "stop": 0.005, "maxStep": 1e-05}], "signals": ["V(OUT)"]}

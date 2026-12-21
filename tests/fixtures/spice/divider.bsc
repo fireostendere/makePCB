@@ -1,0 +1,12 @@
+{
+  "bsc": 1,
+  "name": "makePCB S0 divider, 5 V over 1k + 1k",
+  "parts": [
+    { "id": "V1", "type": "vdc", "pins": [[0, 0], [0, 8]], "p": { "v": 5 } },
+    { "id": "R1", "type": "res", "pins": [[6, 0], [6, 4]], "p": { "r": 1000 } },
+    { "id": "R2", "type": "res", "pins": [[6, 4], [6, 8]], "p": { "r": 1000 } },
+    { "id": "GND", "type": "gnd", "pins": [[3, 8]] }
+  ],
+  "wires": [[0, 0, 6, 0], [0, 8, 3, 8], [3, 8, 6, 8]],
+  "labels": [{ "name": "VIN", "at": [0, 0] }, { "name": "MID", "at": [6, 4] }]
+}

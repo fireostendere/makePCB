@@ -1,0 +1,12 @@
+{
+  "bsc": 1,
+  "name": "makePCB S0 RC step, 1k x 1u, 0 to 1 V at 1 ms",
+  "parts": [
+    { "id": "V1", "type": "vpulse", "pins": [[0, 0], [0, 8]], "p": { "v1": 0, "v2": 1, "delay": 0.001, "rise": 1e-6, "fall": 1e-6, "width": 1, "period": 2 } },
+    { "id": "R1", "type": "res", "pins": [[2, 0], [8, 0]], "p": { "r": 1000 } },
+    { "id": "C1", "type": "cap", "pins": [[8, 0], [8, 8]], "p": { "c": 1e-6, "ic": 0 } },
+    { "id": "GND", "type": "gnd", "pins": [[4, 8]] }
+  ],
+  "wires": [[0, 0, 2, 0], [0, 8, 4, 8], [4, 8, 8, 8]],
+  "labels": [{ "name": "IN", "at": [0, 0] }, { "name": "OUT", "at": [8, 0] }]
+}
