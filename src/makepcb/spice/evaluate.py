@@ -175,10 +175,11 @@ def blocked(scenario: dict, verdict: str, reason: str) -> list[dict]:
     return [_row(scenario, c, verdict, reason) for c in expected_checks(scenario)]
 
 
-def measure(scenario: dict, work: Path, name: str, exe: str, timeout: float = 120.0,
+def measure(scenario: dict, work: Path, name: str, exe: str | None, timeout: float = 120.0,
             solver: dict[str, str] | None = None) -> list[dict]:
     """Run the scenario's analysis and comparison on `work/name` (with its sidecar). `solver` maps a scenario probe
-    to the signal name the circuit file uses; without it they are the same."""
+    to the signal name the circuit file uses; without it they are the same. With `exe` None nothing is started:
+    the raw outputs an earlier run left in `work` are judged again (rows say `cached`)."""
     solver = solver or {r["probe"]: r["probe"] for r in scenario["required"]}
     analysis = scenario["analysis"]
     if analysis["kind"] == "op":
@@ -186,8 +187,7 @@ def measure(scenario: dict, work: Path, name: str, exe: str, timeout: float = 12
     else:
         out = work / f"{scenario['id']}.tran.json"
         args = ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out.name]
-    done = backend.run(exe, args, work, timeout)
-    _keep(work, scenario["id"], done)
+    done = _run(exe, args, work, timeout, scenario["id"])
     rows = []
     for r in scenario["required"]:
         check = f"band:{r['probe']}@{r.get('at_s', 'dc')}"
@@ -211,8 +211,7 @@ def measure(scenario: dict, work: Path, name: str, exe: str, timeout: float = 12
                          measured=value, **band))
     if "ngspice" in scenario["comparators"]:
         report = work / f"{scenario['id']}.compare.json"
-        done = backend.run(exe, ["verify", name, "--json", report.name], work, timeout)
-        _keep(work, scenario["id"] + ".verify", done)
+        done = _run(exe, ["verify", name, "--json", report.name], work, timeout, scenario["id"] + ".verify")
         for probe in sorted({r["probe"] for r in scenario["required"]}):
             check = f"compare.ngspice:{probe}"
             try:
@@ -226,7 +225,23 @@ def measure(scenario: dict, work: Path, name: str, exe: str, timeout: float = 12
             except BadOutput as e:
                 verdict, reason = "ERROR", str(e)
             rows.append(_row(scenario, check, verdict, reason, ran=True, comparator="ngspice"))
+    if exe is None:
+        for r in rows:
+            r["execution"] = "cached"
     return rows
+
+
+def _run(exe: str | None, args: list[str], work: Path, timeout: float, stem: str) -> backend.Run:
+    if exe is not None:
+        done = backend.run(exe, args, work, timeout)
+        _keep(work, stem, done)
+        return done
+    try:  # replay: the stored raw output of the run that made this folder
+        kept = json.loads((work / f"{stem}.command.json").read_text(encoding="utf-8"))
+        return backend.Run(tuple(kept["argv"]), kept["returncode"], (work / f"{stem}.stdout.txt").read_text(encoding="utf-8"),
+                           "", kept["seconds"], kept["failure"])
+    except (OSError, ValueError, KeyError):
+        return backend.Run(tuple(args), None, "", "", 0.0, "stored_output_missing")
 
 
 def _keep(work: Path, stem: str, run: backend.Run) -> None:

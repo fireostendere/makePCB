@@ -42,15 +42,11 @@ def load_models(text: str) -> dict:
     return doc
 
 
-def _elements(graph: Graph, models: dict) -> list[tuple[str, str, dict, list[tuple[str, str]]]]:
-    """(instance key, model, params, [(pad, net) in model terminal order]) for every fitted, modelled part."""
-    if graph.problems:
-        raise Blocked("NOT_RUN", "schematic:" + ";".join(sorted(graph.problems)))
+def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str, dict, list[tuple[str, str]]]]:
+    """(instance key, model, params, [(pad, net) in model terminal order]) for every fitted, modelled part of `keys`."""
     entries = models["instances"]
-    for key in sorted(set(entries) - set(graph.instances)):
-        raise Blocked("ERROR", f"unknown_instance:{key}")
     out = []
-    for key in sorted(graph.instances):
+    for key in sorted(keys):
         entry = entries.get(key)
         if entry is None:
             raise Blocked("NOT_RUN", f"missing_model:{key}")
@@ -80,23 +76,58 @@ def _elements(graph: Graph, models: dict) -> list[tuple[str, str, dict, list[tup
     return out
 
 
-def _net_of(graph: Graph, elements: list, endpoint: str) -> str:
-    """The net of a boundary endpoint "/<sheet>/<refdes>.<pad>", which must be a pad of a fitted, mapped part."""
+def _net_of(graph: Graph, endpoint: str) -> str:
+    """The net of a boundary endpoint "/<sheet>/<refdes>.<pad>": exactly one pad of one instance, on a net."""
     m = _ENDPOINT.match(endpoint)
-    for key, _model, _params, ends in elements:
-        if m and key == m.group(1):
-            nets = [net for pad, net in ends if pad == m.group(2)]
-            if len(nets) == 1:
-                return nets[0]
-    raise Blocked("NOT_RUN", f"unresolved_boundary:{endpoint}")
+    nets = [p.net for p in graph.instances[m.group(1)].pins if p.pad == m.group(2)] if m and m.group(1) in graph.instances else []
+    if len(nets) != 1 or nets[0] is None:
+        raise Blocked("NOT_RUN", f"unresolved_boundary:{endpoint}")
+    return nets[0]
+
+
+def _probe_net(probe: str) -> str | None:
+    m = re.match(r"V\(([^(),]+)\)\Z", probe)
+    return m.group(1) if m else None
+
+
+def component(graph: Graph, models: dict, scenario: dict) -> set[str]:
+    """The instances the scenario depends on: everything joined to its sources, loads and probes through parts,
+    not counting the ground net. A part declared not fitted or a connector does not join its nets; a part with no
+    manifest entry is assumed to, so it lands in the component and blocks the scenario there."""
+    if graph.problems:
+        raise Blocked("NOT_RUN", "schematic:" + ";".join(sorted(graph.problems)))
+    entries = models["instances"]
+    for key in sorted(set(entries) - set(graph.instances)):
+        raise Blocked("ERROR", f"unknown_instance:{key}")
+    ground = _net_of(graph, scenario["ground"])
+    todo = {_net_of(graph, e[side]) for e in scenario.get("sources", []) + scenario.get("loads", [])
+            for side in ("positive", "negative")}
+    todo |= {n for n in map(_probe_net, (r["probe"] for r in scenario["required"])) if n in graph.nets}
+    todo.discard(ground)
+    nets: set[str] = set()
+    keys: set[str] = set()
+    while todo:
+        net = todo.pop()
+        nets.add(net)
+        for key in {k for n, ends in graph.nets.items() if n == net for k, _pad in ends} | {
+                k for k, i in graph.instances.items() if any(p.net == net for p in i.pins)}:
+            keys.add(key)
+            entry = entries.get(key) or {}
+            if entry.get("fitted") is False or entry.get("model") == "builtin:port":
+                continue
+            todo |= {p.net for p in graph.instances[key].pins if p.net not in (None, ground)} - nets
+    return keys
 
 
 def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
     if scenario["analysis"]["kind"] != "op":
         raise Blocked("NOT_RUN", "unsupported_analysis_for_compiled_design")
-    elements = _elements(graph, models)
-    ground = _net_of(graph, elements, scenario["ground"])
-    used = sorted({net for *_x, ends in elements for _pad, net in ends})
+    keys = component(graph, models, scenario)
+    elements = _elements(graph, models, keys)
+    ground = _net_of(graph, scenario["ground"])
+    used = sorted({net for *_x, ends in elements for _pad, net in ends} | {
+        _net_of(graph, e[side]) for e in scenario.get("sources", []) + scenario.get("loads", [])
+        for side in ("positive", "negative")})
     node = {net: f"n{i}" for i, net in enumerate([ground] + [n for n in used if n != ground])}
     parts, labels, terminals = [], [], []
     incidence: dict[str, set[tuple[str, int]]] = {}
@@ -116,29 +147,30 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
         if kind:
             emit(kind, letter, params, [node[net] for _pad, net in ends], key, [pad for pad, _net in ends])
     for i, src in enumerate(scenario.get("sources", [])):
-        plus, minus = (node[_net_of(graph, elements, src[side])] for side in ("positive", "negative"))
+        plus, minus = (node[_net_of(graph, src[side])] for side in ("positive", "negative"))
         if not src["series_ohm"] > 0:
             raise Blocked("ERROR", f"source_without_impedance:{src['id']}")
         inner = f"s{i}"  # between the ideal source and its series resistance
         emit("vdc", "V", {"v": src["volts_dc"]}, [inner, minus], f"@{src['id']}", ["+", "-"])
         emit("res", "R", {"r": src["series_ohm"]}, [inner, plus], f"@{src['id']}", ["series", "out"])
     for load in scenario.get("loads", []):
-        plus, minus = (node[_net_of(graph, elements, load[side])] for side in ("positive", "negative"))
+        plus, minus = (node[_net_of(graph, load[side])] for side in ("positive", "negative"))
         emit("res", "R", {"r": load["ohms"]}, [plus, minus], f"@{load['id']}", ["+", "-"])
     x = 10 * len(parts)
     parts.append({"id": "GND", "type": "gnd", "pins": [[x, 0]]})
     labels.append({"name": node[ground], "at": [x, 0]})
     solver = {}
     for r in scenario["required"]:
-        m = re.match(r"V\(([^(),]+)\)\Z", r["probe"])
-        if m and m.group(1) in node and m.group(1) != ground:
-            solver[r["probe"]] = f"V({node[m.group(1)]})"
+        net = _probe_net(r["probe"])
+        if net in node and net != ground:
+            solver[r["probe"]] = f"V({node[net]})"
     bsc = json.dumps({"bsc": 1, "name": f"makePCB scratch: {scenario['id']}", "parts": parts, "wires": [],
                       "labels": labels}, indent=1)
     sidecar = json.dumps({"note": "generated by makepcb.spice", "reference": "ngspice", "analyses": [{"type": "op"}],
                           "signals": sorted(solver.values())})
     node_map = {"schematic_sha256": graph.sha256, "electrical_identity": graph.identity(), "ground": ground,
-                "nets": node, "terminals": terminals}
+                "nets": node, "terminals": terminals,
+                "instances": {k: graph.instances[k].value for k in sorted(keys)}}
     return Compiled(bsc, sidecar, node_map, solver, {n: frozenset(e) for n, e in incidence.items()})
 
 
@@ -156,10 +188,10 @@ def deck_incidence(deck: str, ground: str) -> dict[str, frozenset[tuple[str, int
     return {n: frozenset(e) for n, e in seen.items()}
 
 
-def source_relation(graph: Graph, models: dict) -> dict[str, frozenset[tuple[str, str]]]:
-    """net -> {(instance, pad)} straight from the schematic, for the parts that become circuit elements."""
-    live = {k for k, e in models["instances"].items()
-            if e.get("fitted") is not False and BUILTIN.get(e.get("model"), (None,))[0]}
+def source_relation(graph: Graph, models: dict, keys: set[str] | None = None) -> dict[str, frozenset[tuple[str, str]]]:
+    """net -> {(instance, pad)} straight from the schematic, for the parts (of `keys`) that become circuit elements."""
+    live = {k for k, e in models["instances"].items() if (keys is None or k in keys)
+            and e.get("fitted") is not False and BUILTIN.get(e.get("model"), (None,))[0]}
     kept = {net: frozenset(e for e in ends if e[0] in live) for net, ends in graph.nets.items()}
     return {net: ends for net, ends in kept.items() if ends}
 

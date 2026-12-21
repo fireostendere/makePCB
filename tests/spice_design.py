@@ -62,3 +62,22 @@ SCENARIO = {
                  {"probe": "V(AUX-)", "unit": "V", "measure": "dc", "min": 1.5568, "max": 1.5668}],
     "comparators": ["analytical", "ngspice"],
 }
+
+
+# A second, unrelated block for the incremental tests: J3 (VB, GND) - R5 1k - VB_MID - R6 1k - GND on sheet Aux.
+PARTS_B = [("J3", 1, "CONN2", ("VB", "GND")), ("R5", 1, "1k", ("VB", "VB_MID")), ("R6", 1, "1k", ("VB_MID", "GND"))]
+SCENARIO_B = {
+    "id": "blockb.divider", "analysis": {"kind": "op"}, "ground": "/Aux/J3.2",
+    "sources": [{"id": "BENCH_B", "volts_dc": 3.3, "series_ohm": 1.0, "positive": "/Aux/J3.1", "negative": "/Aux/J3.2"}],
+    "loads": [],
+    "required": [{"probe": "V(VB_MID)", "unit": "V", "measure": "dc", "min": 1.6482, "max": 1.6502}],  # 3.3 * 1000 / 2001
+    "comparators": ["analytical", "ngspice"],
+}
+
+
+def models_ab() -> dict:
+    both = models()
+    both["instances"] |= {"/Aux/J3": _two("builtin:port", {}, ("VB", "GND")),
+                          "/Aux/R5": _two("builtin:R", {"r": 1000}, ("VB", "VB_MID")),
+                          "/Aux/R6": _two("builtin:R", {"r": 1000}, ("VB_MID", "GND"))}
+    return both
