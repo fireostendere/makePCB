@@ -55,8 +55,19 @@ def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: floa
                 # its round end reaches this trace's copper: the two half widths, as DipTrace joins them
                 if layer == s.layer and 1e-6 < at < 1 - 1e-6 and math.dist(e, foot) <= (s.width + wide) / 2 + 1e-6:
                     cuts.append(at)
-                    if math.dist(e, foot) > 1e-6:  # off the centre line; shortcut: two traces that only cross mid-run are not joined
+                    if math.dist(e, foot) > 1e-6:  # off the centre line
                         join(_key(e, s.layer), _key(foot, s.layer), 0.0, {"kind": "pad", "hole": None, "at": foot})
+            for o in mine:  # two traces of the net that cross mid-run share that point
+                if o is s or o.layer != s.layer or o.arc:
+                    continue
+                dx, dy, ex, ey = s.b[0] - s.a[0], s.b[1] - s.a[1], o.b[0] - o.a[0], o.b[1] - o.a[1]
+                den = dx * ey - dy * ex
+                if abs(den) < 1e-12:
+                    continue
+                at = ((o.a[0] - s.a[0]) * ey - (o.a[1] - s.a[1]) * ex) / den
+                other = ((o.a[0] - s.a[0]) * dy - (o.a[1] - s.a[1]) * dx) / den
+                if 1e-6 < at < 1 - 1e-6 and 1e-6 < other < 1 - 1e-6:
+                    cuts.append(at)
             for i, pad in enumerate(own):
                 x0, y0, x1, y1 = pad.shape.box
                 if not pad.on(s.layer) or min(s.a[0], s.b[0]) - s.width > x1 or max(s.a[0], s.b[0]) + s.width < x0 \
