@@ -84,6 +84,62 @@ def tran_value(text: str, probe: str, at: float, max_step: float) -> float:
     return a + (b - a) * (at - t[i]) / (t[i + 1] - t[i])
 
 
+def sweep_value(text: str, probe: str, at: float, step: float) -> float:
+    """V(probe) of a DC sweep at source value `at`, linear between the two sweep points around it."""
+    return tran_value(text, probe, at, step)  # the same columns: `t` holds the swept value
+
+
+def ac_value(text: str, probe: str, at_hz: float, measure: str) -> float:
+    """Magnitude (dB) or phase (deg) at a frequency the sweep sampled; no interpolation between points."""
+    data = _load(text)
+    f, series = data.get("f"), data.get("series")
+    if not isinstance(f, list) or not isinstance(series, list) or not f:
+        raise BadOutput("empty_or_incomplete_ac")
+    found = [s for s in series if isinstance(s, dict) and s.get("name") == probe]
+    if len(found) != 1:
+        raise BadOutput(f"missing_signal:{probe}")
+    values = found[0].get({"ac_db": "mag_db", "ac_deg": "phase_deg"}[measure])
+    if not isinstance(values, list) or len(values) != len(f):
+        raise BadOutput("empty_or_incomplete_ac")
+    near = [k for k, x in enumerate(f) if abs(_finite(x) - at_hz) <= 1e-6 * at_hz]
+    if len(near) != 1:
+        raise BadOutput("frequency_not_sampled")
+    return _finite(values[near[0]])
+
+
+def check_id(r: dict) -> str:
+    at = next((r[k] for k in ("at_s", "at_v", "at_hz") if k in r), "dc")
+    return f"band:{r['probe']}@{at}" + (f":{r['measure']}" if r["measure"].startswith("ac_") else "")
+
+
+def analysis_args(analysis: dict, name: str, out: str) -> list[str]:
+    """The bspice argument vector of one analysis; only these four shapes are ever started."""
+    kind = analysis["kind"]
+    if kind == "op":
+        return ["op", name]
+    if kind == "tran":
+        return ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out]
+    if kind == "dc":
+        return ["dc", name, "--source", analysis["source"], "--start", repr(float(analysis["start"])),
+                "--stop", repr(float(analysis["stop"])), "--step", repr(float(analysis["step"])), "--out", out]
+    return ["ac", name, "--source", analysis["source"], "--fstart", repr(float(analysis["fstart"])),
+            "--fstop", repr(float(analysis["fstop"])), "--ppd", str(int(analysis["ppd"])), "--out", out]
+
+
+def read_value(analysis: dict, text: str, signal: str, r: dict) -> float:
+    kind = analysis["kind"]
+    want = {"op": ("dc",), "tran": ("at",), "dc": ("sweep_at",), "ac": ("ac_db", "ac_deg")}[kind]
+    if r["measure"] not in want:
+        raise BadOutput(f"measure_not_of_this_analysis:{r['measure']}")
+    if kind == "op":
+        return op_value(text, signal)
+    if kind == "tran":
+        return tran_value(text, signal, r["at_s"], si(analysis["max_step"]))
+    if kind == "dc":
+        return sweep_value(text, signal, r["at_v"], float(analysis["step"]))
+    return ac_value(text, signal, r["at_hz"], r["measure"])
+
+
 def ngspice_compare(text: str, kind: str, probe: str) -> tuple[str, str]:
     """(verdict, reason) of `bspice verify --json` for one signal of one analysis of the one circuit it ran."""
     results = _load(text).get("results")
@@ -130,19 +186,19 @@ def load_scenarios(path: Path) -> list[dict]:
     if len(set(ids)) != len(ids):
         raise ValueError(f"{path}: duplicate scenario id")
     for s in scenarios:
-        if s["analysis"]["kind"] not in ("op", "tran") or not s["required"]:
+        if s["analysis"]["kind"] not in ("op", "tran", "dc", "ac") or not s["required"]:
             raise ValueError(f"{path}: {s['id']}: unsupported analysis or no required probe")
         if set(s["comparators"]) - {"analytical", "ngspice"} or "analytical" not in s["comparators"]:
             raise ValueError(f"{path}: {s['id']}: comparators")
         for r in s["required"]:
-            if r["unit"] != "V" or not r["min"] <= r["max"]:
+            if r["unit"] != {"ac_db": "dB", "ac_deg": "deg"}.get(r["measure"], "V") or not r["min"] <= r["max"]:
                 raise ValueError(f"{path}: {s['id']}: band or unit")
     return scenarios
 
 
 def expected_checks(scenario: dict) -> list[str]:
     """Every check the scenario requires, from the scenario alone: the denominator of the verdict."""
-    out = [f"band:{r['probe']}@{r.get('at_s', 'dc')}" for r in scenario["required"]]
+    out = [check_id(r) for r in scenario["required"]]
     if "ngspice" in scenario["comparators"]:
         out += [f"compare.ngspice:{p}" for p in sorted({r["probe"] for r in scenario["required"]})]
     return out
@@ -182,15 +238,12 @@ def measure(scenario: dict, work: Path, name: str, exe: str | None, timeout: flo
     the raw outputs an earlier run left in `work` are judged again (rows say `cached`)."""
     solver = solver or {r["probe"]: r["probe"] for r in scenario["required"]}
     analysis = scenario["analysis"]
-    if analysis["kind"] == "op":
-        out, args = None, ["op", name]
-    else:
-        out = work / f"{scenario['id']}.tran.json"
-        args = ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out.name]
+    out = None if analysis["kind"] == "op" else work / f"{scenario['id']}.{analysis['kind']}.json"
+    args = analysis_args(analysis, name, out.name if out else "")
     done = _run(exe, args, work, timeout, scenario["id"])
     rows = []
     for r in scenario["required"]:
-        check = f"band:{r['probe']}@{r.get('at_s', 'dc')}"
+        check = check_id(r)
         band = {"unit": r["unit"], "min": r["min"], "max": r["max"], "comparator": "analytical"}
         if _failure(done):
             rows.append(_row(scenario, check, "ERROR", _failure(done), ran=True, **band))
@@ -198,11 +251,8 @@ def measure(scenario: dict, work: Path, name: str, exe: str | None, timeout: flo
         try:
             if r["probe"] not in solver:
                 raise BadOutput(f"missing_signal:{r['probe']}")
-            if out is None:
-                value = op_value(done.stdout, solver[r["probe"]])
-            else:
-                text = out.read_text(encoding="utf-8") if out.is_file() else ""
-                value = tran_value(text, solver[r["probe"]], r["at_s"], si(analysis["max_step"]))
+            text = done.stdout if out is None else out.read_text(encoding="utf-8") if out.is_file() else ""
+            value = read_value(analysis, text, solver[r["probe"]], r)
         except BadOutput as e:
             rows.append(_row(scenario, check, "ERROR", str(e), ran=True, **band))
             continue
@@ -268,14 +318,14 @@ def sha256(path: Path) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`python -m makepcb.spice.evaluate <fixtures dir> <out dir>`: run every scenario, write results.json, exit 0 only
+    """`python -m makepcb.spice.evaluate <fixtures dir> <out dir> [scenario file name]`: run every scenario, write results.json, exit 0 only
     when every scenario got the verdict it expects (PASS unless the scenario is a seeded fault)."""
-    fixtures, out = (Path(p) for p in (argv if argv is not None else sys.argv[1:]))
+    fixtures, out, *rest = (Path(p) for p in (argv if argv is not None else sys.argv[1:]))
     before = {p.name: sha256(p) for p in sorted(fixtures.iterdir()) if p.is_file()}
     exe = backend.find()
     version = backend.run(exe, ["--version"], fixtures).stdout.strip() if exe else None
     out.mkdir(parents=True, exist_ok=True)
-    scenarios = load_scenarios(fixtures / "scenarios.json")
+    scenarios = load_scenarios(fixtures / (rest[0].name if rest else "scenarios.json"))
     rows, summary = [], []
     for s in scenarios:
         mine = run_scenario(s, fixtures, out / s["id"], exe)

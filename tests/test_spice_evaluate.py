@@ -181,3 +181,32 @@ def test_the_runner_starts_only_listed_sub_commands_and_bounds_time(tmp_path):
 def test_a_named_bspice_that_is_absent_is_not_replaced_by_another(monkeypatch, tmp_path):
     monkeypatch.setenv("MAKEPCB_BSPICE", str(tmp_path / "bspice"))
     assert backend.find() is None
+
+
+def test_sweep_and_ac_readings_refuse_what_was_not_sampled():
+    ac = json.dumps({"f": [10.0, 100.0], "series": [{"name": "V(OUT)", "mag_db": [-1.0, -3.0], "phase_deg": [-10.0, -45.0]}]})
+    assert evaluate.ac_value(ac, "V(OUT)", 100.0, "ac_db") == -3.0 and evaluate.ac_value(ac, "V(OUT)", 100.0, "ac_deg") == -45.0
+    for text, probe, hz, reason in ((ac, "V(OUT)", 50.0, "frequency_not_sampled"), (ac, "V(X)", 100.0, "missing_signal:V(X)"),
+                                    ('{"f": [], "series": []}', "V(OUT)", 100.0, "empty_or_incomplete_ac"), (ac[:30], "V(OUT)", 100.0, "malformed_json")):
+        with pytest.raises(evaluate.BadOutput, match=reason.replace("(", "\\(").replace(")", "\\)")):
+            evaluate.ac_value(text, probe, hz, "ac_db")
+    dc = json.dumps({"t": [0.0, 2.5, 5.0], "series": [{"name": "V(MID)", "unit": "V", "values": [0.0, 1.25, 2.5]}]})
+    assert evaluate.sweep_value(dc, "V(MID)", 2.5, 2.5) == 1.25
+    with pytest.raises(evaluate.BadOutput, match="sample_gap_over_max_step"):
+        evaluate.sweep_value(dc, "V(MID)", 1.0, 0.5)  # the sweep was coarser than the scenario says
+    with pytest.raises(evaluate.BadOutput, match="measure_not_of_this_analysis"):
+        evaluate.read_value({"kind": "op"}, "{}", "V(MID)", {"measure": "ac_db"})
+
+
+def test_the_s5_bands_are_the_closed_forms():
+    doc = {s["id"]: s for s in evaluate.load_scenarios(FIXTURES / "scenarios_s5.json")}
+    lp = parts(FIXTURES / "lowpass.bsc")
+    fc = 1 / (2 * math.pi * lp["R1"]["r"] * lp["C1"]["c"])
+    assert doc["lowpass.c_2u"]["required"] == doc["lowpass.ac"]["required"]  # the fault does not move the claim
+    for r in doc["lowpass.ac"]["required"]:
+        x = r["at_hz"] / fc
+        want = -10 * math.log10(1 + x * x) if r["measure"] == "ac_db" else -math.degrees(math.atan(x))
+        assert (r["min"] + r["max"]) / 2 == pytest.approx(want, abs=1e-3) and r["max"] - r["min"] <= 0.2001
+    assert doc["lowpass.ac"]["required"][0]["at_hz"] == pytest.approx(fc)
+    for r in doc["divider.sweep"]["required"]:
+        assert (r["min"], r["max"]) == pytest.approx((r["at_v"] / 2 - 0.001, r["at_v"] / 2 + 0.001))

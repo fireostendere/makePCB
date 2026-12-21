@@ -1,0 +1,185 @@
+{
+ "schema": "makepcb.spice-scenario.v1",
+ "scenarios": [
+  {
+   "id": "lowpass.ac",
+   "fixture": "lowpass.bsc",
+   "analysis": {
+    "kind": "ac",
+    "source": "V1",
+    "fstart": 1.5915494309189535,
+    "fstop": 15915.494309189535,
+    "ppd": 10
+   },
+   "required": [
+    {
+     "probe": "V(OUT)",
+     "unit": "dB",
+     "measure": "ac_db",
+     "at_hz": 159.15494309189535,
+     "min": -3.0203,
+     "max": -3.0003
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "deg",
+     "measure": "ac_deg",
+     "at_hz": 159.15494309189535,
+     "min": -45.1,
+     "max": -44.9
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "dB",
+     "measure": "ac_db",
+     "at_hz": 1591.5494309189535,
+     "min": -20.0532,
+     "max": -20.0332
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "deg",
+     "measure": "ac_deg",
+     "at_hz": 1591.5494309189535,
+     "min": -84.3894,
+     "max": -84.1894
+    }
+   ],
+   "comparators": [
+    "analytical",
+    "ngspice"
+   ]
+  },
+  {
+   "id": "lowpass.c_2u",
+   "fixture": "lowpass_c_2u.bsc",
+   "analysis": {
+    "kind": "ac",
+    "source": "V1",
+    "fstart": 1.5915494309189535,
+    "fstop": 15915.494309189535,
+    "ppd": 10
+   },
+   "required": [
+    {
+     "probe": "V(OUT)",
+     "unit": "dB",
+     "measure": "ac_db",
+     "at_hz": 159.15494309189535,
+     "min": -3.0203,
+     "max": -3.0003
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "deg",
+     "measure": "ac_deg",
+     "at_hz": 159.15494309189535,
+     "min": -45.1,
+     "max": -44.9
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "dB",
+     "measure": "ac_db",
+     "at_hz": 1591.5494309189535,
+     "min": -20.0532,
+     "max": -20.0332
+    },
+    {
+     "probe": "V(OUT)",
+     "unit": "deg",
+     "measure": "ac_deg",
+     "at_hz": 1591.5494309189535,
+     "min": -84.3894,
+     "max": -84.1894
+    }
+   ],
+   "comparators": [
+    "analytical",
+    "ngspice"
+   ],
+   "expect_verdict": "FAIL"
+  },
+  {
+   "id": "divider.sweep",
+   "fixture": "divider.bsc",
+   "analysis": {
+    "kind": "dc",
+    "source": "V1",
+    "start": 0,
+    "stop": 5,
+    "step": 0.5
+   },
+   "required": [
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 0.0,
+     "min": -0.001,
+     "max": 0.001
+    },
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 2.5,
+     "min": 1.249,
+     "max": 1.251
+    },
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 5.0,
+     "min": 2.499,
+     "max": 2.501
+    }
+   ],
+   "comparators": [
+    "analytical"
+   ]
+  },
+  {
+   "id": "divider.sweep_r2_2k",
+   "fixture": "divider_r2_2k.bsc",
+   "analysis": {
+    "kind": "dc",
+    "source": "V1",
+    "start": 0,
+    "stop": 5,
+    "step": 0.5
+   },
+   "required": [
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 0.0,
+     "min": -0.001,
+     "max": 0.001
+    },
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 2.5,
+     "min": 1.249,
+     "max": 1.251
+    },
+    {
+     "probe": "V(MID)",
+     "unit": "V",
+     "measure": "sweep_at",
+     "at_v": 5.0,
+     "min": 2.499,
+     "max": 2.501
+    }
+   ],
+   "comparators": [
+    "analytical"
+   ],
+   "expect_verdict": "FAIL"
+  }
+ ]
+}

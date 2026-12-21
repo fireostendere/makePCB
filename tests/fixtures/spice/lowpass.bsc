@@ -1,0 +1,12 @@
+{
+  "bsc": 1,
+  "name": "makePCB S0 RC low-pass, 1k x 1u, corner 159.155 Hz",
+  "parts": [
+    { "id": "V1", "type": "vsin", "pins": [[0, 0], [0, 8]], "p": { "amp": 1, "freq": 100 } },
+    { "id": "R1", "type": "res", "pins": [[2, 0], [8, 0]], "p": { "r": 1000 } },
+    { "id": "C1", "type": "cap", "pins": [[8, 0], [8, 8]], "p": { "c": 1e-6 } },
+    { "id": "GND", "type": "gnd", "pins": [[4, 8]] }
+  ],
+  "wires": [[0, 0, 2, 0], [0, 8, 4, 8], [4, 8, 8, 8]],
+  "labels": [{ "name": "IN", "at": [0, 0] }, { "name": "OUT", "at": [8, 0] }]
+}

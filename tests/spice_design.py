@@ -106,3 +106,25 @@ def scenario_t(name: str, loads: list) -> dict:
 STACK = {"schema": "makepcb.stack-profile.v1", "reviewed_by": "synthetic test profile, not a fabricator's",
          "temperature_rise_c": 10.0, "current_margin": 1.25, "min_width_mm": 0.15, "width_step_mm": 0.05,
          "layers": [{"name": "Top", "outer": True, "copper_oz_min": 1.0}, {"name": "In1", "outer": False, "copper_oz_min": 0.5}]}
+
+
+# Transient design fixture: J1 (VIN, GND) - R1 1k - OUT - C1 1u - GND, a 0 -> 1 V edge at 1 ms through 1 ohm.
+PARTS_RC = [("J1", 0, "CONN2", ("VIN", "GND")), ("R1", 0, "1k", ("VIN", "OUT")), ("C1", 0, "1u", ("OUT", "GND"))]
+
+
+def models_rc() -> dict:
+    return {"schema": "makepcb.spice-models.v1", "instances": {
+        "/Main/J1": _two("builtin:port", {}, ("VIN", "GND")), "/Main/R1": _two("builtin:R", {"r": 1000}, ("VIN", "OUT")),
+        "/Main/C1": _two("builtin:C", {"c": 1e-6, "ic": 0}, ("OUT", "GND"))}}
+
+
+# tau = 1001 ohm * 1 uF; one millisecond after the edge 1 - exp(-1/1.001) = 0.63175
+SCENARIO_RC = {
+    "id": "rc.startup", "analysis": {"kind": "tran", "stop": "5m", "max_step": "10u"}, "ground": "/Main/J1.2",
+    "sources": [{"id": "EDGE", "step": {"from": 0.0, "to": 1.0, "delay_s": 0.001, "rise_s": 1e-6}, "series_ohm": 1.0,
+                 "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+    "loads": [],
+    "required": [{"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.0009, "min": -0.001, "max": 0.001},
+                 {"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.002, "min": 0.62675, "max": 0.63675}],
+    "comparators": ["analytical", "ngspice"],
+}

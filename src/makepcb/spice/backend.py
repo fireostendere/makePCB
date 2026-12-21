@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Sub-commands the adapter may start. The document editor, `mcp`, `app`, `serve` and `import` are not among them.
-ALLOWED = frozenset({"--version", "op", "tran", "verify", "export-spice"})
+ALLOWED = frozenset({"--version", "op", "tran", "dc", "ac", "verify", "export-spice"})
 
 
 @dataclass(frozen=True)
