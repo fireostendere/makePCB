@@ -1,6 +1,6 @@
 # BetterSPICE in makePCB: a read-only M6 simulation adapter
 
-**Status: proposal, not implemented.** Start with one question a test can answer: does a known source, load and component model produce the expected node voltage or startup waveform? The model may propose a scenario; a deterministic local runner measures it. No LLM, paid service, PCB rewrite or model retraining is required to run CI. Simulation is neither a new router nor permission to modify a user schematic.
+**Status (2026-12-21): S0, S1, S2, S3 and S6a are implemented in `src/makepcb/spice/` and proven on synthetic fixtures with a local bspice 1.2.0 / ngspice-47 (`bench_results/spice_s0`, `bench_results/spice_s3.md`). Hierarchy blocks, transient design scenarios and external model files are not supported; S4, S5, S6b and S6c are not started. The rest of this document is the plan as written.** Start with one question a test can answer: does a known source, load and component model produce the expected node voltage or startup waveform? The model may propose a scenario; a deterministic local runner measures it. No LLM, paid service, PCB rewrite or model retraining is required to run CI. Simulation is neither a new router nor permission to modify a user schematic.
 
 ## Boundaries and existing interfaces
 

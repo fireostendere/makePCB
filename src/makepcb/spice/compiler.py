@@ -133,14 +133,16 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
     incidence: dict[str, set[tuple[str, int]]] = {}
     count: dict[str, int] = {}
 
-    def emit(kind: str, letter: str, params: dict, nodes: list[str], owner: str, pads: list[str]) -> None:
+    def emit(kind: str, letter: str, params: dict, nodes: list[str], owner: str, pads: list[str],
+             endpoints: tuple[str | None, ...] = (None, None)) -> None:
         count[letter] = count.get(letter, 0) + 1
         name, x = f"{letter}{count[letter]}", 10 * len(parts)
         parts.append({"id": name, "type": kind, "pins": [[x, 4 * k] for k in range(len(nodes))], "p": params})
         for k, n in enumerate(nodes):
             labels.append({"name": n, "at": [x, 4 * k]})
             incidence.setdefault(n, set()).add((name, k + 1))
-            terminals.append({"element": name, "ordinal": k + 1, "node": n, "owner": owner, "pad": pads[k]})
+            terminals.append({"element": name, "ordinal": k + 1, "node": n, "owner": owner, "pad": pads[k],
+                              "endpoint": endpoints[k]})  # the board pad a boundary element stands at
 
     for key, model, params, ends in elements:
         kind, letter, _order = BUILTIN[model]
@@ -151,11 +153,11 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
         if not src["series_ohm"] > 0:
             raise Blocked("ERROR", f"source_without_impedance:{src['id']}")
         inner = f"s{i}"  # between the ideal source and its series resistance
-        emit("vdc", "V", {"v": src["volts_dc"]}, [inner, minus], f"@{src['id']}", ["+", "-"])
-        emit("res", "R", {"r": src["series_ohm"]}, [inner, plus], f"@{src['id']}", ["series", "out"])
+        emit("vdc", "V", {"v": src["volts_dc"]}, [inner, minus], f"@{src['id']}", ["+", "-"], (None, src["negative"]))
+        emit("res", "R", {"r": src["series_ohm"]}, [inner, plus], f"@{src['id']}", ["series", "out"], (None, src["positive"]))
     for load in scenario.get("loads", []):
         plus, minus = (node[_net_of(graph, load[side])] for side in ("positive", "negative"))
-        emit("res", "R", {"r": load["ohms"]}, [plus, minus], f"@{load['id']}", ["+", "-"])
+        emit("res", "R", {"r": load["ohms"]}, [plus, minus], f"@{load['id']}", ["+", "-"], (load["positive"], load["negative"]))
     x = 10 * len(parts)
     parts.append({"id": "GND", "type": "gnd", "pins": [[x, 0]]})
     labels.append({"name": node[ground], "at": [x, 0]})

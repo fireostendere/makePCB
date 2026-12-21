@@ -81,3 +81,28 @@ def models_ab() -> dict:
                           "/Aux/R5": _two("builtin:R", {"r": 1000}, ("VB", "VB_MID")),
                           "/Aux/R6": _two("builtin:R", {"r": 1000}, ("VB_MID", "GND"))}
     return both
+
+
+# S6a fixture: J1 feeds VLOAD through F1 (10 mohm); the loads U1 (0.4 A) and U2 (0.7 A) stand at connectors J2, J3.
+PARTS_T = [("J1", 0, "CONN2", ("VIN", "GND")), ("F1", 0, "10m", ("VIN", "VLOAD")),
+           ("J2", 0, "CONN2", ("VLOAD", "GND")), ("J3", 0, "CONN2", ("VLOAD", "GND"))]
+LOAD_U1 = {"id": "U1", "ohms": 12.5, "positive": "/Main/J2.1", "negative": "/Main/J2.2"}
+LOAD_U2 = {"id": "U2", "ohms": 50 / 7, "positive": "/Main/J3.1", "negative": "/Main/J3.2"}
+
+
+def models_t() -> dict:
+    return {"schema": "makepcb.spice-models.v1", "instances": {
+        "/Main/J1": _two("builtin:port", {}, ("VIN", "GND")), "/Main/F1": _two("builtin:R", {"r": 0.01}, ("VIN", "VLOAD")),
+        "/Main/J2": _two("builtin:port", {}, ("VLOAD", "GND")), "/Main/J3": _two("builtin:port", {}, ("VLOAD", "GND"))}}
+
+
+def scenario_t(name: str, loads: list) -> dict:
+    return {"id": name, "analysis": {"kind": "op"}, "ground": "/Main/J1.2",
+            "sources": [{"id": "SUPPLY", "volts_dc": 5.0, "series_ohm": 0.001, "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+            "loads": loads, "required": [{"probe": "V(VLOAD)", "unit": "V", "measure": "dc", "min": 4.98, "max": 5.0}],
+            "comparators": ["analytical", "ngspice"]}
+
+
+STACK = {"schema": "makepcb.stack-profile.v1", "reviewed_by": "synthetic test profile, not a fabricator's",
+         "temperature_rise_c": 10.0, "current_margin": 1.25, "min_width_mm": 0.15, "width_step_mm": 0.05,
+         "layers": [{"name": "Top", "outer": True, "copper_oz_min": 1.0}, {"name": "In1", "outer": False, "copper_oz_min": 0.5}]}
