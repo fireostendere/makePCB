@@ -75,8 +75,23 @@ def _tree(edges: dict, root: object) -> tuple[dict, dict]:
     return dist, back
 
 
+def _sha(data: object) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _copper(board: Board, net: str) -> list:
+    """Everything of one net that this check reads, in a canonical order: its hash is the net's geometry identity."""
+    return [sorted((s.layer, s.width, *sorted((s.a, s.b)), s.arc, s.arc_length) for s in board.segments if s.net == net),
+            sorted((p.owner, p.number, sorted(p.layers) if p.layers else None, p.shape.box, p.via, p.drilled, p.hole)
+                   for p in board.pads if p.net == net),
+            sorted((p.layer, p.poured, p.outline) for p in board.pours if p.net == net),
+            sorted((i, n) for i, n in board.layer_names.items()), board.net_classes.get(net)]
+
+
 def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict,
-                 requirements: dict | None = None) -> dict:
+                 requirements: dict | None = None, baseline: dict | None = None) -> dict:
+    """`baseline`: an earlier report. A net whose proposal entry, copper, stack profile and requirement are all
+    unchanged by content is not judged again: its entry is carried over and says so."""
     if proposal.get("proposal_id") != approved_id or proposal.get("status") != "proposed":
         raise ValueError("the proposal is not the approved one (id or status differs): nothing is verified")
     board = read_board(board_path)
@@ -85,14 +100,17 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
     thickness = {i: oz[name]["copper_oz_min"] * MIL_PER_OZ * MM_PER_MIL * 1e-3
                  for i, name in board.layer_names.items() if name in oz}
     via = stack.get("via")
-    barrel = None
     margin, rise = stack["current_margin"], stack["temperature_rise_c"]
-    nets, counts = {}, {"paths_required": 0, "paths_checked": 0, "vias_on_paths": 0, "vias_checked": 0}
-    for net, entry in sorted(proposal["nets"].items()):
+    nets = {}
+    old = (baseline or {}).get("nets", {}) if (baseline or {}).get("schema") == READBACK_SCHEMA else {}
+    report_id = _sha([approved_id, hashlib.sha256(board_path.read_bytes()).hexdigest(), stack, requirements])[:16]
+
+    def one(net: str, entry: dict) -> dict:
+        counts = {"paths_required": 0, "paths_checked": 0, "vias_on_paths": 0, "vias_checked": 0}
         checks: list[dict] = []
         report = {"checks": checks, "paths": [], "network": None, "class_readback": board.net_classes.get(net),
-                  "differences": []}
-        nets[net] = report
+                  "differences": [], "counts": counts}
+        barrel = None
 
         def say(check: str, verdict: str, detail: str = "", checks=checks) -> None:
             checks.append({"check": check, "verdict": verdict, "detail": detail})
@@ -104,7 +122,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
             root, leaves, side = tos[0], froms, "from"
         else:
             say("routed", "not_evaluated", "several sources and several loads: needs a validated network model")
-            continue
+            return report
         counts["paths_required"] += len(leaves)
         if via:
             barrel = COPPER_RESISTIVITY_OHM_M * via["board_thickness_mm"] * 1e-3 / (
@@ -113,7 +131,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         missing = [p for p in [root, *leaves] if p not in pads]
         if missing:
             say("routed", "FAIL", "no such pad on this net of the board: " + ", ".join(missing))
-            continue
+            return report
         dist, back = _tree(edges, pads[root])
         lost = [p for p in leaves if pads[p] not in dist]
         if lost:
@@ -121,7 +139,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
             say("routed", "not_evaluated" if poured else "FAIL",
                 ("the path may run through a poured plane, which this check does not model: " if poured else
                  "no trace-and-via path from " + root + " to ") + ", ".join(lost))
-            continue
+            return report
         say("routed", "PASS", f"{len(leaves)} of {len(leaves)} paths from {root}")
         paths = {}
         for leaf in leaves:
@@ -145,7 +163,7 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         info_of = {edge: info for steps in paths.values() for edge, _o, info in steps}
         if any(i["kind"] == "trace" and i["layer"] not in thickness for i in info_of.values()):
             say("width", "not_evaluated", "a layer of this path is not in the stack profile")
-            continue
+            return report
         narrow = []
         for edge, info in info_of.items():
             if info["kind"] != "trace":
@@ -205,9 +223,22 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         elif report["class_readback"][1] + 1e-9 < max(entry["widths_mm"].values()):
             report["differences"].append(f"class {report['class_readback'][0]} is {report['class_readback'][1]} mm, "
                                          f"the proposal asks up to {max(entry['widths_mm'].values())} mm")
+        return report
+
+    for net, entry in sorted(proposal["nets"].items()):
+        fingerprint = _sha([{k: v for k, v in entry.items() if k != "fingerprint"}, _copper(board, net), stack,
+                            requirements.get(net)])
+        was = old.get(net) or {}
+        if was.get("fingerprint") == fingerprint and was.get("first_report"):
+            nets[net] = was | {"execution": "cached"}
+        else:
+            nets[net] = one(net, entry) | {"fingerprint": fingerprint, "execution": "executed", "first_report": report_id}
+    counts = {k: sum(r["counts"][k] for r in nets.values()) for k in ("paths_required", "paths_checked", "vias_on_paths", "vias_checked")}
+    counts |= {"nets_executed": sum(r["execution"] == "executed" for r in nets.values()),
+               "nets_reused": sum(r["execution"] == "cached" for r in nets.values())}
     for report in nets.values():
         report["status"] = max((c["verdict"] for c in report["checks"]), key=RANK.__getitem__)
-    return {"schema": READBACK_SCHEMA, "proposal_id": approved_id, "board_sha256": hashlib.sha256(board_path.read_bytes()).hexdigest(),
+    return {"schema": READBACK_SCHEMA, "report_id": report_id, "proposal_id": approved_id, "board_sha256": hashlib.sha256(board_path.read_bytes()).hexdigest(),
             "stack_sha256": hashlib.sha256(json.dumps(stack, sort_keys=True).encode()).hexdigest(),
             "note": "geometry read from the board file; not native DRC, not a bench measurement",
             "counts": counts, "nets": nets,

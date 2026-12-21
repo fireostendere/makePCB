@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--approve", required=True, help="the proposal_id you approved; another id is refused")
     p.add_argument("--stack", type=Path, required=True)
     p.add_argument("--requirements", type=Path, help='{"<net>": {"max_drop_v": ..}}, frozen apart from the proposal')
+    p.add_argument("--baseline", type=Path, help="an earlier report: nets unchanged by content are carried over")
     p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("propose-classes", help="net-class proposal from evidence; changes nothing")
     p.add_argument("evidence", type=Path)
@@ -57,7 +58,8 @@ def main(argv: list[str] | None = None) -> int:
             report = readback.verify_route(
                 json.loads(args.proposal.read_text(encoding="utf-8")), args.approve, args.board,
                 json.loads(args.stack.read_text(encoding="utf-8")),
-                json.loads(args.requirements.read_text(encoding="utf-8")) if args.requirements else None)
+                json.loads(args.requirements.read_text(encoding="utf-8")) if args.requirements else None,
+                json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None)
         except (OSError, ValueError, KeyError) as e:
             parser.error(str(e))
         args.out.write_text(json.dumps(report, indent=1), encoding="utf-8")

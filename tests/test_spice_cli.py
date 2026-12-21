@@ -159,3 +159,34 @@ def test_real_baseline_that_cannot_be_proven_is_not_reused(tmp_path):
     other = d.schematic(d.PARTS + d.PARTS_B, order=list(reversed(range(11)))).write(tmp_path, "other.dchxml")
     assert cli.main(["impact", str(other), *args, "--baseline", str(tmp_path / "eco"), "--out", str(tmp_path / "imp")]) == 0
     assert json.loads((tmp_path / "imp" / "evidence.json").read_text())["mode"] == "full"
+
+
+def test_real_mcp_tools_give_the_evidence_the_cli_gives(tmp_path):
+    real()
+    mcp = pytest.importorskip("mcp")
+    import asyncio
+
+    from mcp.client.stdio import stdio_client
+    args = write(tmp_path / "in")
+    by_cli = run(args, tmp_path / "cli")[1]
+
+    async def call():
+        params = mcp.StdioServerParameters(command=sys.executable, args=["-c", "from makepcb.mcp_server import main; main()"],
+                                           env=dict(os.environ))
+        async with stdio_client(params) as streams, mcp.ClientSession(*streams) as client:
+            await client.initialize()
+            listed = await client.call_tool("spice_scenarios", {"scenarios": args[2]})
+            ran = await client.call_tool("spice_run", {"design": args[0], "scenarios": args[2], "models": args[4],
+                                                       "out": str(tmp_path / "mcp")})
+            again = await client.call_tool("spice_run", {"design": args[0], "scenarios": args[2], "models": args[4],
+                                                         "out": str(tmp_path / "mcp")})
+            kept = await client.call_tool("spice_evidence", {"out": str(tmp_path / "mcp")})
+            return listed, ran, again, kept
+
+    listed, ran, again, kept = asyncio.run(call())
+    assert not ran.isError and again.isError  # a second run may not write over the first
+    by_mcp = json.loads(ran.content[0].text)
+    assert results(by_mcp) == results(by_cli) and by_mcp["counts"] == by_cli["counts"] and by_mcp["ok"]
+    assert [s["physics_fingerprint"] for s in by_mcp["scenarios"]] == [s["physics_fingerprint"] for s in by_cli["scenarios"]]
+    assert json.loads(kept.content[0].text)["run_id"] == by_mcp["run_id"]
+    assert [json.loads(c.text)["id"] for c in listed.content] == [d.SCENARIO["id"], d.SCENARIO_B["id"]]

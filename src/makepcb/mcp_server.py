@@ -1,6 +1,7 @@
 """Local stdio server for MCP hosts and cooperating CAD tools."""
 
 import argparse
+import json
 from pathlib import Path
 
 from . import routing
@@ -122,5 +123,29 @@ def main() -> None:
         """
         expected = from_json(reference) if reference is not None else None
         return report(check(from_json(design), expected), "inline", offline)
+
+    @server.tool()
+    def spice_scenarios(scenarios: str) -> list[dict]:
+        """List the scenarios of a makepcb.spice-scenario.v1 file: id, analysis, required probes with their bands.
+        Reads one file, runs nothing."""
+        from .spice import evaluate
+        return [{"id": s["id"], "analysis": s["analysis"], "required": s["required"], "comparators": s["comparators"]}
+                for s in evaluate.load_scenarios(Path(scenarios))]
+
+    @server.tool()
+    def spice_run(design: str, scenarios: str, models: str, out: str, baseline: str | None = None) -> dict:
+        """Measure a frozen schematic's scenarios with the local BetterSPICE, exactly as `makepcb-spice run`: the
+        schematic is only read, evidence goes to the empty folder `out`. Returns the evidence (PASS / FAIL /
+        NOT_RUN / ERROR per required check). Never edits a circuit, routes, runs DRC or signs off."""
+        from .spice import backend, runner
+        if Path(out).exists() and any(Path(out).iterdir()):
+            raise ValueError(f"{out} is not empty")
+        return runner.run(Path(design), Path(scenarios), Path(models), Path(out),
+                          baseline=Path(baseline) if baseline else None, exe=backend.find())
+
+    @server.tool()
+    def spice_evidence(out: str) -> dict:
+        """Return the evidence.json a spice run left in `out`. Reads one file."""
+        return json.loads((Path(out) / "evidence.json").read_text(encoding="utf-8"))
 
     server.run(transport="stdio")

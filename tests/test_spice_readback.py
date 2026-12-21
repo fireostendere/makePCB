@@ -35,7 +35,8 @@ def check(tmp_path, proposal, board, name="board", stack_change=None, requiremen
 
 def test_a_sound_route_passes_with_drops_equal_to_the_hand_calculation(tmp_path, approved):
     report, verdicts = check(tmp_path, approved, d.board_t(1.0))
-    assert report["status"] == "PASS" and report["counts"] == {"paths_required": 5, "paths_checked": 5, "vias_on_paths": 0, "vias_checked": 0}
+    assert report["status"] == "PASS" and report["counts"] == {"paths_required": 5, "paths_checked": 5, "vias_on_paths": 0, "vias_checked": 0,
+                                                         "nets_executed": 3, "nets_reused": 0}
     assert all(set(v.values()) == {"PASS"} for v in verdicts.values()), verdicts
     i1, i2 = (approved["nets"]["VLOAD"]["to"][p] for p in ("J2.1", "J3.1"))
     paths = {p["to"]: p for p in report["nets"]["VLOAD"]["paths"]}
@@ -138,3 +139,62 @@ def test_real_exclusive_loads_do_not_add_on_the_shared_trunk(tmp_path):
     i2 = either["nets"]["VLOAD"]["to"]["J3.1"]
     path = next(p for p in report["nets"]["VLOAD"]["paths"] if p["to"] == "J3.1")
     assert path["drop_v"] == pytest.approx(i2 * ohm(11 + 18.73, 1), rel=1e-6)  # only U2's own current on the trunk
+
+
+def mutate(name, approved, tmp_path):
+    """(proposal, board, stack change, requirements, nets that must be judged again) for one change."""
+    board, change, need, redo = d.board_t(1.0), None, copy.deepcopy(d.REQUIREMENTS), set()
+    if name == "one_net_copper":  # only VLOAD's trunk gets a neck
+        board, redo = d.board_t(1.0, neck=(0.2, 7.5)), {"VLOAD"}
+    elif name == "return_via":
+        board, redo = d.board_t(1.0, ground="via"), {"GND"}
+    elif name == "unrelated_net":  # another net's copper appears on the board
+        board.comp("R7", "Chip", (8, 20), {1: "SIG_A", 2: "SIG_B"})
+        board.trace("SIG_A", [(7, 20), (3, 20, 0, 0.2)])
+    elif name == "stack":  # a global input: everything again
+        change, redo = {"temperature_rise_c": 20.0}, {"VIN", "VLOAD", "GND"}
+    elif name == "one_budget":
+        need["GND"]["max_drop_v"] = 0.01
+        redo = {"GND"}
+    elif name == "same_class_name_other_demand":  # the net keeps its name; its demand does not
+        approved = copy.deepcopy(approved)
+        approved["nets"]["VIN"]["per_scenario"]["both_on"]["to"]["F1.1"] *= 2
+        approved["proposal_id"] = "another-proposal"  # a changed proposal is another proposal
+        redo = {"VIN"}
+    return approved, board, change, need, redo
+
+
+@pytest.mark.parametrize("name", ["one_net_copper", "return_via", "unrelated_net", "stack", "one_budget",
+                                  "same_class_name_other_demand", "nothing"])
+def test_incremental_readback_equals_the_full_one(tmp_path, approved, name):
+    base, _v = check(tmp_path, approved, d.board_t(1.0), "base")
+    proposal, board, change, need, redo = mutate(name, approved, tmp_path)
+    path = board.write(tmp_path, "next.dipxml")
+    stack_now = d.STACK | (change or {})
+    full = readback.verify_route(proposal, proposal["proposal_id"], path, stack_now, need)
+    eco = readback.verify_route(proposal, proposal["proposal_id"], path, stack_now, need, base)
+    assert {n for n, r in eco["nets"].items() if r["execution"] == "executed"} == redo  # nothing affected is skipped
+    assert eco["counts"]["nets_reused"] == 3 - len(redo) and full["counts"]["nets_reused"] == 0
+    strip = lambda r: {n: {k: v for k, v in x.items() if k not in ("execution", "first_report")} for n, x in r["nets"].items()}
+    assert strip(eco) == strip(full) and eco["status"] == full["status"]
+    assert {k: v for k, v in eco["counts"].items() if not k.startswith("nets_")} == {k: v for k, v in full["counts"].items() if not k.startswith("nets_")}
+    for net, r in eco["nets"].items():
+        assert (r["first_report"] == base["report_id"]) == (net not in redo)  # a carried-over net says where it was judged
+
+
+def test_real_copper_change_reruns_only_the_scenarios_that_see_it(tmp_path, approved):
+    scenarios = [d.scenario_t("both_on", [d.LOAD_U1, d.LOAD_U2]), d.SCENARIO_B]
+    folder = tmp_path / "in"
+    folder.mkdir()
+    design = d.schematic(d.PARTS_T + d.PARTS_B).write(folder)
+    (folder / "scenarios.json").write_text(json.dumps({"schema": evaluate.SCHEMA, "scenarios": scenarios}))
+    both = d.models_t()
+    both["instances"] |= {k: v for k, v in d.models_ab()["instances"].items() if k in ("/Aux/J3", "/Aux/R5", "/Aux/R6")}
+    (folder / "models.json").write_text(json.dumps(both))
+    args = ["run", str(design), "--scenarios", str(folder / "scenarios.json"), "--models", str(folder / "models.json")]
+    for name, board in (("a", d.board_t(1.0)), ("b", d.board_t(1.0, neck=(0.2, 7.5)))):
+        (tmp_path / f"{name}.json").write_text(json.dumps(check(tmp_path, approved, board, name)[0]))
+    assert cli.main([*args, "--interconnect", str(tmp_path / "a.json"), "--out", str(tmp_path / "ev_a")]) == 0
+    cli.main([*args, "--interconnect", str(tmp_path / "b.json"), "--baseline", str(tmp_path / "ev_a"), "--out", str(tmp_path / "ev_b")])
+    doc = json.loads((tmp_path / "ev_b" / "evidence.json").read_text())
+    assert {s["id"]: s["execution"] for s in doc["scenarios"]} == {"both_on": "executed", d.SCENARIO_B["id"]: "cached"}
