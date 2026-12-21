@@ -23,7 +23,7 @@ from .board_reader import Board, BoardText, Pad, Pour, Segment
 from .geom import Point, Shape, point_segment_distance, polygon_area, transform
 from .schematic_reader import Net, Part, Pin, Schematic, Sheet, Wire, WireEnd
 
-SUFFIXES = (".epro", ".eprj", ".epro2")
+SUFFIXES = (".epro", ".eprj", ".eprj2", ".epro2")  # .eprj2: the database of editor 4, the same tables
 MIL = 0.0254
 ARC_STEP = math.radians(15)  # an arc is laid as chords no longer than this turn
 TOP, BOTTOM, OUTLINE, MULTI = 1, 2, 11, 12
@@ -88,11 +88,24 @@ def load(path: Path) -> Project:
                     project.names[uuid] = title
             for key, value, device in db.execute("select key, value, device_uuid from attributes"):
                 project.devices.setdefault(device, {})[key] = value
+            # editor 4 (.eprj2) says which sheets a board is made from: the board and the schematic name one pairing
+            if db.execute("select 1 from sqlite_master where name = 'project_structures'").fetchone():
+                for (text,) in db.execute("select structure from project_structures order by ticket"):
+                    tree = json.loads(text)
+                    for uuid, sheet in (tree.get("sheets") or {}).items():
+                        if uuid in project.sheets and sheet.get("schematic_uuid"):
+                            key = f"{sheet['schematic_uuid']}/{int(sheet.get('zIndex') or 0):04d}-{uuid}"
+                            project.sheets[key] = project.sheets.pop(uuid)
+                            project.names[key] = project.names.get(uuid, "")
+                    of = {v.get("board"): k for k, v in (tree.get("schematics") or {}).items() if v.get("board")}
+                    for uuid, pcb in (tree.get("pcbs") or {}).items():
+                        if uuid in project.boards and pcb.get("board") in of:
+                            project.pairs[uuid] = of[pcb["board"]]
         finally:
             db.close()
         return project
     if not zipfile.is_zipfile(path):
-        raise ValueError(f"{path}: not an EasyEDA Pro project (.epro archive or .eprj database)")
+        raise ValueError(f"{path}: not an EasyEDA Pro project (.epro or .epro2 archive, .eprj or .eprj2 database)")
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
         stream = sorted(n for n in names if n.endswith(".epru"))

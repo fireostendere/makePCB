@@ -452,3 +452,26 @@ def test_copper_fills_and_declared_pairs_are_read(tmp_path):
     assert copper[0].shape.filled and copper[0].shape.box == pytest.approx((1700 * MIL, 250 * MIL, 1800 * MIL, 300 * MIL))
     assert b.diff_pairs == [("USB_P", "USB_N", 0.0)]
     assert [(on, area.box) for on, area in b.keepouts] == [(frozenset({0}), pytest.approx((100 * MIL, 850 * MIL, 150 * MIL, 900 * MIL)))]
+
+
+def test_the_database_of_editor_4_names_the_sheets_of_each_board(tmp_path):
+    """An .eprj2: the same tables, plus the project's structure, which ties a board to its schematic."""
+    from makepcb import easyeda_pro
+    path = tmp_path / "v4.eprj2"
+    db = sqlite3.connect(path)
+    db.execute("create table documents (uuid, title, docType, dataStr)")
+    db.execute("create table components (uuid, title, docType, dataStr)")
+    db.execute("create table attributes (key, value, device_uuid)")
+    db.execute("create table project_structures (ticket, structure)")
+    db.executemany("insert into documents values (?, ?, ?, ?)", [
+        ("b1", "pcb1", 3, text(board())), ("b2", "pcb2", 3, text(board())),
+        ("u1", "main", 1, text(sheet())), ("u2", "other", 1, text([["DOCTYPE", "SCH", "1.1"]]))])
+    db.execute("insert into project_structures values (1, ?)", (json.dumps({
+        "schematics": {"s1": {"board": "pair1"}, "s2": {"board": "pair2"}},
+        "sheets": {"u1": {"schematic_uuid": "s1", "zIndex": 1}, "u2": {"schematic_uuid": "s2", "zIndex": 1}},
+        "pcbs": {"b1": {"board": "pair1"}, "b2": {"board": ""}}}),))
+    db.commit()
+    db.close()
+    assert easyeda_pro.is_project(path)
+    project = easyeda_pro.load(path)
+    assert project.pairs == {"b1": "s1"} and easyeda_pro._sheets_of(project, "pcb1") == ["s1/0001-u1"]
