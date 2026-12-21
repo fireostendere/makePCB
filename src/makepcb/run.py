@@ -90,8 +90,12 @@ def run_gates(
         if any(options.values()):
             raise ValueError("single-sheet Altium review does not accept sidecars")
         return altium.sheet(path)
+    if adapter == "auto" and ext in (".epro", ".eprj"):  # read here; --adapter board-import still goes through KiCad
+        if native:
+            raise ValueError("an EasyEDA Pro project has no DipTrace native evidence")
+        return run_board_gates(read_board(path), None, rules, schematic, refill)
     board_import = adapter == "board-import" or (adapter == "auto" and ext in
-                   (".pcbdoc", ".epro", ".brd", ".cspcbdoc", ".cmpcbdoc"))
+                   (".pcbdoc", ".brd", ".cspcbdoc", ".cmpcbdoc"))
     if board_import or (adapter == "auto" and ext in (".kicad_sch", ".kicad_pcb")):
         if native or ((rules or schematic) and ext == ".kicad_sch"):
             raise ValueError("KiCad boards support routing rules and a reference schematic")

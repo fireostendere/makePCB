@@ -521,6 +521,9 @@ def _routing_policy(board: ET.Element) -> str:
 
 
 def read_board(path: Path, *, export: Export | None = None) -> Board:
+    if export is None and path.suffix.lower() in (".epro", ".eprj"):
+        from . import easyeda_pro  # it builds this module's Board
+        return easyeda_pro.read_board(path)
     if export is None:
         export = load_export(path)
     root = export.root
