@@ -1,0 +1,140 @@
+"""S6b: a routed candidate read back against an approved proposal, and the same scenarios on the real copper."""
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+import spice_design as d
+from makepcb.spice import classes, cli, evaluate, readback
+from test_spice_classes import BOTH, EITHER, evidence, stack
+from test_spice_cli import real
+
+RHO, T = 2.0e-8, 1.378 * 0.0254e-3  # ohm m; metres of 1 oz copper
+
+
+def ohm(length_mm: float, width_mm: float) -> float:
+    return RHO * length_mm * 1e-3 / (width_mm * 1e-3 * T)
+
+
+@pytest.fixture
+def approved(tmp_path):
+    real()
+    out = evidence(tmp_path, "both", BOTH)[0]
+    return classes.propose(out, stack(tmp_path))
+
+
+def check(tmp_path, proposal, board, name="board", stack_change=None, requirements=d.REQUIREMENTS):
+    path = board.write(tmp_path, f"{name}.dipxml")
+    before = evaluate.sha256(path)
+    report = readback.verify_route(proposal, proposal["proposal_id"], path, d.STACK | (stack_change or {}), requirements)
+    assert evaluate.sha256(path) == before
+    return report, {n: {c["check"]: c["verdict"] for c in r["checks"]} for n, r in report["nets"].items()}
+
+
+def test_a_sound_route_passes_with_drops_equal_to_the_hand_calculation(tmp_path, approved):
+    report, verdicts = check(tmp_path, approved, d.board_t(1.0))
+    assert report["status"] == "PASS" and report["counts"] == {"paths_required": 5, "paths_checked": 5, "vias_on_paths": 0, "vias_checked": 0}
+    assert all(set(v.values()) == {"PASS"} for v in verdicts.values()), verdicts
+    i1, i2 = (approved["nets"]["VLOAD"]["to"][p] for p in ("J2.1", "J3.1"))
+    paths = {p["to"]: p for p in report["nets"]["VLOAD"]["paths"]}
+    # trunk 11 mm carries both loads, then 8.73 mm to J2 and 10 + 8.73 mm to J3
+    assert paths["J2.1"]["drop_v"] == pytest.approx((i1 + i2) * ohm(11, 1) + i1 * ohm(8.73, 1), rel=1e-6)
+    assert paths["J3.1"]["drop_v"] == pytest.approx((i1 + i2) * ohm(11, 1) + i2 * ohm(18.73, 1), rel=1e-6)
+    assert paths["J3.1"]["length_mm"] == pytest.approx(29.73) and paths["J3.1"]["layers"] == ["Top"] and paths["J3.1"]["min_width_mm"] == 1.0
+    back = {p["to"]: p for p in report["nets"]["GND"]["paths"]}  # the return: J3 10 mm to the junction, then shared
+    shared = ohm(8 + 30.73 + 3, 1)
+    assert back["J3.2"]["drop_v"] == pytest.approx(i2 * ohm(3.73 + 10, 1) + (i1 + i2) * shared, rel=1e-6)
+    assert report["nets"]["VLOAD"]["differences"] == ["the board file holds no net class for this net"]
+
+
+def test_seeded_route_violations_are_caught(tmp_path, approved):
+    _r, thin = check(tmp_path, approved, d.board_t(0.15), "thin")  # passed the intent, fails on the copper
+    assert thin["VLOAD"]["width"] == "FAIL" and thin["VLOAD"]["drop"] == "FAIL" and thin["VLOAD"]["routed"] == "PASS"
+    report, short = check(tmp_path, approved, d.board_t(1.0, neck=(0.2, 1.0)), "short_neck")
+    assert short["VLOAD"]["width"] == "PASS" and "short neck accepted" in report["nets"]["VLOAD"]["checks"][1]["detail"]
+    _r, long = check(tmp_path, approved, d.board_t(1.0, neck=(0.2, 7.5)), "long_neck")
+    assert long["VLOAD"]["width"] == "FAIL"
+    _r, open_ = check(tmp_path, approved, d.board_t(1.0, ground="no_via"), "no_via")  # a layer change with no barrel
+    assert open_["GND"] == {"routed": "FAIL"}
+    report, no_data = check(tmp_path, approved, d.board_t(1.0, ground="via"), "via")
+    assert no_data["GND"]["via"] == "not_evaluated" and report["status"] == "not_evaluated"  # a hole alone proves nothing
+    plated = {"via": {"finished_drill_mm": 0.3, "plating_um_min": 18, "board_thickness_mm": 1.6}}
+    report, small = check(tmp_path, approved, d.board_t(1.0, ground="via"), "via2", plated)
+    assert small["GND"]["via"] == "FAIL" and report["counts"]["vias_checked"] == 1  # 0.0180 mm2 of barrel for 0.87 A
+    _r, big = check(tmp_path, approved, d.board_t(1.0, ground="via"), "via3",
+                    {"via": {"finished_drill_mm": 1.0, "plating_um_min": 25, "board_thickness_mm": 1.6}})
+    assert big["GND"]["via"] == "PASS"
+    thin_inner = copy.deepcopy(d.STACK["layers"])
+    thin_inner[0]["copper_oz_min"] = 0.25  # the same drawing on thinner copper
+    _r, quarter = check(tmp_path, approved, d.board_t(1.0), "quarter", {"layers": thin_inner})
+    assert quarter["VLOAD"]["width"] == "FAIL"
+    _r, unknown = check(tmp_path, approved, d.board_t(1.0), "layer", {"layers": [d.STACK["layers"][0]]})
+    assert unknown["GND"]["width"] == "not_evaluated"  # Bottom is not in the profile: not 1 oz by assumption
+    _r, no_budget = check(tmp_path, approved, d.board_t(1.0), "budget", requirements={})
+    assert no_budget["VLOAD"]["drop"] == "not_evaluated"
+    gone = d.board_t(1.0)
+    gone.nets["VLOAD"].pop()  # the branch to J3 was never routed
+    _r, part = check(tmp_path, approved, gone, "unrouted")
+    assert part["VLOAD"] == {"routed": "FAIL"}
+    poured = d.board_t(1.0, ground="no_via")
+    poured.pour(1)
+    _r, plane = check(tmp_path, approved, poured, "plane")
+    assert plane["GND"] == {"routed": "not_evaluated"}  # maybe through the plane: not modelled, so not passed
+
+
+def test_only_the_approved_proposal_is_verified(tmp_path, approved):
+    path = d.board_t().write(tmp_path)
+    with pytest.raises(ValueError):
+        readback.verify_route(approved, "0" * 16, path, d.STACK)
+    conflict = copy.deepcopy(approved) | {"status": "conflict"}
+    with pytest.raises(ValueError):
+        readback.verify_route(conflict, conflict["proposal_id"], path, d.STACK)
+    (tmp_path / "p.json").write_text(json.dumps(approved))
+    (tmp_path / "s.json").write_text(json.dumps(d.STACK))
+    (tmp_path / "r.json").write_text(json.dumps(d.REQUIREMENTS))
+    args = ["verify-route", str(tmp_path / "p.json"), str(path), "--stack", str(tmp_path / "s.json"), "--requirements", str(tmp_path / "r.json")]
+    with pytest.raises(SystemExit):
+        cli.main([*args, "--approve", "not-the-id", "--out", str(tmp_path / "x.json")])
+    assert cli.main([*args, "--approve", approved["proposal_id"], "--out", str(tmp_path / "ok.json")]) == 0
+    assert json.loads((tmp_path / "ok.json").read_text())["schema"] == "makepcb.route-readback.v1"
+
+
+def test_real_scenarios_on_the_extracted_copper_fail_the_original_band_on_a_thin_route(tmp_path, approved):
+    at_load = {"probe": "V(/Main/J3.1)", "unit": "V", "measure": "dc", "min": 4.95, "max": 5.0}  # the load's own requirement
+    scenario = d.scenario_t("both_on", [d.LOAD_U1, d.LOAD_U2])
+    scenario["required"].append(at_load)
+    folder = tmp_path / "in"
+    folder.mkdir()
+    design = d.schematic(d.PARTS_T).write(folder)
+    (folder / "scenarios.json").write_text(json.dumps({"schema": evaluate.SCHEMA, "scenarios": [scenario]}))
+    (folder / "models.json").write_text(json.dumps(d.models_t()))
+    args = ["run", str(design), "--scenarios", str(folder / "scenarios.json"), "--models", str(folder / "models.json")]
+    assert cli.main([*args, "--out", str(tmp_path / "ideal")]) == 0  # on ideal nets the pad sees the net voltage
+    measured = {}
+    for name, width in (("wide", 1.0), ("thin", 0.15)):
+        report, _v = check(tmp_path, approved, d.board_t(width), name)
+        (tmp_path / f"{name}.json").write_text(json.dumps(report))
+        code = cli.main([*args, "--interconnect", str(tmp_path / f"{name}.json"), "--out", str(tmp_path / f"ev_{name}")])
+        doc = json.loads((tmp_path / f"ev_{name}" / "evidence.json").read_text())
+        row = next(r for r in doc["scenarios"][0]["rows"] if r["check"] == "band:V(/Main/J3.1)@dc")
+        measured[name] = (code, row["verdict"], row["measured"], report)
+        assert doc["interconnect"] == "extracted from a routed board" and doc["scenarios"][0]["rows"][-1]["verdict"] == "PASS"  # ngspice agrees
+    assert measured["wide"][:2] == (0, "PASS") and measured["thin"][:2] == (1, "FAIL")
+    # the readback's figure uses the currents of the ideal run, so it bounds the simulated drop from above: on the
+    # real copper the resistive loads see less voltage and draw a little less
+    for name in ("wide", "thin"):
+        _c, _v, volts, report = measured[name]
+        by_readback = max(p["drop_v"] for p in report["nets"]["VLOAD"]["paths"]) + report["nets"]["VIN"]["paths"][0]["drop_v"]
+        ideal = json.loads((tmp_path / "ideal" / "evidence.json").read_text())["scenarios"][0]["rows"][0]["measured"]
+        assert 0.9 * by_readback <= ideal - volts <= by_readback, (name, ideal - volts, by_readback)
+
+
+def test_real_exclusive_loads_do_not_add_on_the_shared_trunk(tmp_path):
+    real()
+    either = classes.propose(evidence(tmp_path, "either", EITHER)[0], stack(tmp_path))
+    report, _v = check(tmp_path, either, d.board_t(1.0))
+    i2 = either["nets"]["VLOAD"]["to"]["J3.1"]
+    path = next(p for p in report["nets"]["VLOAD"]["paths"] if p["to"] == "J3.1")
+    assert path["drop_v"] == pytest.approx(i2 * ohm(11 + 18.73, 1), rel=1e-6)  # only U2's own current on the trunk

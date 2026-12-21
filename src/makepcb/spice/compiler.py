@@ -89,8 +89,11 @@ def _net_of(graph: Graph, endpoint: str) -> str:
     return nets[0]
 
 
-def _probe_net(probe: str) -> str | None:
+def _probe_net(probe: str, graph: Graph | None = None) -> str | None:
+    """The net a probe reads: V(<net>), or V(/<sheet>/<refdes>.<pad>) for the voltage at one pad."""
     m = re.match(r"V\(([^(),]+)\)\Z", probe)
+    if m and graph is not None and _ENDPOINT.match(m.group(1)):
+        return _net_of(graph, m.group(1))
     return m.group(1) if m else None
 
 
@@ -106,7 +109,7 @@ def component(graph: Graph, models: dict, scenario: dict) -> set[str]:
     ground = _net_of(graph, scenario["ground"])
     todo = {_net_of(graph, e[side]) for e in scenario.get("sources", []) + scenario.get("loads", [])
             for side in ("positive", "negative")}
-    todo |= {n for n in map(_probe_net, (r["probe"] for r in scenario["required"])) if n in graph.nets}
+    todo |= {n for n in (_probe_net(r["probe"], graph) for r in scenario["required"]) if n in graph.nets}
     todo.discard(ground)
     nets: set[str] = set()
     keys: set[str] = set()
@@ -123,7 +126,10 @@ def component(graph: Graph, models: dict, scenario: dict) -> set[str]:
     return keys
 
 
-def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
+def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: dict | None = None) -> Compiled:
+    """`interconnect`: net -> the resistor network a routed board's readback extracted for it. A terminal whose
+    pad is in the network then stands on that pad's own node instead of on the ideal net."""
+    interconnect = interconnect or {}
     analysis = scenario["analysis"]
     if analysis["kind"] not in ("op", "tran"):
         raise Blocked("NOT_RUN", "unsupported_analysis_for_compiled_design")
@@ -135,6 +141,18 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
         for side in ("positive", "negative")})
     node = {net: f"n{i}" for i, net in enumerate([ground] + [n for n in used if n != ground])}
     parts, labels, terminals = [], [], []
+    aliases: dict[str, str] = {}
+
+    def at(net: str, pad_id: str) -> str:
+        """The node of one pad of a net: the net's own node, or the pad's node of the extracted network."""
+        local = (interconnect.get(net) or {}).get("pads", {}).get(pad_id, "root")
+        if local == "root":
+            return node[net]
+        aliases[f"{node[net]}{local}"] = net
+        return f"{node[net]}{local}"
+
+    def pad_id(key_or_endpoint: str, pad: str | None = None) -> str:
+        return key_or_endpoint.rsplit("/", 1)[1] + (f".{pad}" if pad is not None else "")
     incidence: dict[str, set[tuple[str, int]]] = {}
     count: dict[str, int] = {}
 
@@ -152,9 +170,9 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
     for key, model, params, ends in elements:
         kind, letter, _order = BUILTIN[model]
         if kind:
-            emit(kind, letter, params, [node[net] for _pad, net in ends], key, [pad for pad, _net in ends])
+            emit(kind, letter, params, [at(net, pad_id(key, pad)) for pad, net in ends], key, [pad for pad, _net in ends])
     for i, src in enumerate(scenario.get("sources", [])):
-        plus, minus = (node[_net_of(graph, src[side])] for side in ("positive", "negative"))
+        plus, minus = (at(_net_of(graph, src[side]), pad_id(src[side])) for side in ("positive", "negative"))
         if not src["series_ohm"] > 0:
             raise Blocked("ERROR", f"source_without_impedance:{src['id']}")
         inner = f"s{i}"  # between the ideal source and its series resistance
@@ -167,24 +185,34 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict) -> Compiled:
         emit(kind, "V", params, [inner, minus], f"@{src['id']}", ["+", "-"], (None, src["negative"]))
         emit("res", "R", {"r": src["series_ohm"]}, [inner, plus], f"@{src['id']}", ["series", "out"], (None, src["positive"]))
     for load in scenario.get("loads", []):
-        plus, minus = (node[_net_of(graph, load[side])] for side in ("positive", "negative"))
+        plus, minus = (at(_net_of(graph, load[side]), pad_id(load[side])) for side in ("positive", "negative"))
         emit("res", "R", {"r": load["ohms"]}, [plus, minus], f"@{load['id']}", ["+", "-"], (load["positive"], load["negative"]))
+    for net in sorted(set(interconnect) & set(node)):
+        for a_node, b_node, ohms in interconnect[net]["resistors"]:
+            ends = []
+            for local in (a_node, b_node):
+                ends.append(node[net] if local == "root" else f"{node[net]}{local}")
+                if local != "root":
+                    aliases[ends[-1]] = net
+            emit("res", "R", {"r": max(ohms, 1e-9)}, ends, f"@interconnect:{net}", ["a", "b"])
     x = 10 * len(parts)
     parts.append({"id": "GND", "type": "gnd", "pins": [[x, 0]]})
     labels.append({"name": node[ground], "at": [x, 0]})
     solver = {}
     for r in scenario["required"]:
-        net = _probe_net(r["probe"])
+        net = _probe_net(r["probe"], graph)
+        name = re.match(r"V\((.+)\)\Z", r["probe"])
         if net in node and net != ground:
-            solver[r["probe"]] = f"V({node[net]})"
+            pad = pad_id(name.group(1)) if name and _ENDPOINT.match(name.group(1)) else None
+            solver[r["probe"]] = f"V({at(net, pad) if pad else node[net]})"
     bsc = json.dumps({"bsc": 1, "name": f"makePCB scratch: {scenario['id']}", "parts": parts, "wires": [],
                       "labels": labels}, indent=1)
     sidecar = json.dumps({"note": "generated by makepcb.spice", "reference": "ngspice", "analyses": [
         {"type": "op"} if analysis["kind"] == "op" else
         {"type": "tran", "stop": _si(analysis["stop"]), "maxStep": _si(analysis["max_step"])}],
-        "signals": sorted(solver.values())})
+        "signals": sorted(set(solver.values()))})
     node_map = {"schematic_sha256": graph.sha256, "electrical_identity": graph.identity(), "ground": ground,
-                "nets": node, "terminals": terminals,
+                "nets": node, "aliases": aliases, "terminals": terminals,
                 "instances": {k: graph.instances[k].value for k in sorted(keys)}}
     return Compiled(bsc, sidecar, node_map, solver, {n: frozenset(e) for n, e in incidence.items()})
 
@@ -213,7 +241,7 @@ def source_relation(graph: Graph, models: dict, keys: set[str] | None = None) ->
 
 def deck_relation(seen: dict[str, frozenset[tuple[str, int]]], node_map: dict) -> dict[str, frozenset[tuple[str, str]]]:
     """The exported deck read back through the node map into net -> {(instance, pad)}; boundary elements left out."""
-    net_of = {node: net for net, node in node_map["nets"].items()}
+    net_of = {node: net for net, node in node_map["nets"].items()} | node_map.get("aliases", {})
     owner = {(t["element"], t["ordinal"]): (t["owner"], t["pad"]) for t in node_map["terminals"]}
     out: dict[str, set[tuple[str, str]]] = {}
     for node, ends in seen.items():

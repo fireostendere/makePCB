@@ -105,7 +105,8 @@ def scenario_t(name: str, loads: list) -> dict:
 
 STACK = {"schema": "makepcb.stack-profile.v1", "reviewed_by": "synthetic test profile, not a fabricator's",
          "temperature_rise_c": 10.0, "current_margin": 1.25, "min_width_mm": 0.15, "width_step_mm": 0.05,
-         "layers": [{"name": "Top", "outer": True, "copper_oz_min": 1.0}, {"name": "In1", "outer": False, "copper_oz_min": 0.5}]}
+         "layers": [{"name": "Top", "outer": True, "copper_oz_min": 1.0}, {"name": "In1", "outer": False, "copper_oz_min": 0.5},
+                    {"name": "Bottom", "outer": True, "copper_oz_min": 1.0}]}
 
 
 # Transient design fixture: J1 (VIN, GND) - R1 1k - OUT - C1 1u - GND, a 0 -> 1 V edge at 1 ms through 1 ohm.
@@ -128,3 +129,31 @@ SCENARIO_RC = {
                  {"probe": "V(OUT)", "unit": "V", "measure": "at", "at_s": 0.002, "min": 0.62675, "max": 0.63675}],
     "comparators": ["analytical", "ngspice"],
 }
+
+
+# The routed candidate of the trunk fixture. VIN and VLOAD on Top, the return on Bottom (the headers are through-hole).
+def board_t(width: float = 1.0, *, neck: tuple[float, float] | None = None, ground: str = "bottom"):
+    """`neck`: (width, length) of a narrow run in the middle of the VLOAD trunk. `ground`: "bottom", or "via" /
+    "no_via" to run J3's return on Top and change to Bottom through a via or without one."""
+    from makepcb.synthetic import Pcb
+    pcb = Pcb((40.0, 25.0))
+    pcb.comp("J1", "Header", (3, 5), {1: "VIN", 2: "GND"})
+    pcb.comp("F1", "Chip", (8, 10), {1: "VIN", 2: "VLOAD"})
+    pcb.comp("J2", "Header", (30, 10), {1: "VLOAD", 2: "GND"})
+    pcb.comp("J3", "Header", (30, 20), {1: "VLOAD", 2: "GND"})
+    pcb.trace("VIN", [(1.73, 5), (1.73, 10, 0, width), (7, 10, 0, width)])
+    trunk = [(9, 10)]
+    if neck:
+        trunk += [(12, 10, 0, width), (12 + neck[1], 10, 0, neck[0])]
+    pcb.trace("VLOAD", [*trunk, (20, 10, 0, width), (28.73, 10, 0, width)])
+    pcb.trace("VLOAD", [(20, 10), (20, 20, 0, width), (28.73, 20, 0, width)])
+    pcb.trace("GND", [(31.27, 10), (35, 10, 1, width), (35, 2, 1, width), (4.27, 2, 1, width), (4.27, 5, 1, width)])
+    if ground == "bottom":
+        pcb.trace("GND", [(31.27, 20), (35, 20, 1, width), (35, 10, 1, width)])
+    else:
+        more = ("via",) if ground == "via" else ()
+        pcb.trace("GND", [(31.27, 20), (35, 20, 0, width, *more), (35, 10, 1, width)])
+    return pcb
+
+
+REQUIREMENTS = {"VLOAD": {"max_drop_v": 0.03}, "VIN": {"max_drop_v": 0.03}, "GND": {"max_drop_v": 0.06}}

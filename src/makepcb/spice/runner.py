@@ -13,7 +13,7 @@ from . import backend, compiler, evaluate
 from .graph import Graph, read
 
 EVIDENCE_SCHEMA = "makepcb.spice-evidence.v1"
-ADAPTER_VERSION = "2"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
+ADAPTER_VERSION = "3"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
 NAME = "circuit.bsc"
 
 
@@ -73,7 +73,7 @@ def _files(folder: Path) -> dict[str, str]:
 
 
 def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, baseline: Path | None = None,
-        exe: str | None = None) -> dict:
+        exe: str | None = None, interconnect: dict | None = None) -> dict:
     """Run every scenario of a design into `out` and write evidence.json there. With `baseline` (an earlier run's
     folder) a scenario whose physics fingerprint and stored raw files are unchanged is not simulated again: its
     raw output is copied and judged against the current bands, and says where it was first run. Without one, or
@@ -102,7 +102,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
         record = {"id": scenario["id"], "execution": "not_executed", "physics_fingerprint": None,
                   "first_run": None, "artifacts": {}}
         try:
-            made = compiler.compile_scenario(graph, models, scenario)
+            made = compiler.compile_scenario(graph, models, scenario, interconnect)
         except compiler.Blocked as stop:
             rows = evaluate.blocked(scenario, stop.verdict, stop.reason)
         else:
@@ -131,6 +131,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
         "inputs": {"schematic_sha256": before[0], "electrical_identity": graph.identity(),
                    "scenarios_sha256": before[1], "models_sha256": before[2], "unchanged_by_run": unchanged},
         "mode": "eco" if baseline is not None else "full",
+        "interconnect": "extracted from a routed board" if interconnect else "ideal",
         "counts": {"scenarios": len(records), "executed": sum(r["execution"] == "executed" for r in records),
                    "cached": sum(r["execution"] == "cached" for r in records),
                    "required_checks": len(rows), **{v: sum(r["verdict"] == v for r in rows) for v in evaluate.RANK}},
