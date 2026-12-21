@@ -4,8 +4,10 @@
 
 ## 0.3.0
 
-- EasyEDA Pro projects are read here, without KiCad: the `.epro` export, the editor's
-  own `.eprj` database and the `.epro2` archive of editor 3. `makepcb project.eprj`
+- EasyEDA Pro projects are read here, without KiCad: the `.epro` export and
+  the `.eprj` database of editor 2, the `.epro2` archive of editors 3 and 4, and the
+  `.eprj2` database of editor 4, read from its save history, which is what the editor
+  itself opens (the tables beside it go out of date). `makepcb project.eprj`
   runs the schematic gates on the sheets and the board gates on the board, with
   PCB-NETLIST comparing the board with the sheets of the same file. `project.eprj#PCB2`
   names one board of a project wherever a board path is taken (cleanup, router,
@@ -16,7 +18,8 @@
   buses and no-connect marks. SCH-WIRE-FORM is NOT_RUN on such a schematic.
 
 - `makepcb-easyeda-apply project.eprj#PCB2 plan.json --out edited.eprj` writes a
-  `makepcb.edits.v1` proposal into a copy of an `.epro` or `.eprj` project. The copy
+  `makepcb.edits.v1` proposal into a copy of a project in any of the four forms;
+  in an `.eprj2` it is one more save on top of the editor's own. The copy
   is read back and kept only when it holds exactly the proposed board; the source is
   never written. Rebuild the pours and run DRC in EasyEDA Pro after opening the copy.
 

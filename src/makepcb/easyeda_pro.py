@@ -2,7 +2,9 @@
 
 A project is a set of documents, each a list of JSON rows (``["LINE", id, ...]``). It is saved as an
 ``.epro`` archive (one file per document) or as the editor's own ``.eprj`` database (one row per
-document). Lengths are mil in a board and 0.01 inch in a sheet, Y up; everything here is turned into mm.
+document). Editor 3 and 4 keep a stream of records with named fields instead: in an ``.epro2`` archive as it
+is, in an ``.eprj2`` database as its saved history (easyeda_history). Lengths are mil in a board and 0.01 inch in a
+sheet, Y up; everything here is turned into mm.
 """
 
 from __future__ import annotations
@@ -19,11 +21,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import easyeda_history
 from .board_reader import Board, BoardText, Pad, Pour, Segment
 from .geom import Point, Shape, point_segment_distance, polygon_area, transform
 from .schematic_reader import Net, Part, Pin, Schematic, Sheet, Wire, WireEnd
 
-SUFFIXES = (".epro", ".eprj", ".eprj2", ".epro2")  # .eprj2: the database of editor 4, the same tables
+SUFFIXES = (".epro", ".eprj", ".eprj2", ".epro2")
 MIL = 0.0254
 ARC_STEP = math.radians(15)  # an arc is laid as chords no longer than this turn
 TOP, BOTTOM, OUTLINE, MULTI = 1, 2, 11, 12
@@ -31,6 +34,7 @@ SIDE_LAYERS = {3: "Top Silk", 4: "Bottom Silk", 9: "Top Assy", 10: "Bottom Assy"
 FLIP = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5, 7: 8, 8: 7, 9: 10, 10: 9}
 
 Rows = list[list[Any]]
+Records = dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]]  # (type, id) -> the record's head, its fields
 
 
 @dataclass
@@ -44,6 +48,9 @@ class Project:
     names: dict[str, str] = field(default_factory=dict)  # document id -> title
     devices: dict[str, dict[str, str]] = field(default_factory=dict)  # device id -> its attributes
     pairs: dict[str, str] = field(default_factory=dict)  # board id -> the id of its schematic, where the file says
+    records: dict[str, tuple[dict[str, Any], Records]] = field(default_factory=dict)  # board id -> its head and records,
+    #                                                                 when the project is a stream; empty for rows
+    ticket: int = 0  # the stream's highest record number
 
 
 def is_project(path: Path) -> bool:
@@ -60,7 +67,7 @@ def _rows(text: str) -> Rows:
     if text.startswith("base64"):  # the editor's database packs a document: gzip, then base64 behind this word
         text = gzip.decompress(base64.b64decode(text[6:])).decode("utf-8")
     rows = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if line.startswith("["):
             row = json.loads(line)
@@ -76,6 +83,13 @@ def load(path: Path) -> Project:
         # immutable: the editor may hold the file open, and nothing here may write to it
         db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
         try:
+            try:
+                stream = easyeda_history.read(db)
+            except (sqlite3.Error, TypeError) as error:
+                raise ValueError(f"{path}: the project's saved history cannot be read: {error}") from error
+            if stream is not None:  # `documents` is then what the project was before its first save in editor 4
+                _stream(project, stream)
+                return project
             kinds = {1: project.sheets, 3: project.boards}
             for uuid, title, kind, text in db.execute("select uuid, title, docType, dataStr from documents"):
                 if kind in kinds:
@@ -140,19 +154,37 @@ def load(path: Path) -> Project:
 
 
 def _stream(project: Project, text: str) -> None:
-    """Editor 3's records, `{"type", "id"}||{fields}|` a line, turned into the rows the older forms hold, so that
-    one reader serves all three. A sheet and a symbol have Y down there and are turned over to match."""
-    docs: list[tuple[dict[str, Any], list[tuple[dict[str, Any], Any]]]] = []
-    for line in text.splitlines():
-        head, mark, body = line.partition("||")
-        if not mark or not head.startswith("{"):
+    """Editor 3's and 4's records, `{"type", "id"}||{fields}|` a line, turned into the rows the older forms hold, so
+    that one reader serves all. A stream is a log: a document may open many times, a later record of one type and id
+    takes the place of the earlier, and one without fields removes it. A sheet and a symbol have Y down there and are
+    turned over to match."""
+    log: dict[tuple[str, str], tuple[dict[str, Any], Records]] = {}
+    current: tuple[str, str] | None = None
+    for line in text.split("\n"):  # not splitlines: a text may hold U+2028
+        if not line.startswith("{"):
             continue
-        record = json.loads(head)
-        fields = json.loads(body.rstrip("|")) if body.rstrip("|") else {}
-        if record.get("type") == "DOCHEAD":
-            docs.append((fields, []))
-        elif docs:
-            docs[-1][1].append((record, fields))
+        record, end = json.JSONDecoder().raw_decode(line)  # a name may hold "||"
+        if not line.startswith("||", end):
+            continue
+        body = line[end + 2:].rstrip("\r").rstrip("|")
+        fields = json.loads(body) if body else None
+        kind, ident = str(record.get("type")), str(record.get("id"))
+        project.ticket = max(project.ticket, int(record.get("ticket") or 0))
+        if kind == "DOCHEAD":
+            fields = fields or {}
+            current = (str(fields.get("docType")), str(fields.get("uuid")))
+            log[current] = (fields, log[current][1] if current in log else {})
+        elif current is None:
+            continue
+        elif kind == "DELETE_DOC":
+            log.pop(current, None)
+            current = None  # what follows belongs to no document until the next one opens
+        elif fields is None:
+            log[current][1].pop((kind, ident), None)
+        else:
+            log.setdefault(current, ({"docType": current[0], "uuid": current[1]}, {}))[1][(kind, ident)] = (record, fields)
+    docs = [(head, list(records.values())) for head, records in log.values()]
+    project.records = {uuid: doc for (kind, uuid), doc in log.items() if kind == "PCB"}
     sheets: list[tuple[int, str, str, Rows]] = []
     board_of: dict[str, str] = {}  # schematic id or board document id -> the id of its "board" (a pairing)
     for head, records in docs:
@@ -170,7 +202,9 @@ def _stream(project: Project, text: str) -> None:
             for r, f in records:
                 t, i = r.get("type"), r.get("id")
                 key = json.loads(i) if isinstance(i, str) and i.startswith("[") else None
-                if t == "LAYER" and key:
+                if t == "CANVAS":
+                    rows.append(["CANVAS", f.get("originX"), f.get("originY")])
+                elif t == "LAYER" and key:
                     rows.append(["LAYER", key[1], f.get("layerType"), f.get("layerName"), 3 if f.get("use") else 0])
                 elif t == "COMPONENT":
                     rows.append(["COMPONENT", i, 0, f.get("layerId"), f.get("x"), f.get("y"), f.get("angle"), f.get("attrs") or {}, 0])
@@ -193,13 +227,17 @@ def _stream(project: Project, text: str) -> None:
                 elif t == "LINE":
                     rows.append(["LINE", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
                                  f.get("endY"), f.get("width"), 0])
-                elif t == "ARC" and "arcAngle" in f:
+                elif t == "ARC" and "angle" in f:
                     rows.append(["ARC", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
-                                 f.get("endY"), f.get("arcAngle"), f.get("width"), 0])
+                                 f.get("endY"), f.get("angle"), f.get("width"), 0])
                 elif t == "POLY":
                     rows.append(["POLY", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), f.get("path"), 0])
                 elif t == "FILL":
                     rows.append(["FILL", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), 0, f.get("path")])
+                elif t == "REGION" and f.get("regionType", "PROHIBIT") == "PROHIBIT":
+                    # TRACK is the word for the older number 5, a stream carries either
+                    rows.append(["REGION", i, 0, f.get("layerId"), f.get("width"),
+                                 [5 if x == "TRACK" else x for x in f.get("prohibitType") or []], f.get("path")])
                 elif t == "POUR":
                     rows.append(["POUR", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), f.get("name"), f.get("order"),
                                  f.get("path")])
@@ -208,11 +246,11 @@ def _stream(project: Project, text: str) -> None:
                 elif t == "NET" and key:
                     rows.append(["NET", key[1], None, None, 1, f.get("differentialName"), f.get("isPositiveNet"), None])
                 elif t == "RULE" and key:
-                    context = f.get("ruleContext") or {}
+                    context, default = f.get("ruleContext") or {}, int(f.get("ruleState", "DEFAULT") == "DEFAULT")
                     if key[1] == "SAFE" and context.get("safeSpacing"):
-                        rows.append(["RULE", "1", key[2], 1, ["mm", context["safeSpacing"][0].get("content")]])
+                        rows.append(["RULE", "1", key[2], default, ["mm", context["safeSpacing"][0].get("content")]])
                     elif key[1] == "TRACK" and (context.get("track") or {}).get("content"):
-                        rows.append(["RULE", "3", key[2], 1, ["mm", context["track"]["content"][0].get("stroMin")]])
+                        rows.append(["RULE", "3", key[2], default, ["mm", context["track"]["content"][0].get("stroMin")]])
             (project.boards if kind == "PCB" else project.footprints)[uuid] = rows
         elif kind == "SYMBOL":
             rows.append(["HEAD", {"symbolType": meta.get("docType", PART)}])
@@ -227,7 +265,8 @@ def _stream(project: Project, text: str) -> None:
                      for r, f in records if r.get("type") == "ATTR" and f.get("parentId")]
             project.symbols[uuid] = rows
         elif kind == "SCH_PAGE":
-            runs: dict[str, list[list[float]]] = {}
+            # a wire set anew stands after its lines in the log
+            runs: dict[str, list[list[float]]] = {str(r.get("id")): [] for r, _ in records if r.get("type") == "WIRE"}
             for r, f in records:
                 t = r.get("type")
                 if t == "COMPONENT":
@@ -235,8 +274,6 @@ def _stream(project: Project, text: str) -> None:
                                  f.get("x"), -(f.get("y") or 0), f.get("rotation"), 1 if f.get("isMirror") else 0])
                 elif t == "ATTR":
                     rows.append(["ATTR", r.get("id"), f.get("parentId"), f.get("key"), f.get("value")])
-                elif t == "WIRE":
-                    runs[str(r.get("id"))] = []
                 elif t == "LINE" and str(f.get("lineGroup")) in runs:
                     runs[str(f["lineGroup"])].append([f.get("startX"), -(f.get("startY") or 0), f.get("endX"), -(f.get("endY") or 0)])
             rows += [["WIRE", wire, run] for wire, run in runs.items()]
@@ -435,6 +472,9 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         if hole:
             holes.append((at_mm, size, owner))
 
+    def device_of(mine: dict[str, Any]) -> dict[str, str]:
+        return project.devices.get(str(mine.get("Device") or ""), {})
+
     for comp in by_kind.get("COMPONENT", []):
         cid, layer, x, y, rot = comp[1], comp[3], comp[4], comp[5], comp[6] or 0.0
         mine = attrs.get(cid, {})
@@ -443,15 +483,18 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         bottom_parts += under
         turn = math.radians(rot)
 
-        def place(p: Point, at: Point = (x, y), turn: float = turn, under: bool = under) -> Point:
+        footprint = str(mine.get("Footprint") or device_of(mine).get("Footprint") or "")
+        source = own_footprints.get(cid) or project.footprints.get(footprint)
+        # a part's x, y is where its footprint's origin lies, and the origin may be off the drawing's 0, 0
+        origin = next(((r[1] or 0.0, r[2] or 0.0) for r in source or () if r[0] == "CANVAS"), (0.0, 0.0))
+
+        def place(p: Point, at: Point = (x, y), turn: float = turn, under: bool = under, origin: Point = origin) -> Point:
             # a part on the bottom is its footprint mirrored in Y, then turned (118 of 118 pads of a real
             # two-sided board land on their own traces this way, 2 with the mirror in X)
-            return transform(p, at=at, angle=turn, flip_y=under)
+            return transform((p[0] - origin[0], p[1] - origin[1]), at=at, angle=turn, flip_y=under)
 
-        device = project.devices.get(str(mine.get("Device") or ""), {})
+        device = device_of(mine)
         parts.append((refdes, str(mine.get("Value") or mine.get("Name") or device.get("Value") or "")))
-        footprint = str(mine.get("Footprint") or device.get("Footprint") or "")
-        source = own_footprints.get(cid) or project.footprints.get(footprint)
         if source is None:
             missing += 1
             continue
@@ -657,6 +700,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
     patterns: dict[str, tuple[str, dict[str, str]]] = {}
     pad_places: dict[str, dict[str, Point]] = {}
     no_symbol: list[str] = []
+    for_board: dict[bool, set[str]] = {True: set(), False: set()}
     flipped = 0
     # one electrical node per pin and per wire; `name` holds what the drawing calls a node
     parent: dict[Any, Any] = {}
@@ -693,6 +737,9 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
             kind, sections = _symbol(source)
             if kind not in (PART, POWER, PORT):
                 continue  # the sheet's frame, a drawing
+            if kind == PART:
+                keep = str(mine.get("Convert to PCB") or device.get("Convert to PCB") or "").lower() != "no"
+                for_board[keep].add(str(mine.get("Designator") or cid))
             net_name = str(mine.get("Global Net Name") or mine.get("Name") or "") if kind != PART else ""
             footprint = str(mine.get("Footprint") or device.get("Footprint") or "")
             part = Part(str(len(parts) + 1), str(mine.get("Designator") or net_name or cid), sheet, kind != PART,
@@ -783,6 +830,6 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
     supply = frozenset(p.pins[0].net for p in parts.values() if p.port and p.pins and p.pins[0].power and p.pins[0].net)
     stats = {"shapes_as_bounding_box": Counter(), "parts_flipped_and_rotated": flipped, "pin_numbers_not_modelled": 0,
              "default_font_pt": 0.0, "parts_without_symbol": no_symbol, "ambiguous_records": [], "unnamed_nets": unnamed,
-             "source": "EasyEDA Pro"}
+             "source": "EasyEDA Pro", "not_for_board": sorted(for_board[False] - for_board[True])}
     return Schematic(path, project.sha256, sheets, parts, nets, [], [], [], supply, frozenset(), stats,
                      patterns=patterns, pad_places=pad_places)
