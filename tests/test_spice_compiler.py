@@ -224,3 +224,27 @@ def test_an_external_model_needs_its_file_digest_provenance_and_pin_count(tmp_pa
     with pytest.raises(compiler.Blocked) as e:
         compiler.compile_scenario(graph.read(good / "design.dchxml"), missing_root, SCENARIO_X)
     assert e.value.reason == "model_file_missing:/Main/U1"
+
+
+def test_an_unconnected_pin_is_allowed_on_a_boundary_part_only(tmp_path):
+    from makepcb.synthetic import Sch
+
+    def build(model):
+        sch = Sch()
+        sch.part("J1", "TwoPin", (0, 0), ["TOP", "GND"], value="CONN2")
+        sch.part("J2", "TwoPin", (20, 0), ["TOP", None], value="x")
+        sch.part("R1", "TwoPin", (40, 0), ["TOP", "GND"], value="1k")
+        folder = tmp_path / model.replace(":", "_")
+        folder.mkdir()
+        g = graph.read(sch.write(folder))
+        rows = [{"ordinal": i + 1, "cad_pin_number": p.number, "pad": p.pad, "net": p.net} for i, p in enumerate(g.instances["/Main/J2"].pins)]
+        models = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "instances": {
+            "/Main/J1": d._two("builtin:port", {}, ("TOP", "GND")), "/Main/R1": d._two("builtin:R", {"r": 1000.0}, ("TOP", "GND")),
+            "/Main/J2": {"model": model, "params": {"r": 1.0}, "terminals": rows}}}
+        scenario = SCENARIO_X | {"loads": [], "required": [{"probe": "V(TOP)", "unit": "V", "measure": "dc", "min": 2.4, "max": 2.6}]}
+        return compiler.compile_scenario(g, models, scenario)
+
+    assert build("builtin:port").node_map["nets"]["TOP"]
+    with pytest.raises(compiler.Blocked) as e:
+        build("builtin:R")
+    assert e.value.reason.startswith("unresolved_pin:/Main/J2")

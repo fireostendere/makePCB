@@ -106,6 +106,8 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
         ends = []
         for row in rows:
             found = [p for p in graph.instances[key].pins if p.number == row.get("cad_pin_number")]
+            if len(found) == 1 and found[0].net is None and not kind and row.get("net") is None:
+                continue  # an unconnected pin of a boundary part (a connector's SBU) carries nothing
             if len(found) != 1 or not found[0].pad or found[0].net is None:
                 raise Blocked("NOT_RUN", f"unresolved_pin:{key}.{row.get('cad_pin_number')}")
             if (found[0].pad, found[0].net) != (row.get("pad"), row.get("net")):
