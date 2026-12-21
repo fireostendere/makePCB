@@ -28,6 +28,7 @@ makepcb-mcp = "makepcb.mcp_server:main"
 makepcb-live = "makepcb.live:main"
 makepcb-spice = "makepcb.spice.cli:main"
 makepcb-easyeda-apply = "makepcb.easyeda_apply:main"
+makepcb-diptrace-easyeda = "makepcb.diptrace_easyeda:main"
 
 [project.optional-dependencies]
 mcp = [

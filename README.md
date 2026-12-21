@@ -209,6 +209,21 @@ makepcb --adapter board-import easyeda-pro-project.zip --json
 makepcb board.net --schematic reference.xml --offline --json
 ```
 
+A DipTrace design goes over to EasyEDA Pro as one project, sheets and board together:
+
+```sh
+makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.epro2
+makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.eprj2 --editor "C:\path\to\easyeda-pro.exe"
+```
+
+Export both files from DipTrace 5.3 as XML in mm. The project is read back and its pins, pads, tracks, vias, copper
+shapes, pours, keep-outs, holes, outline and pairs are compared with the sources; the file is kept only if all agree.
+Drawing (silk, assembly, symbols' figures, texts) is carried over and not compared. The command stops on what it cannot
+carry over: files in inches, blind vias, jumpers, cut-outs, lands off their holes, parts turned by odd angles on a
+sheet, hierarchy sheets used twice. The report lists what is drawn otherwise. EasyEDA has one rule for all pours and
+pours anew, so the poured copper differs in places: with `--editor` read `OPEN_ONLY_HERE`, the nets joined in DipTrace
+and left open by EasyEDA's own pour. An `.epro2` has empty pours until they are rebuilt. 3D models are not carried.
+
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
 of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens
 it, and a proposal is added there as one more save. Nets of the

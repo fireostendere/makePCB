@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from . import easyeda_history
-from .board_reader import Board, BoardText, Pad, Pour, Segment
+from .board_reader import Board, BoardText, Pad, Pour, Segment, rounded_rectangle
 from .geom import Point, Shape, point_segment_distance, polygon_area, transform
 from .schematic_reader import Net, Part, Pin, Schematic, Sheet, Wire, WireEnd
 
@@ -366,7 +366,8 @@ def _mm(points: list[Point]) -> tuple[Point, ...]:
 
 
 def _pad_outline(shape: list[Any] | None, unknown: Counter[str]) -> list[Point] | tuple[Point, Point, float]:
-    """Local outline in mil: a polygon, or (p, q, radius) for a round or obround land."""
+    """Outline in mil, a drawn land's in its footprint's frame and any other in the pad's: a polygon, or
+    (p, q, radius) for a round or obround land."""
     kind = shape[0] if shape else "?"
     if kind == "POLY":
         return _path(shape[1])[0]
@@ -380,7 +381,7 @@ def _pad_outline(shape: list[Any] | None, unknown: Counter[str]) -> list[Point] 
         return ((-along[0], -along[1]), along, r)
     if kind in ("ELLIPSE", "ROUND"):
         return [(w / 2 * math.cos(2 * math.pi * i / 24), h / 2 * math.sin(2 * math.pi * i / 24)) for i in range(24)]
-    return [(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)]
+    return rounded_rectangle(w, h, min(float(shape[3] or 0) if len(shape) > 3 else 0.0, w / 2, h / 2))
 
 
 def _attrs(rows: Rows) -> dict[str, dict[str, Any]]:
@@ -458,7 +459,9 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         outline = _pad_outline(row[10], unknown)
         own = math.radians(row[8] or 0.0)
         at = place((row[6], row[7]))
-        local = lambda p: place(transform(p, at=(row[6], row[7]), angle=own))  # noqa: E731
+        # a polygon land is drawn where it lies in the footprint, turned already; other lands about the pad's own centre
+        drawn = bool(row[10]) and row[10][0] == "POLY"
+        local = lambda p: place(p if drawn else transform(p, at=(row[6], row[7]), angle=own))  # noqa: E731
         if isinstance(outline, tuple):
             p, q, r = outline
             ends = (local(p), local(q))
@@ -505,6 +508,10 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             if row[0] == "PAD":
                 number = str(row[5])
                 add_pad(row, refdes, number, pad_net.get((cid, number)), place, turn, under)
+            elif row[0] == "FILL" and row[4] == MULTI and len(row) > 7 and row[7] and row[7][0][0] == "CIRCLE":
+                _, hx, hy, r = row[7][0][:4]  # a hole without copper
+                at = place((hx, hy))
+                holes.append(((at[0] * MIL, at[1] * MIL), 2 * r * MIL, refdes))
             elif row[0] == "POLY" and row[4] in SIDE_LAYERS:
                 side = SIDE_LAYERS[FLIP[row[4]] if under else row[4]]
                 points, closed = _path(row[6])
@@ -564,6 +571,9 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
 
     drawn_copper = 0
     for row in by_kind.get("FILL", []):  # id, group, net, layer, line width, ?, [outline, holes...]
+        if row[4] == MULTI and len(row) > 7 and row[7] and row[7][0][0] == "CIRCLE":  # a hole without copper
+            _, hx, hy, r = row[7][0][:4]
+            holes.append(((hx * MIL, hy * MIL), 2 * r * MIL, "board"))
         ring = _path(row[7][0])[0] if row[4] in index and len(row) > 7 and row[7] else []
         if len(ring) >= 3:
             # shortcut: holes cut in a fill (its further paths) are not kept, read them when a board has one
