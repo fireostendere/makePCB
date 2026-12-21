@@ -55,7 +55,7 @@ def board(footprint_attr=True, own=()):
     ]
     rows += part("c1", 1, 500, 500, 0, "R1", "fp-r", {"1": "GND", "2": "SIG"})
     rows += part("c2", 2, 1500, 500, 90, "R2", "fp-r", {"1": "SIG", "2": "GND"})
-    rows += part("c3", 1, 300, 800, 0, "J1", "fp-j", {"1": "GND", "2": "SIG"})
+    rows += part("c3", 1, 300, 800, 0, "J1", "fp-j", {"1": "SIG", "2": "GND"})
     return rows
 
 
@@ -151,3 +151,143 @@ def test_a_file_that_is_no_project_is_refused(tmp_path):
     path.write_bytes(b"not a project")
     with pytest.raises(ValueError, match="not an EasyEDA Pro project"):
         read_board(path)
+
+
+# --- sheets -----------------------------------------------------------------------------------------------------
+
+def symbol(kind, pins, section=""):
+    rows = [["DOCTYPE", "SYMBOL", "1.1"], ["HEAD", {"symbolType": kind}], ["PART", section, {"BBOX": [-10, -10, 10, 10]}]]
+    for i, (number, x, y, turn) in enumerate(pins):
+        rows += [["PIN", f"p{i}", 1, None, x, y, 10, turn, None, 0, 0, 1],
+                 ["ATTR", f"p{i}n", f"p{i}", "NAME", f"P{number}", False, True, 0, 0, 0, "st", 0],
+                 ["ATTR", f"p{i}u", f"p{i}", "NUMBER", number, False, True, 0, 0, 0, "st", 0],
+                 ["ATTR", f"p{i}t", f"p{i}", "Pin Type", "Passive", False, False, 0, 0, 0, "st", 0]]
+    return rows
+
+
+TWO_PIN = symbol(2, [("1", -20, 0, 0), ("2", 20, 0, 180)], "R.1")
+BENT = symbol(2, [("1", 0, 0, 0), ("2", 20, 10, 180)], "J.1")  # not symmetric: a mirror or a wrong turn moves pin 2
+FLAG = symbol(18, [("1", 0, 0, 90)])
+PORT = symbol(19, [("1", 0, 0, 0)])
+
+
+def sheet():
+    def comp(cid, section, x, y, rot, mirror, sym, **attrs):
+        rows = [["COMPONENT", cid, section, x, y, rot, mirror, {}, 0], ["ATTR", cid + "s", cid, "Symbol", sym, None, None, None]]
+        return rows + [["ATTR", cid + k, cid, k.replace("_", " "), v, None, None, None] for k, v in attrs.items()]
+
+    rows = [["DOCTYPE", "SCH", "1.1"], ["HEAD", {"version": "2"}]]
+    rows += comp("s1", "R.1", 100, 100, 0, 0, "sym-r", Designator="R1", Device="dev-fp-r")   # pins at (80,100) and (120,100)
+    rows += comp("s2", "R.1", 300, 100, 90, 0, "sym-r", Designator="R2", Device="dev-fp-r")  # pins at (300,80) and (300,120)
+    # J1 is turned 90 and mirrored: pin 2 (20, 10) turns to (-10, 20), mirrors to (10, 20): it lands at (210, 320)
+    rows += comp("s3", "J.1", 200, 300, 90, 1, "sym-j", Designator="J1", Device="dev-fp-j")
+    rows += comp("s4", "", 80, 100, 0, 0, "sym-flag", Global_Net_Name="GND", Name="GND")      # a flag right on R1 pin 1
+    rows += comp("s5", "", 300, 150, 0, 0, "sym-flag", Global_Net_Name="GND", Name="GND")
+    rows += comp("s6", "", 200, 250, 0, 0, "sym-port", Name="SIG")
+    rows += comp("s7", "", 0, 0, 0, 0, "sym-frame")
+    rows += [
+        ["WIRE", "w1", [[120, 100, 200, 100], [200, 100, 300, 100], [300, 100, 300, 80]], "st", 0],  # R1.2 to R2.1
+        ["ATTR", "w1n", "w1", "NET", "SIG", 0, 0, 0, 0, 0, "st", 0],
+        ["WIRE", "w2", [[300, 120, 300, 150]], "st", 0], ["ATTR", "w2n", "w2", "NET", "", 0, 0, 0, 0, 0, "st", 0],  # R2.2 to the flag
+        ["WIRE", "w3", [[200, 250, 200, 300]], "st", 0],  # the port to J1 pin 1
+        ["WIRE", "w4", [[210, 320, 250, 320], [250, 320, 250, 150], [250, 150, 300, 150]], "st", 0],  # J1 pin 2 to GND
+        ["WIRE", "w5", [[150, 100, 150, 400]], "st", 0], ["ATTR", "w5n", "w5", "NET", "FAR", 0, 0, 0, 0, 0, "st", 0],  # ends on w1's middle
+    ]
+    return rows
+
+
+@pytest.fixture
+def project(tmp_path):
+    path = tmp_path / "full.epro"
+    devices = {"dev-fp-r": {"attributes": {"Footprint": "fp-r", "Value": "10k"}}, "dev-fp-j": {"attributes": {"Footprint": "fp-j"}}}
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("project.json", json.dumps({
+            "schematics": {"sch1": {"name": "Main", "sheets": [{"name": "Power", "id": 1, "uuid": "u1"}]}},
+            "pcbs": {"b1": "PCB1"}, "boards": {"main": {"schematic": "sch1", "pcb": "b1"}}, "devices": devices,
+            "footprints": {"fp-r": {"title": "R0603"}, "fp-j": {"title": "HDR"}}}))
+        z.writestr("PCB/b1.epcb", text(board()))
+        z.writestr("FOOTPRINT/fp-r.efoo", text(R0603))
+        z.writestr("FOOTPRINT/fp-j.efoo", text(HEADER))
+        z.writestr("SHEET/sch1/1.esch", text(sheet()))
+        for name, rows in (("sym-r", TWO_PIN), ("sym-j", BENT), ("sym-flag", FLAG), ("sym-port", PORT),
+                           ("sym-frame", [["DOCTYPE", "SYMBOL", "1.1"], ["HEAD", {"symbolType": 20}]])):
+            z.writestr(f"SYMBOL/{name}.esym", text(rows))
+    return path
+
+
+def test_nets_are_worked_out_from_where_pins_and_wires_lie(project):
+    from makepcb.schematic_reader import read_schematic
+    sch = read_schematic(project)
+    assert [s.name for s in sch.sheets.values()] == ["Power"]
+    nets = {net.name: sorted(f"{sch.parts[p].refdes}.{sch.parts[p].pins[i].number}" for p, i in net.pins
+                             if not sch.parts[p].port) for net in sch.nets}
+    # FAR's wire ends on the middle of SIG's wire: one net, and it keeps one of the two names
+    assert sorted(nets.values()) == [["J1.1", "R1.2", "R2.1"], ["J1.2", "R1.1", "R2.2"]]
+    assert {name for name, pins in nets.items() if "R1.1" in pins} == {"GND"}
+    assert sch.supply_names == {"GND"} and sch.stats["parts_without_symbol"] == []
+    parts = {p.refdes: p for p in sch.parts.values() if not p.port}
+    assert parts["R1"].value == "10k" and parts["R1"].pattern == "fp-r" and sch.patterns["fp-r"] == ("R0603", {"1": "1", "2": "2"})
+    assert parts["J1"].pins[1].tip == pytest.approx((210 * 0.254, 320 * 0.254))
+    assert sum(p.port for p in sch.parts.values()) == 3  # two flags and a port; the sheet's frame is no part
+    wire = next(w for net in sch.nets for w in net.wires if w.points[0] == pytest.approx((120 * 0.254, 100 * 0.254)))
+    assert wire.ends[0].kind == "Pin" and sch.parts[str(wire.ends[0].obj)].refdes == "R1" and wire.ends[1].kind == "Wire"
+
+
+def test_a_project_is_checked_whole_the_board_against_its_own_sheets(project):
+    gates = {g.id: g for g in run_gates(project)}
+    assert len(gates) == 43  # 14 for the sheets, 29 for the board
+    netlist = gates["PCB-NETLIST"]
+    assert netlist.status == "PASS", [f.message for f in netlist.findings]
+    assert netlist.numbers["schematic_nets"] == netlist.numbers["board_nets"] == 2
+    assert gates["SCH-WIRE-FORM"].status == "NOT_RUN" and "DipTrace" in gates["SCH-WIRE-FORM"].note
+
+
+def test_a_changed_wire_shows_in_the_netlist_gate(project, tmp_path):
+    moved = tmp_path / "moved.epro"
+    with zipfile.ZipFile(project) as src, zipfile.ZipFile(moved, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename.endswith(".esch"):  # J1 pin 2 now goes to SIG, not to GND
+                data = data.replace(b"[250, 320, 250, 150], [250, 150, 300, 150]", b"[250, 320, 250, 250], [250, 250, 200, 250]")
+            dst.writestr(item, data)
+    netlist = next(g for g in run_gates(moved) if g.id == "PCB-NETLIST")
+    assert netlist.status == "FAIL" and any("J1" in " ".join(f.objects) + f.message for f in netlist.findings)
+
+
+def test_an_outline_drawn_in_pieces_is_one_ring(tmp_path, epro):
+    out = tmp_path / "pieces.epro"
+    pieces = [["POLY", "o1", 0, "", 11, 4, [0, 0, "L", 2000, 0, 2000, 1000], 0], ["POLY", "o2", 0, "", 11, 4, [0, 1000, "L", 0, 2], 0],
+              ["POLY", "o3", 0, "", 11, 4, [2000, 1000, "ARC", 30, 0, 1000], 0], ["POLY", "o4", 0, "", 11, 4, ["CIRCLE", 500, 500, 50], 0]]
+    with zipfile.ZipFile(epro) as src, zipfile.ZipFile(out, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename.endswith(".epcb"):
+                rows = [json.loads(line) for line in data.decode().splitlines()]
+                data = text([r for r in rows if r[:2] != ["POLY", "e1"]] + pieces).encode()
+            dst.writestr(item, data)
+    b = read_board(out)
+    xs, ys = zip(*b.outline)
+    assert min(xs) == pytest.approx(0.0) and max(xs) == pytest.approx(2000 * MIL) and min(ys) == pytest.approx(0.0)
+    assert max(ys) > 1000 * MIL and len(b.outline) > 5  # the arc bulges past its chord; the 2 mil gap at (0, 0) closes
+
+
+def test_a_project_with_two_boards_asks_which(project, tmp_path):
+    two = tmp_path / "two.epro"
+    with zipfile.ZipFile(project) as src, zipfile.ZipFile(two, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "project.json":
+                index = json.loads(data)
+                index["pcbs"]["b2"] = "PCB2"
+                index["schematics"]["sch2"] = {"name": "Other", "sheets": [{"name": "P1", "id": 1, "uuid": "u2"}]}
+                index["boards"]["other"] = {"schematic": "sch2", "pcb": "b2"}
+                data = json.dumps(index).encode()
+            dst.writestr(item, data)
+        dst.writestr("PCB/b2.epcb", text([r for r in board() if r[0] != "LINE"]))
+        dst.writestr("SHEET/sch2/1.esch", text([r for r in sheet() if r[:2] != ["WIRE", "w1"]]))
+    with pytest.raises(ValueError, match="holds 2 boards"):
+        run_gates(two)
+    first = {g.id: g for g in run_gates(two, document="PCB1")}
+    second = {g.id: g for g in run_gates(two, document="pcb2")}
+    assert first["PCB-NETLIST"].status == "PASS"
+    assert second["PCB-NETLIST"].status == "FAIL"  # its own sheet lacks the wire the board's nets still have

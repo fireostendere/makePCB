@@ -854,7 +854,10 @@ def run_schematic_gates(
     electrical = run_electrical_gates(sch, rules_file)
     if reference is not None:
         electrical.append(identity(sch, read_schematic(reference)))
-    return [*electrical, contact(scene), wire_form(scene),
+    form = wire_form(scene) if "source" not in sch.stats else \
+        not_run("SCH-WIRE-FORM", "wires start on a pin and end on a pin or a wire point",
+                f"it reads DipTrace's own records; this is {sch.stats['source']}")
+    return [*electrical, contact(scene), form,
             native(sch, native_folder),
             crossing(scene), clearance(scene), text(scene), label_owner(scene),
             power_up(scene), local(scene), page(scene)]
