@@ -116,15 +116,16 @@ def check_id(r: dict) -> str:
 def analysis_args(analysis: dict, name: str, out: str) -> list[str]:
     """The bspice argument vector of one analysis; only these four shapes are ever started."""
     kind = analysis["kind"]
+    temp = ["--temp", repr(float(analysis["temp_c"]))] if "temp_c" in analysis else []  # one temperature a scenario
     if kind == "op":
-        return ["op", name]
+        return ["op", name, *temp]
     if kind == "tran":
-        return ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out]
+        return ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out, *temp]
     if kind == "dc":
         return ["dc", name, "--source", analysis["source"], "--start", repr(float(analysis["start"])),
-                "--stop", repr(float(analysis["stop"])), "--step", repr(float(analysis["step"])), "--out", out]
+                "--stop", repr(float(analysis["stop"])), "--step", repr(float(analysis["step"])), "--out", out, *temp]
     return ["ac", name, "--source", analysis["source"], "--fstart", repr(float(analysis["fstart"])),
-            "--fstop", repr(float(analysis["fstop"])), "--ppd", str(int(analysis["ppd"])), "--out", out]
+            "--fstop", repr(float(analysis["fstop"])), "--ppd", str(int(analysis["ppd"])), "--out", out, *temp]
 
 
 def read_value(analysis: dict, text: str, signal: str, r: dict) -> float:
@@ -132,6 +133,14 @@ def read_value(analysis: dict, text: str, signal: str, r: dict) -> float:
     want = {"op": ("dc",), "tran": ("at",), "dc": ("sweep_at",), "ac": ("ac_db", "ac_deg")}[kind]
     if r["measure"] not in want:
         raise BadOutput(f"measure_not_of_this_analysis:{r['measure']}")
+    if "temp_c" in analysis:  # bspice wraps a temperature run: {"runs": [{"label", "result"}]}
+        try:
+            runs = json.loads(text)["runs"]
+        except (ValueError, KeyError, TypeError):
+            raise BadOutput("temperature_run_not_wrapped") from None
+        if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict) or "result" not in runs[0]:
+            raise BadOutput("temperature_run_count")
+        text = json.dumps(runs[0]["result"])
     if kind == "op":
         return op_value(text, signal)
     if kind == "tran":
@@ -276,6 +285,8 @@ def measure(scenario: dict, work: Path, name: str, exe: str | None, timeout: flo
                 if probe not in solver:
                     raise BadOutput(f"missing_signal:{probe}")
                 verdict, reason = ngspice_compare(report.read_text(encoding="utf-8"), analysis["kind"], solver[probe])
+                if "temp_c" in analysis:  # verify compares at its own default temperature, not at the scenario's
+                    verdict, reason = "NOT_RUN", "temperature_not_compared"
             except BadOutput as e:
                 verdict, reason = "ERROR", str(e)
             rows.append(_row(scenario, check, verdict, reason, ran=True, comparator="ngspice"))

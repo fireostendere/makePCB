@@ -38,15 +38,21 @@ def run(exe: str, args: list[str], cwd: Path, timeout: float = 120.0) -> Run:
         raise ValueError(f"bspice sub-command not allowed: {args[:1]}")
     argv = (exe, *args)
     start = time.monotonic()
-    # shortcut: time is bounded here, memory only by bspice's own --max-memory; add an rlimit when a real block needs it
     try:
         done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL, check=False)
+                              stdin=subprocess.DEVNULL, check=False, preexec_fn=_limit if os.name == "posix" else None)
     except subprocess.TimeoutExpired as e:
         return Run(argv, None, _text(e.stdout), _text(e.stderr), time.monotonic() - start, "timeout")
     except OSError as e:
         return Run(argv, None, "", str(e), time.monotonic() - start, "cannot_start")
     return Run(argv, done.returncode, done.stdout, done.stderr, time.monotonic() - start)
+
+
+def _limit() -> None:
+    """Address space of the child, MAKEPCB_SPICE_MAX_MEMORY_MB (default 4096). Not available on Windows."""
+    import resource
+    size = int(os.environ.get("MAKEPCB_SPICE_MAX_MEMORY_MB", "4096")) * 2 ** 20
+    resource.setrlimit(resource.RLIMIT_AS, (size, size))
 
 
 def _text(raw: bytes | str | None) -> str:

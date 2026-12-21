@@ -15,7 +15,8 @@ import json
 import math
 from pathlib import Path
 
-from ..board_gates import (COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, ipc2221_width_mm, neck_rise_c)
+from ..board_gates import (COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, Layout, ipc2221_width_mm, neck_rise_c)
+from ..geom import distance
 from ..board_reader import Board, read_board
 
 READBACK_SCHEMA = "makepcb.route-readback.v1"
@@ -86,6 +87,21 @@ def _copper(board: Board, net: str) -> list:
                    for p in board.pads if p.net == net),
             sorted((p.layer, p.poured, p.outline) for p in board.pours if p.net == net),
             sorted((i, n) for i, n in board.layer_names.items()), board.net_classes.get(net)]
+
+
+def _near(layout: Layout, net: str, reach: float) -> list:
+    """Copper of other nets within `reach` of this net's traces and vias: (gap, layer, mine, other, other's net).
+    shortcut: poured copper is not in this index, so a pour of another net is not measured; add it with the planes."""
+    found = []
+    for layer in sorted(layout.layers):
+        for a, b in layout.pairs(layer, reach):
+            if (a.net == net) == (b.net == net) or None in (a.net, b.net) or not {"trace", "via", "shape"} & {a.kind, b.kind}:
+                continue
+            gap = distance(a.shape, b.shape)
+            if gap < reach:
+                mine, other = (a, b) if a.net == net else (b, a)
+                found.append((round(gap, 6), layout.board.layer_name(layer), mine.label, other.label, other.net))
+    return sorted(found)
 
 
 def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict,
@@ -218,6 +234,12 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
             ohms = next(o for steps in paths.values() for e, o, _i in steps if e == edge)
             resistors.append([names[a], names[b], ohms])
         report["network"] = {"root": root, "pads": {p: names[pads[p]] for p in [root, *leaves]}, "resistors": sorted(resistors)}
+        if entry.get("clearance_mm") is not None:
+            need = entry["clearance_mm"]
+            close = [c for c in near[net] if c[0] < need - 1e-6]
+            say("clearance", "FAIL" if close else "PASS",
+                f"{close[0][2]} is {close[0][0]} mm from {close[0][3]} ({close[0][4]}) on {close[0][1]}, {need} mm asked; {len(close)} such place(s)"
+                if close else f"no trace, via or pad of another net within {need} mm; pours are not measured")
         if report["class_readback"] is None:
             report["differences"].append("the board file holds no net class for this net")
         elif report["class_readback"][1] + 1e-9 < max(entry["widths_mm"].values()):
@@ -225,9 +247,12 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
                                          f"the proposal asks up to {max(entry['widths_mm'].values())} mm")
         return report
 
+    layout = Layout(board)
+    near = {net: _near(layout, net, entry["clearance_mm"]) if entry.get("clearance_mm") is not None else []
+            for net, entry in proposal["nets"].items()}  # a neighbour that comes close changes the net's fingerprint
     for net, entry in sorted(proposal["nets"].items()):
         fingerprint = _sha([{k: v for k, v in entry.items() if k != "fingerprint"}, _copper(board, net), stack,
-                            requirements.get(net)])
+                            requirements.get(net), near[net]])
         was = old.get(net) or {}
         if was.get("fingerprint") == fingerprint and was.get("first_report"):
             nets[net] = was | {"execution": "cached"}

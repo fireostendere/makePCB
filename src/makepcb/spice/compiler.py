@@ -19,6 +19,7 @@ MODELS_SCHEMA = "makepcb.spice-models.v1"
 # model -> (bsc part type, SPICE element letter, terminals in model order)
 BUILTIN = {"builtin:R": ("res", "R", ("1", "2")), "builtin:C": ("cap", "C", ("1", "2")),
            "builtin:D": ("diode", "D", ("anode", "cathode")), "builtin:port": (None, "", ()),
+           "builtin:L": ("ind", "L", ("1", "2")),
            # level 1 transistor (vto, kp, lambda); bspice's own pin order, read from its exported deck
            "builtin:PMOS": ("pmos", "M", ("drain", "gate", "source")),
            "builtin:NMOS": ("nmos", "M", ("drain", "gate", "source"))}
@@ -70,20 +71,21 @@ def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
         raise Blocked("ERROR", f"model_digest_mismatch:{key}")
     text = raw.decode("utf-8", errors="replace")
     listed = {i["file"]: i.get("sha256") for i in entry.get("includes") or []}
+    include = re.compile(r"(?im)^\s*\.(?:include|inc)\s+(.+)$")
 
-    def inline(m: re.Match) -> str:
-        """A listed, hashed file of the same folder in place of its .include line; one level, nothing else."""
+    def inline(m: re.Match, depth: int = 1) -> str:
+        """A listed, hashed file of the same folder in place of its .include line, files it includes too."""
         name = m.group(1).strip().strip("\"'")
         inner = (path.parent / name).resolve()
-        if name not in listed or inner.parent != path.parent or not inner.is_file():
+        if name not in listed or inner.parent != path.parent or not inner.is_file() or depth > 8:
             raise Blocked("NOT_RUN", f"model_has_includes:{key}")
         data = inner.read_bytes()
         if hashlib.sha256(data).hexdigest() != listed[name]:
             raise Blocked("ERROR", f"model_digest_mismatch:{key}:{name}")
-        return data.decode("utf-8", errors="replace")
-    text = re.sub(r"(?im)^\s*\.(?:include|inc)\s+(.+)$", inline, text)
-    if re.search(r"(?im)^\s*\.(include|inc|lib)\b", text):
-        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # nested includes and .lib sections are not followed
+        return include.sub(lambda n: inline(n, depth + 1), data.decode("utf-8", errors="replace"))
+    text = include.sub(inline, text)
+    if re.search(r"(?im)^\s*\.lib\b", text):
+        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # .lib sections are not followed
     head = re.search(rf"(?im)^\s*\.subckt\s+{re.escape(name)}\s+(.*)$", text)
     if not head:
         raise Blocked("ERROR", f"subckt_not_in_file:{key}:{name}")
@@ -322,7 +324,7 @@ def deck_incidence(deck: str, ground: str) -> dict[str, frozenset[tuple[str, int
         letter = word[0].upper()
         if letter == "X" and len(tokens) >= 3:
             name, nodes = tokens[0][1:], tokens[1:-1]  # bspice writes X<part id> <nodes> <subckt>
-        elif letter in "RCDV" and len(tokens) >= 3:
+        elif letter in "RCDVL" and len(tokens) >= 3:
             name, nodes = tokens[0], tokens[1:3]
         elif letter == "M" and len(tokens) >= 6:
             name, nodes = tokens[0], tokens[1:4]  # drain gate source; the bulk is tied inside the part

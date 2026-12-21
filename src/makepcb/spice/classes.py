@@ -130,6 +130,17 @@ def propose(evidence_dir: Path, stack_path: Path | None, rules_path: Path | None
             need = ipc2221_width_mm(design, layer["copper_oz_min"], stack["temperature_rise_c"], layer["outer"])
             widths[layer["name"]] = round(max(math.ceil(need / step - 1e-9) * step, stack["min_width_mm"]), 6)  # never rounded down
         entry["widths_mm"] = widths
+        table = (stack.get("clearance") or {}).get("table")
+        if table:  # the approved voltage table of the stack profile; the net's own voltage to ground is the bound used
+            volts = max(abs(entry["volts_min"]), abs(entry["volts_max"]))
+            rows = sorted((r for r in table if r["up_to_v"] >= volts), key=lambda r: r["up_to_v"])
+            entry["unresolved"] = [u for u in entry["unresolved"] if not u.startswith("clearance")]
+            if rows:
+                entry |= {"clearance_mm": rows[0]["mm"], "clearance_basis": f"{volts:.3f} V to ground, table row up to {rows[0]['up_to_v']} V"}
+            else:
+                entry |= {"status": "conflict", "conflict": f"{volts:.3f} V is above the clearance table"}
+                out[net] = entry
+                continue
         entry["rules_fragment"] = {"nets": {net: {"amps": round(design, 6), "from": entry["from"], "to": {p: round(a, 6) for p, a in to.items()}}}}
         cap = (limits.get(net) or {}).get("width_max_mm")
         if cap is not None and max(widths.values()) > cap:

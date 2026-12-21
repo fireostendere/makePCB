@@ -198,3 +198,34 @@ def test_real_copper_change_reruns_only_the_scenarios_that_see_it(tmp_path, appr
     cli.main([*args, "--interconnect", str(tmp_path / "b.json"), "--baseline", str(tmp_path / "ev_a"), "--out", str(tmp_path / "ev_b")])
     doc = json.loads((tmp_path / "ev_b" / "evidence.json").read_text())
     assert {s["id"]: s["execution"] for s in doc["scenarios"]} == {"both_on": "executed", d.SCENARIO_B["id"]: "cached"}
+
+
+TABLE = {"clearance": {"source": "synthetic test table, not a standard", "table": [{"up_to_v": 15.0, "mm": 0.3}, {"up_to_v": 50.0, "mm": 0.6}]}}
+
+
+def test_clearance_comes_from_the_voltage_table_and_is_measured_on_the_route(tmp_path):
+    real()
+    out = evidence(tmp_path, "both", BOTH)[0]
+    path = tmp_path / "stack_c.json"
+    path.write_text(json.dumps(d.STACK | TABLE))
+    proposal = classes.propose(out, path)
+    assert proposal["status"] == "proposed" and {e["clearance_mm"] for e in proposal["nets"].values()} == {0.3}
+    assert not any(u.startswith("clearance") for e in proposal["nets"].values() for u in e["unresolved"])
+    low = tmp_path / "stack_low.json"
+    low.write_text(json.dumps(d.STACK | {"clearance": {"table": [{"up_to_v": 3.0, "mm": 0.1}]}}))
+    assert classes.propose(out, low)["status"] == "conflict"  # 5 V is above the table: no clearance is invented
+
+    def run(board, name, baseline=None):
+        return readback.verify_route(proposal, proposal["proposal_id"], board.write(tmp_path, f"{name}.dipxml"), d.STACK | TABLE,
+                                     d.REQUIREMENTS, baseline)
+
+    base = run(d.board_t(1.0), "clear")
+    assert base["status"] == "PASS" and all(c["verdict"] == "PASS" for r in base["nets"].values() for c in r["checks"] if c["check"] == "clearance")
+    crowded = d.board_t(1.0)  # a foreign trace 0.2 mm from the edge of the 1 mm VLOAD trunk
+    crowded.comp("R7", "Chip", (14, 14), {1: "SIG_A", 2: "SIG_B"})
+    crowded.trace("SIG_A", [(13.2, 14), (13.2, 10.8, 0, 0.2), (17, 10.8, 0, 0.2)])
+    full, eco = run(crowded, "crowded"), run(crowded, "crowded2", base)
+    verdict = {n: {c["check"]: c["verdict"] for c in r["checks"]}["clearance"] for n, r in full["nets"].items()}
+    assert verdict == {"GND": "PASS", "VIN": "PASS", "VLOAD": "FAIL"} and full["status"] == "FAIL"
+    assert {n for n, r in eco["nets"].items() if r["execution"] == "executed"} == {"VLOAD"}  # the neighbour came close
+    assert eco["nets"]["VLOAD"]["checks"] == full["nets"]["VLOAD"]["checks"]

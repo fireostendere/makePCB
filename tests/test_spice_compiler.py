@@ -267,6 +267,12 @@ def test_a_listed_and_hashed_include_is_inlined_and_any_other_is_refused(tmp_pat
     assert blocked_ext(build(None)) == ("NOT_RUN", "model_has_includes:/Main/U1")
     assert blocked_ext(build([{"file": "inner.lib", "sha256": "0" * 64}])) == ("ERROR", "model_digest_mismatch:/Main/U1:inner.lib")
     assert blocked_ext(build([{"file": "../models.json", "sha256": digest}])) == ("NOT_RUN", "model_has_includes:/Main/U1")
+    nested = build([{"file": "inner.lib", "sha256": hashlib.sha256(b".include leaf.lib\n").hexdigest()},
+                    {"file": "leaf.lib", "sha256": digest}])
+    (nested / "models" / "inner.lib").write_text(".include leaf.lib\n")
+    (nested / "models" / "leaf.lib").write_text(PAIR)
+    made = compiler.compile_scenario(graph.read(nested / "design.dchxml"), compiler.load_models((nested / "models.json").read_text(), nested), SCENARIO_X)
+    assert "R1 a b 1k" in next(p for p in json.loads(made.bsc)["parts"] if p["type"] == "subckt")["p"]["modelText"]
 
 
 def test_a_net_through_a_hierarchy_block_is_one_net_of_the_circuit(tmp_path):

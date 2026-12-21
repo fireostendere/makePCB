@@ -230,3 +230,45 @@ def test_real_ac_on_a_compiled_design(tmp_path):
     doubled["instances"]["/Main/C1"]["params"]["c"] = 2e-6
     rows = runner.run_design_scenario(g, doubled, scenario, tmp_path / "ac2", backend.find())
     assert rows[0]["verdict"] == "FAIL"
+
+
+def test_real_temperature_moves_a_diode_and_a_memory_limit_stops_the_backend(tmp_path, monkeypatch):
+    import spice_design as d
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    g = graph.read(d.schematic().write(tmp_path))
+    wide = [r | {"min": 0.0, "max": 6.0} for r in d.SCENARIO["required"]]
+
+    def vsys(temp, name):
+        scenario = d.SCENARIO | {"analysis": {"kind": "op", "temp_c": temp}, "required": wide, "comparators": ["analytical"]}
+        rows = runner.run_design_scenario(g, d.models(), scenario, tmp_path / name, backend.find())
+        assert {r["verdict"] for r in rows} == {"PASS"}, rows
+        return next(r["measured"] for r in rows if "VSYS" in r["check"])
+
+    cold, hot = vsys(-40.0, "cold"), vsys(85.0, "hot")
+    assert 0.05 < hot - cold < 0.5  # the diode drops less when hot: about 2 mV per kelvin over 125 K
+    both = d.SCENARIO | {"analysis": {"kind": "op", "temp_c": 85.0}, "required": wide}
+    rows = runner.run_design_scenario(g, d.models(), both, tmp_path / "both", backend.find())
+    assert ("NOT_RUN", "temperature_not_compared") in {(r["verdict"], r["reason"]) for r in rows}
+    monkeypatch.setenv("MAKEPCB_SPICE_MAX_MEMORY_MB", "8")
+    rows = runner.run_design_scenario(g, d.models(), d.SCENARIO, tmp_path / "small", backend.find())
+    assert {r["verdict"] for r in rows} == {"ERROR"}  # the backend could not run inside 8 MB: never a PASS
+
+
+def test_real_inductor_is_a_short_at_the_operating_point(tmp_path):
+    import spice_design as d
+    from makepcb.synthetic import Sch
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    sch = Sch()
+    sch.part("J1", "TwoPin", (0, 0), ["TOP", "GND"], value="CONN2")
+    sch.part("L1", "TwoPin", (20, 0), ["TOP", "MID"], value="4.7uH")
+    sch.part("R1", "TwoPin", (40, 0), ["MID", "GND"], value="1k")
+    models = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "instances": {
+        "/Main/J1": d._two("builtin:port", {}, ("TOP", "GND")), "/Main/L1": d._two("builtin:L", {"l": 4.7e-6}, ("TOP", "MID")),
+        "/Main/R1": d._two("builtin:R", {"r": 1000.0}, ("MID", "GND"))}}
+    scenario = {"id": "l.op", "analysis": {"kind": "op"}, "ground": "/Main/J1.2", "loads": [], "comparators": ["analytical", "ngspice"],
+                "sources": [{"id": "S", "volts_dc": 5.0, "series_ohm": 1000.0, "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+                "required": [{"probe": "V(MID)", "unit": "V", "measure": "dc", "min": 2.499, "max": 2.501}]}
+    rows = runner.run_design_scenario(graph.read(sch.write(tmp_path)), models, scenario, tmp_path / "w", backend.find())
+    assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", ""), ("PASS", "")]
