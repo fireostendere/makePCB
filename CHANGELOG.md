@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.3.0
+
+- EasyEDA Pro projects are read here, without KiCad: the `.epro` export, the editor's
+  own `.eprj` database and the `.epro2` archive of editor 3. `makepcb project.eprj`
+  runs the schematic gates on the sheets and the board gates on the board, with
+  PCB-NETLIST comparing the board with the sheets of the same file. `project.eprj#PCB2`
+  names one board of a project wherever a board path is taken (cleanup, router,
+  placement, impact, `makepcb-spice`, MCP). Read from a board: parts on both sides,
+  tracks and arcs, vias, pours, copper fills, regions that prohibit routing, declared
+  differential pairs, the clearance and the least track width. Not read: the poured
+  copper saved in the file, cut-outs, net classes, blind via spans, hierarchy blocks,
+  buses and no-connect marks. SCH-WIRE-FORM is NOT_RUN on such a schematic.
+
+- `makepcb-easyeda-apply project.eprj#PCB2 plan.json --out edited.eprj` writes a
+  `makepcb.edits.v1` proposal into a copy of an `.epro` or `.eprj` project. The copy
+  is read back and kept only when it holds exactly the proposed board; the source is
+  never written. Rebuild the pours and run DRC in EasyEDA Pro after opening the copy.
+
+- `makepcb-spice`: circuit simulation through BetterSPICE (`bspice`) as evidence for
+  the gates: operating point and transient scenarios compiled from the schematic and
+  a models file, drafts of that file, and the voltage drop of a routed board read
+  back from its copper (traces, vias and pours, the pour solved on its mesh) against
+  a per-net budget. Without the backend the checks are NOT_RUN, never PASS.
+
 - PCB-SPACING: a pad keeps 0.25 mm (the courtyard excess) off another part's body
   outline, a round body as its circle, in both assembly modes (owner, 2026-12-20:
   a capacitor's pad 0.06 mm short of a USB-A socket's body, its centre outside the
