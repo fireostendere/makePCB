@@ -194,6 +194,7 @@ def _net_trees(net: Net) -> list[tuple[list[Wire], set[tuple[str, int]]]]:
         return i
 
     first: dict[tuple[str, int], int] = {}
+    first_bus: dict[str, int] = {}
     for wire in net.wires:
         for end in wire.ends:
             if end.kind == "Pin":
@@ -201,6 +202,8 @@ def _net_trees(net: Net) -> list[tuple[list[Wire], set[tuple[str, int]]]]:
                 parent[find(wire.index)] = find(first.setdefault(key, wire.index))
             elif end.kind == "Wire" and end.obj is not None and 0 <= end.obj < len(parent):
                 parent[find(wire.index)] = find(end.obj)
+            elif end.kind == "Bus":  # entries of one net on one bus are one connection
+                parent[find(wire.index)] = find(first_bus.setdefault(str(end.bus), wire.index))
     trees: dict[int, tuple[list[Wire], set[tuple[str, int]]]] = {}
     for wire in net.wires:
         trees.setdefault(find(wire.index), ([], set()))[0].append(wire)
@@ -259,6 +262,7 @@ def wire_form(scene: Scene) -> GateResult:
     wires = starts_off_pin = free = 0
     net_ids = {net.id for net in sch.nets}
     buses = {}
+    bus_paths: dict[str, list] = {}
     collapsed_buses = 0
     for bus in sch.bus_tables:
         bid, rows, paths = bus.id, bus.members, bus.paths
@@ -274,6 +278,9 @@ def wire_form(scene: Scene) -> GateResult:
                 not members <= net_ids or any(n is None or n < 0 for n in numbers)):
             gate.add(Finding("schematic", (f"bus {bid}",), "invalid or empty bus table or no paths"))
         buses[bid] = members
+        bus_paths[bid] = paths
+    entries = Counter((net.id, end.bus, wire.sheet) for net in sch.nets for wire in net.wires
+                      for end in wire.ends if end.kind == "Bus")
     taps = unlisted = collapsed = 0
     unlisted_nets = set()
     for net in sch.nets:
@@ -301,14 +308,24 @@ def wire_form(scene: Scene) -> GateResult:
                     gate.findings.extend(_joint_end(net, wire, side))
                 elif end.kind == "Bus":
                     taps += 1
-                    if end.bus not in buses or net.id not in buses[end.bus]:
-                        unlisted += 1
+                    at = wire.points[-side]
+                    if end.bus in buses and net.id not in buses[end.bus]:
+                        unlisted += 1  # DipTrace saves such files itself: a number, not a finding
                         unlisted_nets.add(net.id)
-                        message = (f"end {side + 1} taps missing bus {end.bus}" if end.bus not in buses
-                                   else f"end {side + 1} taps bus {end.bus} but net {net.id} is not listed")
-                    else:
-                        message = f"end {side + 1} is on bus {end.bus}; bus connectivity not verified"
-                    gate.add(Finding(where, objects, message, at=wire.points[-side]))
+                    # The bus is a drawing device: an entry is a connection when it lies on
+                    # the bus line and the same net enters that bus once more on the sheet.
+                    message = None
+                    if end.bus not in buses:
+                        message = f"end {side + 1} taps missing bus {end.bus}"
+                    elif not any(sheet == wire.sheet and point_segment_distance(at, a, b)
+                                 <= END_TOLERANCE_MM for sheet, path in bus_paths[end.bus]
+                                 for a, b in zip(path, path[1:])):
+                        message = f"end {side + 1} is not on the line of bus {end.bus}"
+                    elif entries[(net.id, end.bus, wire.sheet)] < 2:
+                        message = (f"end {side + 1} is the only entry of net {net.id} on bus "
+                                   f"{end.bus}: it leads nowhere")
+                    if message:
+                        gate.add(Finding(where, objects, message, at=at))
                 elif side == 1:
                     gate.add(Finding(where, objects, f"ends on {end.kind}, not on a pin or a wire",
                                      at=wire.points[-1]))

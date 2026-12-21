@@ -165,10 +165,12 @@ original binary or a native round trip was verified.
 - Count `bus_members` independently of `bus_taps`, `bus_wires` and
   `bus_junctions`. If a tap lands on a known bus but its net is absent from the
   declared table, SCH-DRAWING retains that discrepancy as `unlisted_bus_taps`.
-  It never invents membership. SCH-WIRE-FORM reports the affected taps and
-  distinct `unlisted_bus_nets`; even a correctly listed tap still blocks because
-  this harness does not attest electrical bus connectivity. Compare all inherited
-  findings to the baseline and verify them in CAD. A drawing PASS never waives them.
+  It never invents membership. SCH-WIRE-FORM counts the affected taps and
+  distinct `unlisted_bus_nets` (DipTrace saves such files itself). A bus entry is
+  accepted as a connection when it lies on the line of its bus and the same net
+  enters that bus at least once more on the sheet; an entry off the line, on a
+  missing bus, or the only one of its net is a finding. Entries of one net on one
+  bus join its drawn trees.
 
 For a non-bus wire joint, SCH-WIRE-FORM accepts the documented `Bus2="-1"`
 as well as the enclosing net ID used by legacy exports, not an unrelated ID.
