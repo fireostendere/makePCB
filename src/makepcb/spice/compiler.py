@@ -83,9 +83,18 @@ def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
         if hashlib.sha256(data).hexdigest() != listed[name]:
             raise Blocked("ERROR", f"model_digest_mismatch:{key}:{name}")
         return include.sub(lambda n: inline(n, depth + 1), data.decode("utf-8", errors="replace"))
-    text = include.sub(inline, text)
-    if re.search(r"(?im)^\s*\.lib\b", text):
-        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # .lib sections are not followed
+    section = re.compile(r"(?im)^\s*\.lib\s+(\S+)\s+(\S+)\s*$")
+
+    def part(m: re.Match) -> str:
+        """`.lib file name`: the lines of a listed, hashed file between its `.lib name` and `.endl`."""
+        body = inline(m)
+        found = re.search(rf"(?ims)^\s*\.lib\s+{re.escape(m.group(2))}\s*$(.*?)^\s*\.endl\b[^\n]*$", body)
+        if not found:
+            raise Blocked("ERROR", f"lib_section_not_in_file:{key}:{m.group(2)}")
+        return found.group(1)
+    text = section.sub(part, include.sub(inline, text))
+    if re.search(r"(?im)^\s*\.(lib|endl)\b", text):
+        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # a section inside a section is not followed
     head = re.search(rf"(?im)^\s*\.subckt\s+{re.escape(name)}\s+(.*)$", text)
     if not head:
         raise Blocked("ERROR", f"subckt_not_in_file:{key}:{name}")

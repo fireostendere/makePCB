@@ -247,20 +247,42 @@ def plane_board(fill=True):
     return pcb
 
 
-def test_a_return_through_poured_copper_is_routed_and_its_drop_is_an_upper_bound(tmp_path, approved):
-    report, verdicts = check(tmp_path, approved, plane_board(), "plane", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 1.0}})
+def test_a_return_through_poured_copper_is_solved_on_its_mesh(tmp_path, approved, monkeypatch):
+    budget = d.REQUIREMENTS | {"GND": {"max_drop_v": 1.0}}
+    report, verdicts = check(tmp_path, approved, plane_board(), "plane", requirements=budget)
     assert verdicts["GND"] == {"routed": "PASS", "width": "PASS", "via": "PASS", "drop": "PASS"}
-    assert "upper bound" in next(c["detail"] for c in report["nets"]["GND"]["checks"] if c["check"] == "drop")
     sheet = readback.COPPER_RESISTIVITY_OHM_M / (1.0 * readback.MIL_PER_OZ * readback.MM_PER_MIL * 1e-3)  # one square, 1 oz
-    for path in report["nets"]["GND"]["paths"]:
-        far = {"J2.2": (27.0, 5.0), "J3.2": (27.0, 15.0)}[path["to"] if path["from"] == "J1.2" else path["from"]]
-        true_floor = sheet * math.hypot(*far) / 23.0  # the whole 23 mm of plane carrying it evenly: less than any real path
-        strip = sheet * (sum(far) / 0.5 + 6)  # the one-cell staircase plus the two spokes and entries
-        assert true_floor < path["ohms"] <= strip, (path, true_floor, strip)
-    tight, v = check(tmp_path, approved, plane_board(), "tight", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 0.001}})
-    assert v["GND"]["drop"] == "not_evaluated" and tight["status"] == "not_evaluated"  # a bound over the budget is no FAIL
+    gnd = report["nets"]["GND"]
+    amps = sum(max(per["from"].get(p, 0.0) for per in approved["nets"]["GND"]["per_scenario"].values()) for p in ("J2.2", "J3.2"))
+    for path in gnd["paths"]:
+        leaf = path["to"] if path["from"] == "J1.2" else path["from"]
+        far = {"J2.2": (27.0, 5.0), "J3.2": (27.0, 15.0)}[leaf]
+        assert sheet * math.hypot(*far) / 23.0 < path["ohms"] <= sheet * (sum(far) / 0.5 + 6)  # the one-cell strip
+        # spread over the plane the drop is far under the strip's, and over what the whole plane would drop end to end
+        assert 0.2 * sheet * amps * 27.0 / 23.0 < path["drop_v"] < 0.5 * gnd["drop_bound_v"][leaf], (path, gnd["drop_bound_v"])
+    tight, v = check(tmp_path, approved, plane_board(), "tight", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 0.0001}})
+    assert v["GND"]["drop"] == "FAIL"  # a solved drop over the budget is a failure
     _r, v = check(tmp_path, approved, plane_board(fill=False), "unfilled")
     assert v["GND"] == {"routed": "not_evaluated"}  # no poured copper in the file: nothing is assumed
+    monkeypatch.setattr(readback, "_solve", lambda *a: None)  # without numpy only the strip bound is known
+    bound, v = check(tmp_path, approved, plane_board(), "bound", requirements=d.REQUIREMENTS | {"GND": {"max_drop_v": 0.0001}})
+    assert v["GND"]["drop"] == "not_evaluated" and "upper bound" in next(c["detail"] for c in bound["nets"]["GND"]["checks"] if c["check"] == "drop")
+
+
+def test_the_mesh_solve_equals_a_strip_of_copper_by_hand():
+    """A 1 x 10 chain of 1 ohm resistors beside a second equal chain, tied at both ends: 5 ohm, half the current each."""
+    edges: dict = {}
+
+    def join(a, b, ohms):
+        edges.setdefault(a, []).append((b, ohms, {}))
+        edges.setdefault(b, []).append((a, ohms, {}))
+    for row in "ab":
+        for i in range(10):
+            join((row, i), (row, i + 1), 1.0)
+    for i in (0, 10):
+        join(("a", i), ("b", i), 0.0)
+    volts = readback._solve(edges, ("a", 0), {("b", 10): 2.0})
+    assert volts[("a", 10)] == pytest.approx(10.0, rel=1e-6) and volts[("b", 5)] == pytest.approx(5.0, rel=1e-6)
 
 
 def test_poured_copper_of_another_net_counts_for_clearance(tmp_path):

@@ -267,6 +267,17 @@ def test_a_listed_and_hashed_include_is_inlined_and_any_other_is_refused(tmp_pat
     assert blocked_ext(build(None)) == ("NOT_RUN", "model_has_includes:/Main/U1")
     assert blocked_ext(build([{"file": "inner.lib", "sha256": "0" * 64}])) == ("ERROR", "model_digest_mismatch:/Main/U1:inner.lib")
     assert blocked_ext(build([{"file": "../models.json", "sha256": digest}])) == ("NOT_RUN", "model_has_includes:/Main/U1")
+    corners = "* corners\n.lib slow\n.subckt PAIR a b\nR1 a b 2k\n.ends\n.endl slow\n.lib typ\n" + PAIR + ".endl typ\n"
+    listed = [{"file": "corners.lib", "sha256": hashlib.sha256(corners.encode()).hexdigest()}]
+    for name, want in (("typ", "R1 a b 1k"), ("slow", "R1 a b 2k"), ("fast", None)):
+        folder = external(tmp_path, f".lib corners.lib {name}\n.subckt PAIR2 a b\nX1 a b PAIR\n.ends\n", model="subckt:PAIR2", includes=listed)
+        (folder / "models" / "corners.lib").write_text(corners)
+        if want is None:
+            assert blocked_ext(folder) == ("ERROR", "lib_section_not_in_file:/Main/U1:fast")
+            continue
+        made = compiler.compile_scenario(graph.read(folder / "design.dchxml"), compiler.load_models((folder / "models.json").read_text(), folder), SCENARIO_X)
+        text = next(p for p in json.loads(made.bsc)["parts"] if p["type"] == "subckt")["p"]["modelText"]
+        assert want in text and ".lib" not in text and text.count(".subckt PAIR ") == 1
     nested = build([{"file": "inner.lib", "sha256": hashlib.sha256(b".include leaf.lib\n").hexdigest()},
                     {"file": "leaf.lib", "sha256": digest}])
     (nested / "models" / "inner.lib").write_text(".include leaf.lib\n")

@@ -113,6 +113,56 @@ def _tree(edges: dict, root: object) -> tuple[dict, dict]:
     return dist, back
 
 
+def _solve(edges: dict, root: object, sinks: dict[object, float]) -> dict[object, float] | None:
+    """Voltage of every node above the root when `sinks` draw their currents through the whole network, the current
+    free to spread: nodal equations solved by conjugate gradients. None without numpy (the `route` extra)."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    group: dict[object, object] = {}
+
+    def find(n: object) -> object:
+        while group.get(n, n) != n:
+            group[n] = n = group.get(group[n], group[n])
+        return n
+    for a, links in edges.items():  # nodes joined without resistance are one node
+        for b, ohms, _info in links:
+            if ohms <= 0.0 and find(a) != find(b):
+                group[find(b)] = find(a)
+    index = {n: i for i, n in enumerate(sorted({find(n) for n in edges}, key=repr))}
+    pairs = {(index[find(a)], index[find(b)], ohms) for a, links in edges.items() for b, ohms, _i in links
+             if ohms > 0.0 and repr(a) < repr(b) and find(a) != find(b)}
+    if not pairs:
+        return {n: 0.0 for n in edges}
+    ia, ib, g = (np.array(x) for x in zip(*[(a, b, 1.0 / o) for a, b, o in sorted(pairs)]))
+    ground, size = index[find(root)], len(index)
+    rhs = np.zeros(size)
+    for node, amps in sinks.items():
+        rhs[index[find(node)]] += amps
+
+    def apply(v: "np.ndarray") -> "np.ndarray":
+        out, flow = np.zeros(size), g * (v[ia] - v[ib])
+        np.add.at(out, ia, flow)
+        np.add.at(out, ib, -flow)
+        out[ground] = v[ground]  # the root is held at zero
+        return out
+    rhs[ground] = 0.0
+    v, r = np.zeros(size), rhs.copy()
+    d, rr = r.copy(), float(r @ r)
+    for _ in range(20 * size):
+        if rr <= 1e-24 * float(rhs @ rhs) or rr == 0.0:
+            break
+        ad = apply(d)
+        alpha = rr / float(d @ ad)
+        v, r = v + alpha * d, r - alpha * ad
+        rr, old = float(r @ r), rr
+        d = r + (rr / old) * d
+    else:
+        return None  # not converged: the caller keeps its bound
+    return {n: float(v[index[find(n)]]) for n in edges}
+
+
 def _sha(data: object) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -267,10 +317,21 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
         else:
             say("via", "PASS", "no via on the paths")
         budget = (requirements.get(net) or {}).get("max_drop_v")
+        planes, spread = any(i["kind"] == "plane" for i in info_of.values()), None
+        if planes:  # through poured copper the current spreads: solve the mesh instead of charging one strip with it all
+            solved = [_solve(edges, pads[root], {pads[leaf]: per[side].get(leaf, 0.0) for leaf in leaves})
+                      for per in entry["per_scenario"].values()]
+            if all(x is not None for x in solved):
+                spread = {leaf: max(abs(x[pads[leaf]]) for x in solved) for leaf in leaves}
+                report["drop_bound_v"], drop = dict(drop), spread
         most = max(drop.values())
         if budget is None:
             say("drop", "not_evaluated", f"{most * 1e3:.2f} mV at the worst load; no drop budget was given for this net")
-        elif any(i["kind"] == "plane" for i in info_of.values()):
+        elif spread is not None:
+            say("drop", "PASS" if most <= budget else "FAIL",
+                f"{most * 1e3:.2f} mV at the worst load, solved on a {stack.get('plane_cell_mm', 0.5)} mm mesh of the poured copper, "
+                f"budget {budget * 1e3:.2f} mV")
+        elif planes:
             say("drop", "PASS" if most <= budget else "not_evaluated",  # a bound over the budget proves nothing
                 f"at most {most * 1e3:.2f} mV at the worst load (upper bound through poured copper), budget {budget * 1e3:.2f} mV")
         else:
