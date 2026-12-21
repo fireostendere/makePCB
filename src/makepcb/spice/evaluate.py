@@ -8,6 +8,7 @@ read from its source and confirmed on bspice 1.2.0 with ngspice-47.
 """
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import math
@@ -120,7 +121,9 @@ def analysis_args(analysis: dict, name: str, out: str) -> list[str]:
     if kind == "op":
         return ["op", name, *temp]
     if kind == "tran":
-        return ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out, *temp]
+        # bspice's own limit for the long analysis: it holds on Windows too, where the child has no address-space limit
+        return ["tran", name, "--stop", analysis["stop"], "--max-step", analysis["max_step"], "--out", out, *temp,
+                "--max-memory", os.environ.get("MAKEPCB_SPICE_MAX_MEMORY_MB", "4096") + "meg"]
     if kind == "dc":
         return ["dc", name, "--source", analysis["source"], "--start", repr(float(analysis["start"])),
                 "--stop", repr(float(analysis["stop"])), "--step", repr(float(analysis["step"])), "--out", out, *temp]

@@ -13,7 +13,7 @@ from . import backend, compiler, evaluate
 from .graph import Graph, read
 
 EVIDENCE_SCHEMA = "makepcb.spice-evidence.v1"
-ADAPTER_VERSION = "8"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
+ADAPTER_VERSION = "9"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
 NAME = "circuit.bsc"
 
 
