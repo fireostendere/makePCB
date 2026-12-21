@@ -10,7 +10,7 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..schematic_reader import read_schematic
+from ..schematic_reader import hierarchy_nets, read_schematic
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,8 @@ def read(path: Path) -> Graph:
         placed = {(p.id, pin.index) for p in sch.parts.values() for pin in p.pins if pin.net == net.name}
         if listed != placed:
             graph.problems.append(f"net_membership:{net.name}")
+    root, unlinked = hierarchy_nets(sch)
+    graph.problems += [f"open_hierarchy_pin:{x}" for x in sorted(unlinked)]
     pins: dict[str, list[Pin]] = {}
     sections: dict[str, set[str]] = {}
     values: dict[str, str] = {}
@@ -59,14 +61,13 @@ def read(path: Path) -> Graph:
         if part.port:
             continue
         if part.hierarchy:
-            graph.problems.append(f"unsupported_hierarchy:{part.refdes}")
-            continue
+            continue  # a block or its connector is wiring, not a part: its nets are joined below
         key = f"/{sch.sheets[part.sheet].name}/{part.refdes}"
         if part.section in sections.setdefault(key, set()):
             graph.problems.append(f"duplicate_instance:{key}")
         sections[key].add(part.section)
         values[key] = part.value
-        pins.setdefault(key, []).extend(Pin(p.number, p.pad, p.net) for p in part.pins)
+        pins.setdefault(key, []).extend(Pin(p.number, p.pad, root(p.net) if p.net else None) for p in part.pins)
     for key, mine in pins.items():
         for what, seen in (("pin", [p.number for p in mine]), ("pad", [p.pad for p in mine if p.pad])):
             graph.problems += sorted(f"ambiguous_{what}:{key}.{x}" for x in set(seen) if seen.count(x) > 1)

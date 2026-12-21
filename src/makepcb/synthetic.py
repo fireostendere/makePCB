@@ -60,6 +60,23 @@ SCHEMATIC_LIBRARY = """
    ElectricType="Undefined"><Name>1</Name><PadNumber>1</PadNumber></Pin></Pins>
   <Shapes><Shape Type="Polyline"><Points><Point X="0" Y="1.27"/><Point X="1.27" Y="0"/>
    <Point X="0" Y="-1.27"/></Points></Shape></Shapes></Part></Component>
+ <Component Id="6" ComponentStyle="FourPin"><Part Id="0" RefDes="Q" PartType="Normal">
+  <Pattern Style="Chip"/><Pins>
+   <Pin X="-2.54" Y="1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="1">
+    <Name>1</Name><PadNumber>1</PadNumber></Pin>
+   <Pin X="-2.54" Y="-1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="2">
+    <Name>2</Name><PadNumber>2</PadNumber></Pin>
+   <Pin X="2.54" Y="-1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="3">
+    <Name>3</Name><PadNumber>3</PadNumber></Pin>
+   <Pin X="2.54" Y="1.27" Orientation="0" Length="2.54" ElectricType="Passive" ShowName="N"
+    PadId="4">
+    <Name>4</Name><PadNumber>4</PadNumber></Pin>
+  </Pins>
+  <Shapes><Shape Type="Rectangle"><Points><Point X="-2.54" Y="-2"/><Point X="2.54" Y="2"/>
+  </Points></Shape></Shapes></Part></Component>
 </Components></Library>"""
 
 

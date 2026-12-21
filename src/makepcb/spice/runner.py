@@ -13,7 +13,7 @@ from . import backend, compiler, evaluate
 from .graph import Graph, read
 
 EVIDENCE_SCHEMA = "makepcb.spice-evidence.v1"
-ADAPTER_VERSION = "5"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
+ADAPTER_VERSION = "6"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
 NAME = "circuit.bsc"
 
 
@@ -45,7 +45,7 @@ def _execute(graph: Graph, models: dict, scenario: dict, made: compiler.Compiled
     # the deck must hold every element the compiler meant, and read back to exactly the schematic's own pin groups
     if seen != made.incidence or back != compiler.source_relation(graph, models, set(made.node_map["instances"])):
         return evaluate.blocked(scenario, "ERROR", "connectivity_mismatch")
-    return evaluate.measure(scenario, work, NAME, exe, solver=made.solver)
+    return evaluate.measure(scenario | {"analysis": made.node_map["analysis"]}, work, NAME, exe, solver=made.solver)
 
 
 def _sha(data: object) -> str:
@@ -115,7 +115,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
             elif (kept is not None and was.get("physics_fingerprint") == fp and was.get("first_run")
                   and kept.is_dir() and _files(kept) == was.get("artifacts") and not work.exists()):
                 shutil.copytree(kept, work)
-                rows = evaluate.measure(scenario, work, NAME, None, solver=made.solver)
+                rows = evaluate.measure(scenario | {"analysis": made.node_map["analysis"]}, work, NAME, None, solver=made.solver)
                 record |= {"execution": "cached", "first_run": was["first_run"]}
             else:
                 rows = _execute(graph, models, scenario, made, work, exe)

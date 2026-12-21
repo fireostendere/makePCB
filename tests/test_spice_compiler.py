@@ -104,7 +104,7 @@ def test_what_cannot_be_resolved_blocks_the_scenario_as_not_run(tmp_path):
     assert verdict == "NOT_RUN" and "duplicate_instance:/Main/R1" in reason
     block = d.schematic()
     block.part("B1", "Block", (0, 40), ["VSYS"])
-    assert stop(tmp_path, block) == ("NOT_RUN", "schematic:unsupported_hierarchy:B1")
+    assert stop(tmp_path, block) == ("NOT_RUN", "schematic:open_hierarchy_pin:B1.X")  # a block pin that leads nowhere
     one_pad = d.schematic().xml().replace(b'PadId="2">\n    <Name>2</Name>', b'PadId="1">\n    <Name>2</Name>')
     assert one_pad != d.schematic().xml()
     (tmp_path / "pad.dchxml").write_bytes(one_pad)
@@ -248,3 +248,42 @@ def test_an_unconnected_pin_is_allowed_on_a_boundary_part_only(tmp_path):
     with pytest.raises(compiler.Blocked) as e:
         build("builtin:R")
     assert e.value.reason.startswith("unresolved_pin:/Main/J2")
+
+
+def test_a_listed_and_hashed_include_is_inlined_and_any_other_is_refused(tmp_path):
+    import hashlib
+    digest = hashlib.sha256(PAIR.encode()).hexdigest()
+
+    def build(listed):
+        folder = external(tmp_path, "* wrapper\n.include inner.lib\n.subckt PAIR2 a b\nX1 a b PAIR\n.ends\n", model="subckt:PAIR2",
+                          **({"includes": listed} if listed is not None else {}))
+        (folder / "models" / "inner.lib").write_text(PAIR)
+        return folder
+
+    good = build([{"file": "inner.lib", "sha256": digest}])
+    made = compiler.compile_scenario(graph.read(good / "design.dchxml"), compiler.load_models((good / "models.json").read_text(), good), SCENARIO_X)
+    text = next(p for p in json.loads(made.bsc)["parts"] if p["type"] == "subckt")["p"]["modelText"]
+    assert ".include" not in text and "R1 a b 1k" in text
+    assert blocked_ext(build(None)) == ("NOT_RUN", "model_has_includes:/Main/U1")
+    assert blocked_ext(build([{"file": "inner.lib", "sha256": "0" * 64}])) == ("ERROR", "model_digest_mismatch:/Main/U1:inner.lib")
+    assert blocked_ext(build([{"file": "../models.json", "sha256": digest}])) == ("NOT_RUN", "model_has_includes:/Main/U1")
+
+
+def test_a_net_through_a_hierarchy_block_is_one_net_of_the_circuit(tmp_path):
+    """The divider's lower resistor sits in a block's sheet; each side calls the middle net its own name."""
+    from makepcb.synthetic import Sch
+    sch = Sch()
+    sch.sheets = ["Main", "Child"]
+    sch.part("J1", "TwoPin", (0, 0), ["TOP", "GND"], value="CONN2")
+    sch.part("R1", "TwoPin", (20, 0), ["TOP", "OUTER"], value="1k")
+    sch.part("Block1", "Block", (40, 0), ["OUTER"])
+    sch.part("HConnector1", "HConn", (0, 0), ["INNER"], value="X", sheet=1)
+    sch.part("R2", "TwoPin", (20, 0), ["INNER", "GND"], value="1k", sheet=1)
+    g = graph.read(sch.write(tmp_path))
+    assert g.problems == [] and g.nets["OUTER"] == {("/Main/R1", "2"), ("/Child/R2", "1")} and "INNER" not in g.nets
+    models = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "instances": {
+        "/Main/J1": d._two("builtin:port", {}, ("TOP", "GND")), "/Main/R1": d._two("builtin:R", {"r": 1000.0}, ("TOP", "OUTER")),
+        "/Child/R2": d._two("builtin:R", {"r": 1000.0}, ("OUTER", "GND"))}}
+    scenario = SCENARIO_X | {"loads": [], "required": [{"probe": "V(OUTER)", "unit": "V", "measure": "dc", "min": 1.6, "max": 1.7}]}
+    made = compiler.compile_scenario(g, models, scenario)  # 5 V, 1k source, 1k, 1k: 1.667 V
+    assert sorted(p["type"] for p in json.loads(made.bsc)["parts"]) == ["gnd", "res", "res", "res", "vdc"]

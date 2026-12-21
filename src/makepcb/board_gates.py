@@ -32,7 +32,7 @@ from .geom import (
     transform,
 )
 from .model import Finding, GateResult, not_run
-from .schematic_reader import read_schematic
+from .schematic_reader import read_schematic, hierarchy_nets
 from .text import GROUND_NAME, SUPPLY_NAME
 
 # PCB-UNROUTED
@@ -1845,32 +1845,7 @@ def netlist(board: Board, schematic: Path | None, rules: Path | None = None) -> 
     drawn_only = {str(name) for name in _rules_data(rules).get("no_footprint") or []}
     sch_values: dict[str, str] = {}
     sch_nets: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    # A hierarchy block's pin and its connector in the block's sheet are one net, whatever each
-    # side calls it. DipTrace links them by the pin's PadId, the connector part's Id (a block may
-    # have two pins of one name); without it, by the connector's name in the block's sheet.
-    same: dict[str, str] = {}
-
-    def root(net: str) -> str:
-        while same.get(net, net) != net:
-            net = same[net]
-        return net
-
-    connectors = defaultdict(list)
-    for part in sch.parts.values():
-        if part.hierarchy == "connector" and part.pins and part.pins[0].net:
-            connectors[(part.sheet, part.name)].append(part.pins[0].net)
-    for part in sch.parts.values():
-        if part.hierarchy == "block":
-            for pin in part.pins:
-                linked = sch.parts.get(pin.pad)
-                if linked is not None and linked.hierarchy == "connector":
-                    inners = [linked.pins[0].net] if linked.pins and linked.pins[0].net else []
-                else:
-                    inners = connectors.get((part.subsheet, pin.name), [])
-                for inner in inners if pin.net else []:
-                    a, b = root(pin.net), root(inner)
-                    if a != b:
-                        same[b] = a
+    root, _open = hierarchy_nets(sch)
     for part in sch.parts.values():
         if part.port or part.hierarchy or part.refdes in drawn_only:
             continue

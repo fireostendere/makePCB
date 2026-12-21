@@ -18,7 +18,10 @@ from .graph import Graph
 MODELS_SCHEMA = "makepcb.spice-models.v1"
 # model -> (bsc part type, SPICE element letter, terminals in model order)
 BUILTIN = {"builtin:R": ("res", "R", ("1", "2")), "builtin:C": ("cap", "C", ("1", "2")),
-           "builtin:D": ("diode", "D", ("anode", "cathode")), "builtin:port": (None, "", ())}
+           "builtin:D": ("diode", "D", ("anode", "cathode")), "builtin:port": (None, "", ()),
+           # level 1 transistor (vto, kp, lambda); bspice's own pin order, read from its exported deck
+           "builtin:PMOS": ("pmos", "M", ("drain", "gate", "source")),
+           "builtin:NMOS": ("nmos", "M", ("drain", "gate", "source"))}
 _ENDPOINT = re.compile(r"(/.+)\.([^.]+)\Z")
 
 
@@ -66,8 +69,21 @@ def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
     if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
         raise Blocked("ERROR", f"model_digest_mismatch:{key}")
     text = raw.decode("utf-8", errors="replace")
+    listed = {i["file"]: i.get("sha256") for i in entry.get("includes") or []}
+
+    def inline(m: re.Match) -> str:
+        """A listed, hashed file of the same folder in place of its .include line; one level, nothing else."""
+        name = m.group(1).strip().strip("\"'")
+        inner = (path.parent / name).resolve()
+        if name not in listed or inner.parent != path.parent or not inner.is_file():
+            raise Blocked("NOT_RUN", f"model_has_includes:{key}")
+        data = inner.read_bytes()
+        if hashlib.sha256(data).hexdigest() != listed[name]:
+            raise Blocked("ERROR", f"model_digest_mismatch:{key}:{name}")
+        return data.decode("utf-8", errors="replace")
+    text = re.sub(r"(?im)^\s*\.(?:include|inc)\s+(.+)$", inline, text)
     if re.search(r"(?im)^\s*\.(include|inc|lib)\b", text):
-        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # shortcut: no transitive includes; hash each when a real model needs one
+        raise Blocked("NOT_RUN", f"model_has_includes:{key}")  # nested includes and .lib sections are not followed
     head = re.search(rf"(?im)^\s*\.subckt\s+{re.escape(name)}\s+(.*)$", text)
     if not head:
         raise Blocked("ERROR", f"subckt_not_in_file:{key}:{name}")
@@ -76,8 +92,10 @@ def _subckt(key: str, entry: dict, root: str | None) -> tuple[str, str]:
     return name, text
 
 
-def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str, dict, list[tuple[str, str]]]]:
-    """(instance key, model, params, [(pad, net) in model terminal order]) for every fitted, modelled part of `keys`."""
+def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str, dict, list[list[str]], list[tuple[str, str]]]]:
+    """(instance key, model, params, [further pads of each terminal], [(pad, net) in model terminal order]) for every
+    fitted, modelled part of `keys`. A row may name its model terminal ("terminal": n) so that several pads of a power
+    part share one; they must then be on one net."""
     entries = models["instances"]
     if not models.get("reviewed_by"):
         raise Blocked("NOT_RUN", "manifest_not_reviewed")  # a draft made from the schematic proves nothing about it
@@ -99,7 +117,8 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
         if [r.get("ordinal") for r in rows] != list(range(1, len(rows) + 1)):
             raise Blocked("ERROR", f"terminal_order:{key}")
         kind = "subckt" if str(model).startswith("subckt:") else BUILTIN[model][0]
-        if model in BUILTIN and kind and len(rows) != len(BUILTIN[model][2]):
+        which = [r.get("terminal", r.get("ordinal")) for r in rows]
+        if model in BUILTIN and kind and sorted(set(which)) != list(range(1, len(BUILTIN[model][2]) + 1)):
             raise Blocked("ERROR", f"terminal_count:{key}")
         if len(rows) != len(graph.instances[key].pins):
             raise Blocked("NOT_RUN", f"unmapped_pins:{key}")  # a dropped pin is a dropped connection
@@ -113,9 +132,19 @@ def _elements(graph: Graph, models: dict, keys: set[str]) -> list[tuple[str, str
             if (found[0].pad, found[0].net) != (row.get("pad"), row.get("net")):
                 raise Blocked("ERROR", f"terminal_mismatch:{key}.{row['ordinal']}")
             ends.append((found[0].pad, found[0].net))
+        more: list[list[str]] = []
+        if kind and len(set(which)) != len(which):  # paralleled pads: one model terminal each group
+            grouped = []
+            for t in sorted(set(which)):
+                group = [e for e, w in zip(ends, which) if w == t]
+                if len({net for _pad, net in group}) != 1:
+                    raise Blocked("ERROR", f"terminal_split:{key}.{t}")
+                grouped.append(group[0])
+                more.append([pad for pad, _net in group[1:]])
+            ends = grouped
         if len(set(ends)) != len(ends) and kind:
             raise Blocked("ERROR", f"terminal_repeated:{key}")
-        out.append((key, model, entry.get("params") or {}, ends))
+        out.append((key, model, entry.get("params") or {}, more or [[] for _ in ends], ends))
     return out
 
 
@@ -150,6 +179,7 @@ def component(graph: Graph, models: dict, scenario: dict) -> set[str]:
             for side in ("positive", "negative")}
     todo |= {n for n in (_probe_net(r["probe"], graph) for r in scenario["required"]) if n in graph.nets}
     todo.discard(ground)
+    sheets = set(scenario.get("sheets") or [])
     nets: set[str] = set()
     keys: set[str] = set()
     while todo:
@@ -157,6 +187,8 @@ def component(graph: Graph, models: dict, scenario: dict) -> set[str]:
         nets.add(net)
         for key in {k for n, ends in graph.nets.items() if n == net for k, _pad in ends} | {
                 k for k, i in graph.instances.items() if any(p.net == net for p in i.pins)}:
+            if sheets and key.split("/")[1] not in sheets:
+                continue  # outside the block: a boundary, reported in the node map, never modelled as absent silently
             keys.add(key)
             entry = entries.get(key) or {}
             if entry.get("fitted") is False or entry.get("model") == "builtin:port":
@@ -170,10 +202,12 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
     pad is in the network then stands on that pad's own node instead of on the ideal net."""
     interconnect = interconnect or {}
     analysis = scenario["analysis"]
-    if analysis["kind"] not in ("op", "tran"):
-        raise Blocked("NOT_RUN", "unsupported_analysis_for_compiled_design")
     keys = component(graph, models, scenario)
     elements = _elements(graph, models, keys)
+    corner = scenario.get("overrides") or {}  # a tolerance or temperature corner: stated parameter values of named parts
+    if set(corner) - {key for key, *_x in elements}:
+        raise Blocked("ERROR", "override_of_unknown_part:" + ",".join(sorted(set(corner) - {key for key, *_x in elements})))
+    elements = [(key, model, params | corner.get(key, {}), more, ends) for key, model, params, more, ends in elements]
     ground = _net_of(graph, scenario["ground"])
     used = sorted({net for *_x, ends in elements for _pad, net in ends} | {
         _net_of(graph, e[side]) for e in scenario.get("sources", []) + scenario.get("loads", [])
@@ -196,7 +230,7 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
     count: dict[str, int] = {}
 
     def emit(kind: str, letter: str, params: dict, nodes: list[str], owner: str, pads: list[str],
-             endpoints: tuple[str | None, ...] = (None, None)) -> None:
+             endpoints: tuple[str | None, ...] = (None, None, None), more: list[list[str]] | None = None) -> None:
         count[letter] = count.get(letter, 0) + 1
         name, x = f"{letter}{count[letter]}", 10 * len(parts)
         parts.append({"id": name, "type": kind, "pins": [[x, 4 * k] for k in range(len(nodes))], "p": params})
@@ -204,17 +238,20 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
             labels.append({"name": n, "at": [x, 4 * k]})
             incidence.setdefault(n, set()).add((name, k + 1))
             terminals.append({"element": name, "ordinal": k + 1, "node": n, "owner": owner, "pad": pads[k],
-                              "endpoint": endpoints[k]})  # the board pad a boundary element stands at
+                              "also": (more or [[]] * len(nodes))[k], "endpoint": endpoints[k] if k < len(endpoints) else None})  # the board pad a boundary element stands at
 
     used_models = {}
-    for key, model, params, ends in elements:
+    for key, model, params, more, ends in elements:
         kind, letter, _order = BUILTIN.get(model, ("subckt", "X", ()))
         if kind == "subckt":
             entry = models["instances"][key]
             used_models[key] = {k: entry.get(k) for k in ("model", "file", "sha256", "origin", "license")}
         if kind:
-            emit(kind, letter, params, [at(net, pad_id(key, pad)) for pad, net in ends], key, [pad for pad, _net in ends])
+            emit(kind, letter, params, [at(net, pad_id(key, pad)) for pad, net in ends], key, [pad for pad, _net in ends],
+                 more=more)
+    source_element = {}
     for i, src in enumerate(scenario.get("sources", [])):
+        source_element[src["id"]] = f"V{count.get('V', 0) + 1}"
         plus, minus = (at(_net_of(graph, src[side]), pad_id(src[side])) for side in ("positive", "negative"))
         if not src["series_ohm"] > 0:
             raise Blocked("ERROR", f"source_without_impedance:{src['id']}")
@@ -250,13 +287,20 @@ def compile_scenario(graph: Graph, models: dict, scenario: dict, interconnect: d
             solver[r["probe"]] = f"V({at(net, pad) if pad else node[net]})"
     bsc = json.dumps({"bsc": 1, "name": f"makePCB scratch: {scenario['id']}", "parts": parts, "wires": [],
                       "labels": labels}, indent=1)
+    if analysis["kind"] in ("dc", "ac"):  # the scenario names its own source; the solver knows the element
+        if analysis["source"] not in source_element:
+            raise Blocked("ERROR", f"analysis_source_unknown:{analysis['source']}")
+        analysis = analysis | {"source": source_element[analysis["source"]]}
     sidecar = json.dumps({"note": "generated by makepcb.spice", "reference": "ngspice", "analyses": [
         {"type": "op"} if analysis["kind"] == "op" else
-        {"type": "tran", "stop": _si(analysis["stop"]), "maxStep": _si(analysis["max_step"])}],
+        {"type": "tran", "stop": _si(analysis["stop"]), "maxStep": _si(analysis["max_step"])} if analysis["kind"] == "tran" else
+        {k: v for k, v in analysis.items() if k != "kind"} | {"type": analysis["kind"]}],
         "signals": sorted(set(solver.values()))})
     node_map = {"schematic_sha256": graph.sha256, "electrical_identity": graph.identity(), "ground": ground,
                 "nets": node, "aliases": aliases, "terminals": terminals,
-                "external_models": used_models,
+                "external_models": used_models, "analysis": analysis,
+                "outside": sorted({k for net in node for k, _pad in graph.nets.get(net, ()) if k not in keys}
+                                  if scenario.get("sheets") else ()),
                 "instances": {k: graph.instances[k].value for k in sorted(keys)}}
     return Compiled(bsc, sidecar, node_map, solver, {n: frozenset(e) for n, e in incidence.items()})
 
@@ -280,6 +324,8 @@ def deck_incidence(deck: str, ground: str) -> dict[str, frozenset[tuple[str, int
             name, nodes = tokens[0][1:], tokens[1:-1]  # bspice writes X<part id> <nodes> <subckt>
         elif letter in "RCDV" and len(tokens) >= 3:
             name, nodes = tokens[0], tokens[1:3]
+        elif letter == "M" and len(tokens) >= 6:
+            name, nodes = tokens[0], tokens[1:4]  # drain gate source; the bulk is tied inside the part
         else:
             raise Blocked("ERROR", f"deck_line_not_understood:{tokens[0]}")
         for k, n in enumerate(nodes):
@@ -291,6 +337,7 @@ def source_relation(graph: Graph, models: dict, keys: set[str] | None = None) ->
     """net -> {(instance, pad)} straight from the schematic, for the parts (of `keys`) that become circuit elements."""
     live = {k for k, e in models["instances"].items() if (keys is None or k in keys) and e.get("fitted") is not False
             and (str(e.get("model")).startswith("subckt:") or BUILTIN.get(e.get("model"), (None,))[0])}
+    # shortcut: with paralleled pads the unconnected-pad case of a transistor is not separately checked
     kept = {net: frozenset(e for e in ends if e[0] in live) for net, ends in graph.nets.items()}
     return {net: ends for net, ends in kept.items() if ends}
 
@@ -299,11 +346,12 @@ def deck_relation(seen: dict[str, frozenset[tuple[str, int]]], node_map: dict) -
     """The exported deck read back through the node map into net -> {(instance, pad)}; boundary elements left out."""
     net_of = {node: net for net, node in node_map["nets"].items()} | node_map.get("aliases", {})
     owner = {(t["element"], t["ordinal"]): (t["owner"], t["pad"]) for t in node_map["terminals"]}
+    also = {(t["element"], t["ordinal"]): t.get("also") or [] for t in node_map["terminals"]}
     out: dict[str, set[tuple[str, str]]] = {}
     for node, ends in seen.items():
         for end in ends:
             if end not in owner:
                 raise Blocked("ERROR", f"deck_element_not_in_map:{end[0]}")
             if node in net_of and not owner[end][0].startswith("@"):
-                out.setdefault(net_of[node], set()).add(owner[end])
+                out.setdefault(net_of[node], set()).update({owner[end], *((owner[end][0], p) for p in also[end])})
     return {net: frozenset(ends) for net, ends in out.items()}

@@ -146,3 +146,87 @@ def test_real_external_subckt_model_is_measured_and_has_no_second_engine(tmp_pat
     rows = runner.run_design_scenario(graph.read(other / "design.dchxml"), compiler.load_models((other / "models.json").read_text(), other),
                                       c.SCENARIO_X, tmp_path / "w3", backend.find())
     assert rows[0]["verdict"] == "FAIL" and rows[0]["measured"] == pytest.approx(2.0, abs=1e-6)
+
+
+def _switch(tmp_path, name="sw"):
+    """A high-side P-channel switch on sheet Main with two drain pads, and an unmodelled part on another sheet."""
+    from makepcb.synthetic import Sch
+    import spice_design as d
+    sch = Sch()
+    sch.sheets = ["Main", "Aux"]
+    sch.part("J1", "TwoPin", (0, 0), ["VIN", "GND"], value="CONN2")
+    sch.part("Q1", "FourPin", (20, 0), ["VOUT", "VOUT", "GATE", "VIN"], value="PFET")
+    sch.part("R1", "TwoPin", (40, 0), ["GATE", "GND"], value="1k")
+    sch.part("R2", "TwoPin", (60, 0), ["VOUT", "GND"], value="100")
+    sch.part("R9", "TwoPin", (80, 0), ["VOUT", "GND"], value="far away", sheet=1)
+    folder = tmp_path / name
+    folder.mkdir()
+    g = graph.read(sch.write(folder))
+    pins = g.instances["/Main/Q1"].pins
+    models = {"schema": "makepcb.spice-models.v1", "reviewed_by": "test", "instances": {
+        "/Main/J1": d._two("builtin:port", {}, ("VIN", "GND")), "/Main/R1": d._two("builtin:R", {"r": 1000.0}, ("GATE", "GND")),
+        "/Main/R2": d._two("builtin:R", {"r": 100.0}, ("VOUT", "GND")),
+        "/Main/Q1": {"model": "builtin:PMOS", "params": {"vto": -1.0, "kp": 10.0, "lambda": 0.0}, "terminals": [
+            {"ordinal": i + 1, "terminal": t, "cad_pin_number": p.number, "pad": p.pad, "net": p.net}
+            for i, (p, t) in enumerate(zip(pins, (1, 1, 2, 3)))]}}}
+    return g, models
+
+
+# 5 V behind 1 ohm, the channel about 25 mohm (1 / (kp * (Vsg - 1))), 100 ohm load: 4.9493 V
+SWITCH = {"id": "switch.on", "analysis": {"kind": "op"}, "ground": "/Main/J1.2", "sheets": ["Main"],
+          "sources": [{"id": "S", "volts_dc": 5.0, "series_ohm": 1.0, "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+          "loads": [], "required": [{"probe": "V(VOUT)", "unit": "V", "measure": "dc", "min": 4.945, "max": 4.953}],
+          "comparators": ["analytical", "ngspice"]}
+
+
+def test_real_block_of_one_sheet_with_a_transistor_corners_and_a_sweep(tmp_path):
+    from makepcb.spice import compiler
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    g, models = _switch(tmp_path)
+
+    def rows(scenario, n):
+        return [(r["verdict"], r["reason"]) for r in runner.run_design_scenario(g, models, scenario, tmp_path / n, backend.find())]
+
+    assert rows(SWITCH, "on") == [("PASS", ""), ("PASS", "")]
+    made = compiler.compile_scenario(g, models, SWITCH)
+    assert made.node_map["outside"] == ["/Aux/R9"]  # the boundary of the block is on record
+    drain = next(t for t in made.node_map["terminals"] if t["owner"] == "/Main/Q1" and t["ordinal"] == 1)
+    assert len(drain["also"]) == 1
+    whole = {k: v for k, v in SWITCH.items() if k != "sheets"}
+    assert rows(whole, "whole")[0] == ("NOT_RUN", "missing_model:/Aux/R9")  # without the boundary nothing is assumed
+    assert rows(SWITCH | {"overrides": {"/Main/R2": {"r": 50.0}}}, "corner")[0][0] == "FAIL"  # a stated corner is judged
+    assert rows(SWITCH | {"overrides": {"/Main/R7": {"r": 1.0}}}, "bad")[0] == ("ERROR", "override_of_unknown_part:/Main/R7")
+    split = {"schema": models["schema"], "reviewed_by": "test", "instances": dict(models["instances"])}
+    split["instances"]["/Main/Q1"] = models["instances"]["/Main/Q1"] | {"terminals": [
+        t | {"terminal": n} for t, n in zip(models["instances"]["/Main/Q1"]["terminals"], (1, 2, 2, 3))]}
+    with pytest.raises(compiler.Blocked) as e:
+        compiler.compile_scenario(g, split, SWITCH)
+    assert e.value.reason == "terminal_split:/Main/Q1.2"  # pads of two nets cannot be one terminal
+    sweep = SWITCH | {"id": "switch.sweep", "analysis": {"kind": "dc", "source": "S", "start": 0, "stop": 5, "step": 2.5},
+                      "comparators": ["analytical"], "required": [
+        {"probe": "V(VOUT)", "unit": "V", "measure": "sweep_at", "at_v": 0.0, "min": -0.001, "max": 0.001},
+        {"probe": "V(VOUT)", "unit": "V", "measure": "sweep_at", "at_v": 5.0, "min": 4.945, "max": 4.953}]}
+    assert rows(sweep, "sweep") == [("PASS", ""), ("PASS", "")]
+    assert rows(sweep | {"analysis": sweep["analysis"] | {"source": "nobody"}}, "nosrc")[0] == ("ERROR", "analysis_source_unknown:nobody")
+
+
+def test_real_ac_on_a_compiled_design(tmp_path):
+    import math
+    import spice_design as d
+    from makepcb.spice import compiler
+    if backend.find() is None:
+        pytest.skip("optional lane: no local bspice") if os.environ.get("MAKEPCB_SPICE_REQUIRED") != "1" else pytest.fail("no bspice")
+    g = graph.read(d.schematic(d.PARTS_RC).write(tmp_path))
+    corner = 1 / (2 * math.pi * 1001.0 * 1e-6)  # the source's 1 ohm is in the loop
+    scenario = {"id": "rc.ac", "analysis": {"kind": "ac", "source": "S", "fstart": corner / 100, "fstop": corner * 100, "ppd": 10},
+                "ground": "/Main/J1.2", "loads": [], "comparators": ["analytical", "ngspice"],
+                "sources": [{"id": "S", "volts_dc": 1.0, "series_ohm": 1.0, "positive": "/Main/J1.1", "negative": "/Main/J1.2"}],
+                "required": [{"probe": "V(OUT)", "unit": "dB", "measure": "ac_db", "at_hz": corner, "min": -3.02, "max": -3.0},
+                             {"probe": "V(OUT)", "unit": "deg", "measure": "ac_deg", "at_hz": corner, "min": -45.1, "max": -44.9}]}
+    rows = runner.run_design_scenario(g, d.models_rc(), scenario, tmp_path / "ac", backend.find())
+    assert [(r["verdict"], r["reason"]) for r in rows] == [("PASS", "")] * 3  # two bands and one cross-engine comparison of the probe
+    doubled = d.models_rc()
+    doubled["instances"]["/Main/C1"]["params"]["c"] = 2e-6
+    rows = runner.run_design_scenario(g, doubled, scenario, tmp_path / "ac2", backend.find())
+    assert rows[0]["verdict"] == "FAIL"
