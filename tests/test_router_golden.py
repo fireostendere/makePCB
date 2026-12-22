@@ -188,17 +188,21 @@ def run(name: str, tmp: Path) -> tuple[str, list, list[str], list[str]]:
     return hashlib.sha256(blob.encode()).hexdigest()[:16], edits, left, lines
 
 
+# 2026-12-22: congested, fixture, fixture_left and qfn_masks pinned anew. The router now puts trace ends and vias on the centre lines of what they
+# meet (cleanup.py): the same nets joined, lengths within 0.4 %, drawing findings (angles, jogs, pad entries, via joints, appendix) 48 -> 35.
+# fixture and fixture_left once more: wide copper no longer looks for a way over its own narrow pins; the same copper is laid, the log's counts differ.
+# 2026-12-23: congested once more: between ways of equal length the sum's last digit chose, and sum() of floats differs before Python 3.12; now the first is taken.
 PINNED = {
-    "congested": "8e1bf7473819a81a",
+    "congested": "db6b9cf976e92d05",
     "cross": "d4b9c0feb9f329dd",
-    "fixture": "ddc3ccaeceb0051a",
-    "fixture_left": "e57b51bbc8f7684f",
+    "fixture": "1fc57e02ec2a7fef",
+    "fixture_left": "801e48f9924b4a84",
     "guard": "52fe0c0a9ef1bb2c",
     "guides": "97056f02f6515da2",
     "narrow": "6af4b9293444bd85",
     "pairs": "2f84c13c7828a869",
     "partial": "7cc9ab3d29a601f6",
-    "qfn_masks": "ee2f0248d156537d",
+    "qfn_masks": "b293459ce25633fd",
     "round_wall": "56d560a84382a751",
     "small_budget": "694d879dfd7f0b33",
     "wall_closed": "882abff69c9626a2",

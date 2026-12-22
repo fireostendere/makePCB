@@ -15,7 +15,8 @@ import json
 import math
 from pathlib import Path
 
-from ..board_gates import (COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, Layout, ipc2221_width_mm, neck_rise_c)
+from ..board_gates import (COPPER_CONDUCTIVITY_W_MK, COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, Layout,
+                           ipc2221_width_mm)
 from ..geom import Shape, distance
 from ..board_reader import Board, read_board
 
@@ -25,6 +26,31 @@ RANK = {"FAIL": 2, "not_evaluated": 1, "PASS": 0}
 
 def _key(p: tuple[float, float], layer: int) -> tuple[float, float, int]:
     return (round(p[0], 3), round(p[1], 3), layer)
+
+
+def _runs(narrow, joints) -> list[list[frozenset]]:
+    """The narrow edges in groups that touch, directly or through a joint (pad, via)."""
+    top: dict[object, object] = {}
+
+    def find(a: object) -> object:
+        while top.setdefault(a, a) != a:
+            a = top[a]
+        return a
+
+    for edge in (*narrow, *joints):
+        ends = [find(n) for n in edge]
+        top[ends[0]] = ends[-1]
+    out: dict[object, list[frozenset]] = {}
+    for edge in narrow:
+        out.setdefault(find(next(iter(edge))), []).append(edge)
+    return list(out.values())
+
+
+def _run_rise_c(volts: float) -> float:
+    """How much hotter a run gets than the wide copper at its two ends: for a conductor heated by its own current and
+    cooled at its ends this depends on its voltage drop alone, whatever its widths (Kohlrausch); neck_rise_c is the
+    same for one width."""
+    return volts ** 2 / (8.0 * COPPER_CONDUCTIVITY_W_MK * COPPER_RESISTIVITY_OHM_M)
 
 
 def _graph(board: Board, net: str, thickness: dict[int, float], barrel_ohm: float | None, cell: float = 0.5):
@@ -321,21 +347,24 @@ def verify_route(proposal: dict, approved_id: str, board_path: Path, stack: dict
             for leaf in leaves:
                 drop[leaf] = max(drop[leaf], sum(flow[e] * ohms for e, ohms, _i in paths[leaf]))
         info_of = {edge: info for steps in paths.values() for edge, _o, info in steps}
+        ohms_of = {edge: ohms for steps in paths.values() for edge, ohms, _i in steps}
         if any(i["kind"] == "trace" and i["layer"] not in thickness for i in info_of.values()):
             say("width", "not_evaluated", "a layer of this path is not in the stack profile")
             return report
-        narrow = []
+        narrow: dict[frozenset, tuple] = {}
         for edge, info in info_of.items():
             if info["kind"] != "trace":
                 continue
             layer = oz[board.layer_names[info["layer"]]]
             need = ipc2221_width_mm(worst[edge] * margin, layer["copper_oz_min"], rise, layer["outer"]) if worst[edge] > 0 else 0.0
             if info["width"] + 1e-9 < need:
-                narrow.append((info, worst[edge], need, layer))
+                narrow[edge] = (info, worst[edge], need)
         if narrow:
-            length = sum(i["length"] for i, *_r in narrow)
-            info, amps, need, layer = min(narrow, key=lambda n: n[0]["width"])
-            hot = neck_rise_c(max(a for _i, a, *_r in narrow) * margin, info["width"], length, layer["copper_oz_min"], 2)
+            # wide copper between two narrow runs cools both, so each is judged alone; a pad or a via between them does not part them
+            hot, run = max(((_run_rise_c(sum(worst[e] * ohms_of[e] for e in r) * margin), sorted(r, key=lambda e: narrow[e][0]["width"]))
+                            for r in _runs(narrow, [e for e, i in info_of.items() if i["kind"] in ("pad", "via")])), key=lambda n: n[0])
+            length = sum(narrow[e][0]["length"] for e in run)
+            info, amps, need = narrow[run[0]]
             text = (f"{length:.2f} mm at {info['width']} mm on {board.layer_names[info['layer']]} carries {amps:.3f} A, "
                     f"which asks {need:.2f} mm; as a neck it runs {hot:.1f} C hotter")
             say("width", "PASS" if hot <= rise else "FAIL", ("short neck accepted: " if hot <= rise else "undersized: ") + text)

@@ -315,7 +315,8 @@ to the reason it has no data sheet land pattern (a house solder jumper):
 left out fails). Net names may be shell patterns; `copper_oz`
 defaults to 1 and `temperature_rise_c` to 10. A number is the current of the whole net.
 An object says where the current comes in and where it goes, pads as `RefDes.pad`; `amps`
-is the most the net carries at once and defaults to the sum of the loads:
+is the most the net carries at once and defaults to the sum of the loads. `width_mm` in the
+object is for the router alone: it lays the net at least that wide; the gate judges by current:
 
 ```json
 {"copper_oz": 1, "temperature_rise_c": 10, "nets": {

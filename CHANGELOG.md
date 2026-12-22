@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Router, whole boards: `--plan`, `--plane-nets` and `--relay` plan all nets together, lay
+  each again among the others and finish the board as a whole (docs/ROUTER.md). The search
+  has a C core with the same results as the Python one.
+- Router: a pair whose lines ran apart is laid again as a pair among the finished copper, and
+  the steps after it keep the two lines together.
+- Router: supply capacitors are joined source, capacitor, pin; a source's links carry its whole
+  current; pins of one net in a row share one bar, fine pins a bar with a finger each.
+  `width_mm` beside a net's `amps` asks for more width than the current needs. A supply
+  with no way at full width narrows in steps and is widened again wherever there is room.
+- Router: nets are ranked by the parts they join, and a pull-up, an LED line or a plain signal
+  makes room for a supply before the supply narrows. A supply keeps one width from pad to pad,
+  with a neck only at a pin that takes no wider.
+- `makepcb-spice verify-route` judges each narrow run by its own voltage drop. Runs with wide
+  copper between them were added up before and called too hot.
+- New: `makepcb-refdes` places all part names on the top silk at once.
 - New: `makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.epro2` converts a
   DipTrace board and its schematic into one EasyEDA Pro project. The project is read back and
   compared with both sources before it is kept; what cannot be carried over stops it, what is

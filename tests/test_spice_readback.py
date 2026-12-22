@@ -8,6 +8,7 @@ import json
 import pytest
 
 import spice_design as d
+from makepcb.board_gates import neck_rise_c
 from makepcb.spice import classes, cli, evaluate, readback
 from test_spice_classes import BOTH, EITHER, evidence, stack
 from test_spice_cli import real
@@ -49,6 +50,14 @@ def test_a_sound_route_passes_with_drops_equal_to_the_hand_calculation(tmp_path,
     shared = ohm(8 + 30.73 + 3, 1)
     assert back["J3.2"]["drop_v"] == pytest.approx(i2 * ohm(3.73 + 10, 1) + (i1 + i2) * shared, rel=1e-6)
     assert report["nets"]["VLOAD"]["differences"] == ["the board file holds no net class for this net"]
+
+
+def test_narrow_runs_with_wide_copper_between_them_are_judged_one_by_one():
+    e = lambda a, b: frozenset((a, b))  # noqa: E731
+    assert sorted(map(len, readback._runs({e(1, 2): 0, e(3, 4): 0, e(4, 5): 0}, []))) == [1, 2]
+    assert len(readback._runs({e(1, 2): 0, e(3, 4): 0}, [e(2, 3)])) == 1  # a pad between two necks cools nothing
+    # one width: the same figure as the width gate's neck
+    assert readback._run_rise_c(2.9 * ohm(4, 0.6)) == pytest.approx(neck_rise_c(2.9, 0.6, 4, 1.0, 2), rel=1e-6)
 
 
 def test_seeded_route_violations_are_caught(tmp_path, approved):

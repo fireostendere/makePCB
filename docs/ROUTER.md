@@ -83,6 +83,59 @@ and the same options on `plan_route`. MCP `plan_route` accepts `priority_nets`
 `local_budget`, `local_only`, `budget` and `via_reach`; it returns `diagnostics`
 alongside the existing plan and `left` list.
 
+## A whole board: plan, relay, finish
+
+For a board with most of its nets open:
+
+```sh
+makepcb-route board.dipxml --box 0,0,100,115 --rules project.json --power-first \
+  --plan 10 --plane-nets GND --relay 5 --budget 4000000 --out plan.json
+```
+
+- `--plan SECONDS` first lays all nets out at once: every net takes its cheapest way,
+  places wanted by several nets grow dearer until each has one taker (first on a
+  0.125 mm lattice, then 0.05 mm). The nets are then drawn in that plan's corridors.
+  `--plane-nets GND` plans the vias of the plane's pads in the same run, so that a
+  signal does not take the only place a ground via has.
+- `--relay N`: up to N passes in which each net is taken up and laid again among all
+  the others, kept only when the board gets better. Then the board is finished as a
+  whole (`finish()`): a pair whose lines run apart is taken up and laid again as a pair
+  among the finished copper (`pair_match.together`), copper without a job goes
+  (`spare.drop`), traces are drawn again
+  among their final neighbours (`plan.settle`), runs slide to where the drawing gates
+  find less (`nudge`), the lines of a pair are made as long as each other
+  (`pair_match`), a plane's vias stand where the pour closes round them (`seat`),
+  wide traces narrow only where they enter a pad (`spare.tuck`), and a supply that one
+  tight spot had thinned is made as wide as its current asks wherever it has the room
+  (`fatten`) and in one width from pad to pad (`even`). No step may join less than was joined, lead a supply past its capacitor or
+  part the lines of a pair.
+- Supply capacitors are chained first: supply, farthest capacitor, nearest capacitor,
+  pin. Pins of one net in a row are joined by one bar as wide as the net or as the pads
+  are long; fine pins (under 0.5 mm) get the bar beside them and a finger each.
+- A supply that has no way at its full width is tried narrower in steps, never at once at
+  the signal width. Wide copper does not run over a narrower pad of its own net; it
+  enters it by a neck.
+- Nets are ranked by the parts they join (`ranks`): pairs, supplies, crystals and converter
+  feedback, signals, then pull-ups, LEDs, buttons and ground taps. A lighter net makes room
+  for a supply before the supply narrows: when the supply is laid, and once more when all
+  is laid. A trace that made room is laid again; if it finds no way, nothing is moved. It may
+  take a via more only for each 2 mm of narrow supply that this makes as wide as the rest.
+- A supply keeps one width from pad to pad. It has a neck only at a pin that takes no wider,
+  and a short run has the pin's width all along. A run with no way in one width is reported
+  in the log as `stays: no way in one width`.
+- `nets.<name>.width_mm` in the rules asks for more width than the current needs; the
+  net's branches grow in the same proportion.
+- The search runs in a small C core (`native/`), compiled at first use with the
+  system's C compiler. Without one the same search runs in Python, far slower.
+
+Memory: about 1.5 GB for 100 x 115 mm in the fine plan. A 212-part board took 6 to 10
+minutes on one thread.
+
+`makepcb-refdes board.dipxml named.dipxml` then puts each part's name beside it, clear
+of pads, vias and other names, all chosen together; names without a place are listed.
+In Python `refdes.reserve(board)` before routing keeps the places of names that have few.
+Only the top side is handled.
+
 ## Resume from copper, not from a blank board
 
 For a strict power-first stage, route only the critical nets, inspect the result,

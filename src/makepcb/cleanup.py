@@ -29,9 +29,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from . import native
 from .board_gates import JLCPCB_LIMITS, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data
 from .board_reader import Board, Pad, Segment, Turn, read_board
-from .geom import Grid, Point, Shape, distance, point_segment_distance
+from .geom import Grid, Point, Shape, box_gap, box_union, distance, point_segment_distance
 from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
 
 BEND = 0.4           # mm of length one bend is worth avoiding
@@ -135,6 +136,18 @@ def drc_space(board: Board) -> float:
                default=0.0)
 
 
+GONE = Shape(((1e6, 1e6),))
+
+
+INK_MM = 0.1          # a via's land keeps this far from the board's silk text: ink on a hole does not print
+
+
+def board_ink(board: Board) -> list[Shape]:
+    """The lines and texts drawn on the board's own silk (a legend, a note), not those of its parts, which are moved after the routing."""
+    return [s for layer, s, label in board.strokes if "Silk" in layer and label.split()[0] not in board.footprints] + \
+        [t.shape for t in board.texts if "Silk" in t.layer and t.owner not in board.footprints]
+
+
 class FabSpace:
     """Other nets' copper, pads and holes and the board edge, against which a new segment keeps the fab's limits."""
 
@@ -151,6 +164,7 @@ class FabSpace:
         self.hole_hole = value("via_hole_to_hole_mm", 0.2)
         self.via_pad = value("via_to_pad_mm", 0.1)
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
+        self.fast: Any = None          # the index in C, once the board is in the lists
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
         layers = self.layers = list(board.layers) or sorted({s.layer for s in board.segments})
         # copper and holes only near the window, when one is given (a route never leaves it)
@@ -177,19 +191,56 @@ class FabSpace:
             self.hole_grid.add((at[0] - r, at[1] - r, at[0] + r, at[1] + r))
         self.edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
         self.keepouts = [(on, area) for on, area in board.keepouts if near(area.box)]   # no copper of any net inside
+        self.ink = [s for s in board_ink(board) if near(s.box)]       # no via under the board's own silk
+        self.ink_grid = Grid(1.0)
+        for s in self.ink:
+            self.ink_grid.add(s.box)
+        # the same in C, which answers when it is there; the lists above are what the Python asks
+        around = Shape(board.outline).box if len(board.outline) > 2 else box_union([s.box for row in self.items.values() for s, *_ in row] or [(0, 0, 1, 1)])
+        self.at = {layer: k for k, layer in enumerate(layers)}
+        self.fast = native.space(len(layers), around, (self.space, self.pad_trace, self.hole_trace["via"], self.hole_trace["pth"], self.hole_trace["npth"],
+                                                       self.edge, self.hole_hole, self.via_pad, MARGIN, VIA_JOINT_MM), self.edges) \
+            if set(self.items) <= set(self.at) else None
+        self.numbers: dict[tuple[int, int], int] = {}      # (layer, item) and (-1, hole) -> the C's number for it
+        if self.fast is not None:
+            for layer, row in self.items.items():
+                for k, (shape, net, kind) in enumerate(row):
+                    self.numbers[layer, k] = self.fast.add(self.at[layer], shape.points, shape.radius, shape.filled, net, kind)
+            for k, (at, r, kind, net) in enumerate(self.holes):
+                self.numbers[-1, k] = self.fast.add(len(layers), (at,), r, False, net, kind)
+            for on, area in self.keepouts:
+                for layer in [None] if on is None else [x for x in on if x in self.at]:
+                    self.fast.add(-1 if layer is None else -2 - self.at[layer], area.points, area.radius, area.filled, None, "trace")
 
     def add(self, layer: int, shape: Shape, net: str | None, kind: str) -> None:
         self.items[layer].append((shape, net, kind))
         self.grid[layer].add(shape.box)
+        if self.fast is not None:
+            self.numbers[layer, len(self.items[layer]) - 1] = self.fast.add(self.at[layer], shape.points, shape.radius, shape.filled, net, kind)
 
     def add_via(self, at: Point, drill: float, net: str) -> None:
         """A via laid since: its drill, for the hole-to-hole gap of the vias that follow."""
         self.holes.append((at, drill / 2, "via", net))
         self.hole_grid.add((at[0] - drill / 2, at[1] - drill / 2, at[0] + drill / 2, at[1] + drill / 2))
+        if self.fast is not None:
+            self.numbers[-1, len(self.holes) - 1] = self.fast.add(len(self.layers), (at,), drill / 2, False, net, "via")
+
+    def drop(self, layer: int, k: int) -> None:
+        """Item k of the layer is gone (it stays in the list, out of everything's reach); layer -1: hole k."""
+        if layer < 0:
+            self.holes[k] = (GONE.points[0], 0.0, "via", None)
+        else:
+            self.items[layer][k] = (GONE, None, "trace")
+        if self.fast is not None:
+            self.fast.drop(self.numbers.pop((layer, k)))
 
     def via_ok(self, at: Point, pad: float, drill: float, net: str) -> bool:
         """A via of the net may stand here: its pad keeps the gaps a trace keeps on every layer, its drill the
-        hole-to-hole gap, and the pad the solder mask web (0.1 mm) to every pad of any net."""
+        hole-to-hole gap, and the pad the solder mask web (0.1 mm) to every pad of any net; it stands off the board's silk text."""
+        if self.ink and any(distance(Shape((at,), pad / 2), self.ink[j]) < INK_MM for j in self.ink_grid.near((at[0], at[1], at[0], at[1]), pad / 2 + INK_MM)):
+            return False
+        if self.fast is not None:
+            return self.fast.via_ok(at, pad, drill, net)
         spot = Shape((at,), pad / 2)
         if not all(self.segment_ok(spot, layer, net) for layer in self.layers):
             return False
@@ -205,8 +256,15 @@ class FabSpace:
         return True
 
     def segment_ok(self, seg: Shape, layer: int, net: str) -> bool:
+        if self.fast is not None and layer in self.at:
+            return self.fast.segment_ok(seg.points, seg.radius, seg.filled, self.at[layer], net)
+        items, a, b, reach = self.items[layer], seg.points[0], seg.points[-1], seg.radius + max(self.space, self.pad_trace) + 2 * MARGIN
+        plain = len(seg.points) <= 2
         for j in self.grid[layer].near(seg.box, 0.5):
-            shape, n, kind = self.items[layer][j]
+            shape, n, kind = items[j]
+            x0, y0, x1, y1 = shape.box
+            if plain and point_segment_distance(((x0 + x1) / 2, (y0 + y1) / 2), a, b) > reach + math.hypot(x1 - x0, y1 - y0) / 2:
+                continue               # the circle round its box is out of reach: the most of them, at a tenth of the work
             if n == net:
                 if kind == "via" and len(seg.points) == 2:
                     # A shortcut may be clear of other nets yet turn *inside* its own
@@ -226,7 +284,8 @@ class FabSpace:
                 continue
             if distance(seg, Shape((at,), r)) < self.hole_trace[kind] + MARGIN:
                 return False
-        if any((on is None or layer in on) and distance(seg, area) < MARGIN for on, area in self.keepouts):
+        if any((on is None or layer in on) and box_gap(seg.box, area.box) < MARGIN and distance(seg, area) < MARGIN
+               for on, area in self.keepouts):
             return False
         x0, y0, x1, y1 = seg.box
         return all(distance(seg, Shape((a, b))) >= self.edge + MARGIN for a, b in self.edges
