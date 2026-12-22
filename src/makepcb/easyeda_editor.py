@@ -138,7 +138,9 @@ def finish(editor: str, archive: Path, title: str, classes: dict[str, list[str]]
             if classes and (wrong := s.js(f"{CLASSES % json.dumps(classes, ensure_ascii=False)}")):
                 raise ValueError(f"EasyEDA did not take the net class {wrong}")
             # layer by layer: poured in one go, the DRC of the same session calls joined copper broken
-            for layer in s.js("return [...new Set((await eda.pcb_PrimitivePour.getAll()).map(p => p.getState_Layer()))]"):
+            # and twice: a pour that lies inside one not yet poured gets no spokes to its through-hole pads
+            layers = s.js("return [...new Set((await eda.pcb_PrimitivePour.getAll()).map(p => p.getState_Layer()))]")
+            for layer in layers * 2:
                 s.js(POUR % layer, 300)
                 s.js("return (await eda.pcb_Drc.check(true, false, true)).length", 300)
             if not s.js(f"return await eda.pcb_Document.save({json.dumps(board)})", 120):

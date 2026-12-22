@@ -218,7 +218,7 @@ def _stream(project: Project, text: str) -> None:
                         [land.get("padType"), land.get("width"), land.get("height"), land.get("radius", 0)]
                     rows.append(["PAD", i, 0, f.get("netName"), f.get("layerId"), f.get("num"), f.get("centerX"), f.get("centerY"),
                                  f.get("padAngle"), [hole.get("holeType"), hole.get("width"), hole.get("height")] if hole else None,
-                                 shape])
+                                 shape, [], f.get("padOffsetX"), f.get("padOffsetY"), f.get("relativeAngle"), f.get("plated", True)])
                 elif t == "PAD_NET" and key:
                     rows.append(["PAD_NET", key[1], key[2], f.get("padNet")])
                 elif t == "VIA":
@@ -381,7 +381,8 @@ def _pad_outline(shape: list[Any] | None, unknown: Counter[str]) -> list[Point] 
         return ((-along[0], -along[1]), along, r)
     if kind in ("ELLIPSE", "ROUND"):
         return [(w / 2 * math.cos(2 * math.pi * i / 24), h / 2 * math.sin(2 * math.pi * i / 24)) for i in range(24)]
-    return rounded_rectangle(w, h, min(float(shape[3] or 0) if len(shape) > 3 else 0.0, w / 2, h / 2))
+    # the corner is a percentage of half the short side, whatever the format's reference says: measured in the editor's Gerber
+    return rounded_rectangle(w, h, min(float(shape[3] or 0) if len(shape) > 3 else 0.0, 100.0) / 100 * min(w, h) / 2)
 
 
 def _attrs(rows: Rows) -> dict[str, dict[str, Any]]:
@@ -452,6 +453,7 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
     attrs = _attrs(rows)
     pad_net = {(row[1], str(row[2])): row[3] or None for row in by_kind.get("PAD_NET", [])}
     bottom_parts = missing = 0
+    drawn_in_footprints: list[tuple[str, int, Shape]] = []  # part, copper layer, area
 
     def add_pad(row: list[Any], owner: str, number: str, net: str | None, place: Any, turn: float,
                 under: bool) -> None:
@@ -469,11 +471,16 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         else:
             shape = Shape(_mm([local(p) for p in outline]), filled=True)
         hole = row[9]
-        size = min(float(hole[1]), float(hole[2])) * MIL if hole else 0.0
+        size = min(float(hole[1]), float(hole[2])) * MIL if hole else 0.0  # a KiCad import gives SMD pads a hole of 0
+        if size and len(row) > 13 and (row[12] or row[13]):  # the hole off the land's centre, in the pad's own frame
+            at = place(transform((row[12] or 0.0, row[13] or 0.0), at=(row[6], row[7]), angle=own))
         at_mm = (at[0] * MIL, at[1] * MIL)
-        pads.append(Pad(owner, number, net, copper(layer), shape, at_mm, size, angle=turn + (-own if under else own)))
-        if hole:
+        if size:
             holes.append((at_mm, size, owner))
+            box = shape.box
+            if len(row) > 15 and not row[15] and max(box[2] - box[0], box[3] - box[1]) <= max(hole[1], hole[2]) * MIL + 1e-3:
+                return  # not plated and no land around it: a hole without copper
+        pads.append(Pad(owner, number, net, copper(layer), shape, at_mm, size, angle=turn + (-own if under else own)))
 
     def device_of(mine: dict[str, Any]) -> dict[str, str]:
         return project.devices.get(str(mine.get("Device") or ""), {})
@@ -512,6 +519,9 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
                 _, hx, hy, r = row[7][0][:4]  # a hole without copper
                 at = place((hx, hy))
                 holes.append(((at[0] * MIL, at[1] * MIL), 2 * r * MIL, refdes))
+            elif row[0] == "FILL" and row[4] in (TOP, BOTTOM) and len(row) > 7 and row[7]:
+                drawn_in_footprints.append((refdes, index[FLIP[row[4]] if under else row[4]],
+                                            Shape(_mm([place(p) for p in _path(row[7][0])[0]]), filled=True)))
             elif row[0] == "POLY" and row[4] in SIDE_LAYERS:
                 side = SIDE_LAYERS[FLIP[row[4]] if under else row[4]]
                 points, closed = _path(row[6])
@@ -569,11 +579,13 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             strokes.append((SIDE_LAYERS[row[4]], Shape(_mm(points + points[:1] if closed else points), row[5] * MIL / 2),
                             f"board {SIDE_LAYERS[row[4]]} line #{row[1]}"))
 
-    drawn_copper = 0
+    drawn_copper, cut = 0, []
     for row in by_kind.get("FILL", []):  # id, group, net, layer, line width, ?, [outline, holes...]
         if row[4] == MULTI and len(row) > 7 and row[7] and row[7][0][0] == "CIRCLE":  # a hole without copper
             _, hx, hy, r = row[7][0][:4]
             holes.append(((hx * MIL, hy * MIL), 2 * r * MIL, "board"))
+        elif row[4] == MULTI and len(row) > 7 and row[7]:  # a cut-out of the board
+            cut.append(_mm(_path(row[7][0])[0]))
         ring = _path(row[7][0])[0] if row[4] in index and len(row) > 7 and row[7] else []
         if len(ring) >= 3:
             # shortcut: holes cut in a fill (its further paths) are not kept, read them when a board has one
@@ -591,7 +603,7 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             keepouts.append((None if row[3] == MULTI else frozenset({index[row[3]]}), Shape(tuple(_mm(ring)), filled=True)))
 
     rings = _rings(edge)
-    # shortcut: cut-outs inside the board (the smaller rings) are not kept, the Board has one outline
+    # shortcut: cut-outs inside the board (the smaller rings) stay in the stats, the Board has one outline
     outline = _mm(max(rings, key=lambda r: abs(polygon_area(r)))) if rings else ()
 
     pours = []
@@ -625,7 +637,9 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
                  outline_arcs_as_chords=0, trace_points_with_via=0,
                  lines_off_copper=off_copper, pad_shapes_as_rectangle=unknown, nets=len(net_rows),
                  via_marks_not_drilled=0, copper_shapes=drawn_copper, drc_done=False, design_errors=0,
-                 pour_fills_not_read=sum(poured.values()), source="EasyEDA Pro")
+                 pour_fills_not_read=sum(poured.values()), source="EasyEDA Pro",
+                 footprint_copper=drawn_in_footprints,
+                 cutouts=cut + [_mm(r) for r in sorted(rings, key=lambda r: abs(polygon_area(r)))[:-1]])
     return Board(
         path=given, source_sha256=project.sha256, outline=outline, layers=layers, layer_names=layer_names,
         pads=pads, segments=segments, turns=[], pours=pours, texts=texts, strokes=strokes, holes=holes,
@@ -657,6 +671,7 @@ def _join_traces(segments: list[Segment]) -> None:
 
 
 GRID = 0.254  # a sheet's unit, 0.01 inch, in mm
+TOUCH = 1e-3  # sheet units: the points compared are rounded to 0.001, which parts off the grid do not lie on
 PART, POWER, PORT = 2, 18, 19  # symbolType: a component, a power or ground flag, a named net port
 PIN_KINDS = {"IN": "Input", "OUT": "Output", "BI": "Bidirectional", "Passive": "Passive", "Power": "Power"}
 
@@ -795,7 +810,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
             for other in nodes[1:]:  # pins that lie tip on tip
                 join(nodes[0], other)
             for node, a, b in runs:
-                if point_segment_distance(point, a, b) < 1e-6:
+                if point_segment_distance(point, a, b) < TOUCH:
                     join(nodes[0], node)
         ends: dict[tuple[float, float], Any] = {}
         for node, a, b in runs:  # two wires meet where an end of one lies on the other
@@ -803,7 +818,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
                 join(node, ends.setdefault((round(p[0], 3), round(p[1], 3)), node))
         for node, a, b in runs:
             for point, other in ends.items():
-                if find(other) != find(node) and point_segment_distance(point, a, b) < 1e-6:
+                if find(other) != find(node) and point_segment_distance(point, a, b) < TOUCH:
                     join(node, other)
     # nodes of one name are one net, on every sheet
     named: dict[str, Any] = {}
@@ -814,6 +829,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
         groups.setdefault(find(node), []).append(node)
     title = {find(node): label for node, label in sorted(name.items(), key=lambda kv: str(kv[0]), reverse=True)}
     nets: list[Net] = []
+    records: dict[str, list[tuple[str, str]]] = {}  # net -> sheet and id of its wires in the file
     unnamed = 0
     order = sorted(groups.items(), key=lambda kv: (title.get(kv[0], "~"), sorted(map(str, kv[1]))))
     for root, nodes in order:
@@ -824,6 +840,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
         if root not in title:
             unnamed += 1
         net = Net(str(len(nets) + 1), title.get(root) or f"$N{unnamed}", [(part, index) for part, index in pins], [])
+        records[net.name] = [(n[1], n[2]) for n in nodes if n[0] == "wire"]
         for part, index in pins:
             parts[part].pins[index].net = net.name
         for sheet, run in wires:
@@ -840,6 +857,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
     supply = frozenset(p.pins[0].net for p in parts.values() if p.port and p.pins and p.pins[0].power and p.pins[0].net)
     stats = {"shapes_as_bounding_box": Counter(), "parts_flipped_and_rotated": flipped, "pin_numbers_not_modelled": 0,
              "default_font_pt": 0.0, "parts_without_symbol": no_symbol, "ambiguous_records": [], "unnamed_nets": unnamed,
+             "wire_records": records,
              "source": "EasyEDA Pro", "not_for_board": sorted(for_board[False] - for_board[True])}
     return Schematic(path, project.sha256, sheets, parts, nets, [], [], [], supply, frozenset(), stats,
                      patterns=patterns, pad_places=pad_places)

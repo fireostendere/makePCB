@@ -29,6 +29,7 @@ makepcb-live = "makepcb.live:main"
 makepcb-spice = "makepcb.spice.cli:main"
 makepcb-easyeda-apply = "makepcb.easyeda_apply:main"
 makepcb-diptrace-easyeda = "makepcb.diptrace_easyeda:main"
+makepcb-kicad-easyeda = "makepcb.kicad_easyeda:main"
 makepcb-bench = "makepcb.bench_runner:main"
 
 [project.optional-dependencies]

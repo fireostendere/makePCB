@@ -7,6 +7,14 @@
   compared with both sources before it is kept; what cannot be carried over stops it, what is
   drawn otherwise is listed. With `--editor` the installed EasyEDA Pro 4 imports it in a hidden
   window, pours the copper, runs its DRC and its own netlist is compared too (`.eprj2`).
+- New: `makepcb-kicad-easyeda board.kicad_pcb --out project.eprj2 --editor easyeda-pro.exe` converts a KiCad project,
+  board and schematic, into one EasyEDA Pro project. EasyEDA's own KiCad importer draws it from prepared copies, so that
+  `PWR_FLAG` no longer joins nets, a hierarchy stays one schematic and keep-outs inside footprints are kept; the result is
+  compared with the board and with KiCad's netlist before it is kept.
+- EasyEDA Pro: the corner of a rectangular pad is read and written as a percentage, as the editor draws it (it was taken
+  for a length). Holes off the middle of their pad and unplated holes are read from `.epro2`/`.eprj2` too, and a pin that
+  lies off the sheet's grid is joined to its wire.
+- `makepcb-diptrace-easyeda --editor` pours twice: a pour inside another got no spokes to its through-hole pads.
 - EasyEDA Pro boards: a pad drawn as a polygon is read where it lies. Its outline is kept in the
   footprint's frame and was shifted by the pad's place before. Rounded rectangular pads are read
   with their corners, and holes without copper are read as holes.

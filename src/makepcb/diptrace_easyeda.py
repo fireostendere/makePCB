@@ -434,7 +434,7 @@ class _Writer:
         outline = _pad_shape(style, Counter())
         land: dict[str, Any]
         if kind == "Rectangle":
-            land = {"padType": "RECT", "width": w, "height": h, "radius": _r(min(w, h) * min(_f(stack, "Corner") / 100, .5))}
+            land = {"padType": "RECT", "width": w, "height": h, "radius": _r(min(_f(stack, "Corner"), 50) * 2)}  # percent
         elif kind in ("Ellipse", "Obround"):
             land = {"padType": "OVAL" if kind == "Obround" and w != h else "ELLIPSE", "width": w, "height": h}
         elif kind == "Polygon" and isinstance(outline, list):
@@ -924,8 +924,6 @@ class _Writer:
         edge = min((_f(p, "BoardClearance", usual[0]) for p in self.board.findall("CopperPours/CopperPour")), default=0.3)
         swell, shrink = (self.settings.findtext(t) for t in ("SolderMaskSwell", "PasteMaskShrink"))
         track: dict[str, Any] = {}
-        widths = [s.width for s in self.b.segments]
-        widths += [2 * p.shape.radius for p in self.b.pads if p.copper and _edges(p.shape)]
         for kind, ident, fields in self.blank:
             fields = json.loads(json.dumps(fields))
             if kind == "LAYER" and fields["layerId"] in inner:
@@ -934,21 +932,12 @@ class _Writer:
                 continue
             elif kind == "RULE":
                 rule, context = json.loads(ident)[1], fields["ruleContext"]
+                fit_rule(rule, context, self.b, safe, usual[0], edge)
                 if rule == "SOLDER" and swell:
                     context.update(padTopExpan=_m(float(swell)), padBotExpan=_m(float(swell)))
                 elif rule == "PASTE" and shrink:
                     context.update(padTopExpan=_m(-float(shrink)), padBotExpan=_m(-float(shrink)))
-                elif rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 the board's edge, 11 and 12 holes
-                    for i, row in enumerate(context["safeSpacing"][0]["content"]):
-                        for j in range(len(row)):
-                            if j <= 6 and i in (*range(7), 8, 11, 12):
-                                row[j] = _m(safe)
-                            elif i == 7 or j == 7 and i in (11, 12):
-                                row[j] = _m(usual[0])
-                            elif j == 7 and i == 8:
-                                row[j] = _m(edge)
                 elif rule == "TRACK":
-                    context["track"]["content"][0].update(stroMin=_m(min(widths, default=.127)))
                     track = fields
                 elif rule == "DIFFER_ENTAIL" and self.b.diff_pairs:
                     nets = {n for a, b, _ in self.b.diff_pairs for n in (a, b)}
@@ -956,12 +945,6 @@ class _Writer:
                     context["stroWidth"]["content"][0].update(
                         stroMin=_m(min((s.width for s in self.b.segments if s.net in nets), default=.127)))
                     context["spacing"]["content"][0].update(spacMin=_m(gap), spacDef=_m(gap))
-                elif rule == "RADIUS":
-                    vias = [p for p in self.b.pads if p.via]
-                    if vias:
-                        (land, hole), _ = Counter((v.shape.radius, v.hole / 2) for v in vias).most_common(1)[0]
-                        context.update(minRadius=_m(min(v.shape.radius for v in vias)), defRadius=_m(land),
-                                       minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole))
                 elif rule == "COPPER":
                     for pads, spoke, width in (("sglPad", usual[3], usual[4]), ("mulPad", usual[1], usual[2])):
                         context[pads]["content"][0].update(connType=JOINTS[spoke], spoWidth=_m(width), spoSpac=_m(usual[0]))
@@ -1114,6 +1097,29 @@ class _Writer:
         self.write_board(pcb, board)
         _Doc(self, "CONFIG", "CONFIG", defaultSheet="")
         return "\n".join(self.lines) + "\n"
+
+
+def fit_rule(rule: str, context: dict[str, Any], b: Board, safe: float, pour: float, edge: float) -> None:
+    """Set EasyEDA's rule for clearances, track widths or vias so that what the board holds passes. In mm: `safe`
+    between copper, `pour` around a pour, `edge` from a pour to the board's edge."""
+    if rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 the board's edge, 11 and 12 holes
+        for i, row in enumerate(context["safeSpacing"][0]["content"]):
+            for j in range(len(row)):
+                if j <= 6 and i in (*range(7), 8, 11, 12):
+                    row[j] = _m(safe)
+                elif i == 7 or j == 7 and i in (11, 12):
+                    row[j] = _m(pour)
+                elif j == 7 and i == 8:
+                    row[j] = _m(edge)
+    elif rule == "TRACK":
+        widths = [s.width for s in b.segments] + [2 * p.shape.radius for p in b.pads if p.copper and _edges(p.shape)]
+        context["track"]["content"][0].update(stroMin=_m(min(widths, default=.127)))
+    elif rule == "RADIUS":
+        vias = [p for p in b.pads if p.via]
+        if vias:
+            (land, hole), _ = Counter((v.shape.radius, v.hole / 2) for v in vias).most_common(1)[0]
+            context.update(minRadius=_m(min(v.shape.radius for v in vias)), defRadius=_m(land),
+                           minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole))
 
 
 def _capsule(x0: float, y0: float, x1: float, y1: float) -> list[Any]:

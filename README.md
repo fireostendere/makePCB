@@ -224,6 +224,23 @@ sheet, hierarchy sheets used twice. The report lists what is drawn otherwise. Ea
 pours anew, so the poured copper differs in places: with `--editor` read `OPEN_ONLY_HERE`, the nets joined in DipTrace
 and left open by EasyEDA's own pour. An `.epro2` has empty pours until they are rebuilt. 3D models are not carried.
 
+A KiCad project goes over the same way, from its `.kicad_pcb` with the `.kicad_sch` and `.kicad_pro` beside it:
+
+```sh
+makepcb-kicad-easyeda board.kicad_pcb --out project.epro2 --editor "C:\path\to\easyeda-pro.exe"
+makepcb-kicad-easyeda board.kicad_pcb --out project.eprj2 --editor "C:\path\to\easyeda-pro.exe"
+```
+
+It needs KiCad (its `kicad-cli` gives the netlist), EasyEDA Pro 4 and Node.js: the drawing is done by the KiCad importer
+inside EasyEDA, which `node` runs from the editor's files. Used from EasyEDA's own menu that importer joins every net that
+has a `PWR_FLAG`, splits a hierarchy into separate schematics and loses keep-outs inside footprints. The command gives it
+copies without those traps, names every wire as KiCad names its net, sets KiCad's clearances, widths, via sizes, net
+classes and pour order, and keeps the file only if the pins agree with KiCad's netlist and the pads, tracks, vias, copper
+shapes, pours, keep-outs, holes, cut-outs and outline with the board. Drawing (silk, symbols' figures, texts) is carried
+over and not compared. Each use of a sheet becomes a page of its own. The KiCad files are not written. It stops on blind
+vias and on files older than KiCad 7. For an `.eprj2` the editor pours and checks as above, and `OPEN_ONLY_HERE` lists the
+nets its own pour leaves open.
+
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
 of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens
 it, and a proposal is added there as one more save. Nets of the
