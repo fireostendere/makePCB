@@ -61,6 +61,8 @@ def test_class_and_custom_rules_land_in_their_tables():
     assert pair["differPairLenTolerMax"] == pytest.approx(49.2126, abs=1e-3)
     assert [round(pair["stroWidth"]["content"][0][k] * 0.0254, 3) for k in ("stroMin", "stroDef")] == [0.18, 0.2]
     assert [round(pair["spacing"]["content"][0][k] * 0.0254, 3) for k in ("spacMin", "spacDef")] == [0.15, 0.25]
+    t.pair(("NET_CLASS", "RF"), {"clearance": 0.2, "diff_pair_width": 0.22, "diff_pair_gap": 0.1}, 0.05, None)
+    assert t.at(("NET_CLASS", "RF"), "DIFFER_ENTAIL")["spacing"]["content"][0]["spacMin"] == pytest.approx(0.1 / 0.0254, abs=1e-4)
     assert list(t.lost) == ["near U1 (clearance)", "inside (track_width)"] and len(t.wider) == 1
 
 

@@ -108,20 +108,42 @@ def stroke(a: Point, b: Point, r: float) -> tuple[Point, ...]:
     return tuple((x + r * math.cos(t), y + r * math.sin(t)) for (x, y), t in ends)
 
 
+CUT = 0.01  # mm: EasyEDA takes an outline with a cut without width, or with rings for holes, for the whole area
+
+
+def _crossings(ring: Sequence[Point], y: float) -> list[tuple[Point, int]]:
+    """Where a horizontal line crosses the edges of a ring, and which edges."""
+    return [((a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), y), k)
+            for k, (a, b) in enumerate(zip(ring, [*ring[1:], ring[0]], strict=True)) if (a[1] > y) != (b[1] > y)]
+
+
 def keyholed(ring: Sequence[Point], holes: Iterable[Sequence[Point]]) -> list[Point]:
-    """One ring for an area with holes: a cut without width leads from the outline into each hole."""
+    """One ring for an area with holes: a narrow cut leads from the outline into each hole. A hole no higher than two
+    cuts is left out."""
     ring = list(ring) if signed_area(ring) > 0 else list(ring)[::-1]
     for hole in sorted(holes, key=lambda h: -max(x for x, _ in h)):
         hole = list(hole)[::-1] if signed_area(hole) > 0 else list(hole)
         i = max(range(len(hole)), key=lambda k: hole[k][0])
-        x, y = hole[i]
-        hits = [((a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), y), k) for k, (a, b) in
-                enumerate(zip(ring, [*ring[1:], ring[0]], strict=True)) if (a[1] > y) != (b[1] > y)]
-        hits = [(p, k) for p, k in hits if p[0] >= x - 1e-9]
-        if not hits:
-            raise ValueError("a hole that is not inside its outline")
-        at, k = min(hits)
-        ring[k + 1:k + 1] = [at, *hole[i:], *hole[:i + 1], at]
+        y, low, high = hole[i][1], min(p[1] for p in hole), max(p[1] for p in hole)
+        if high - low <= 2 * CUT:
+            continue
+        # the cut's two sides, off the corner's own height: neighbours in a row have their corners there too
+        for lower, upper in ((y + a * CUT, y + b * CUT) for a, b in ((1, 2), (-2, -1), (5, 6), (-6, -5), (.5, .75), (-.75, -.5))):
+            if not low < lower < upper < high:
+                continue
+            (into, m), (out, n) = (max(_crossings(hole, side)) for side in (lower, upper))
+            around = [into, *[*hole[m + 1:], *hole[:m + 1]][:(n - m) % len(hole) or len(hole)], out]  # clockwise, the long way
+            ends = [min(((p, k) for p, k in _crossings(ring, q[1]) if p[0] >= q[0] - 1e-9), default=None) for q in (around[0], around[-1])]
+            if ends[0] is None or ends[1] is None:
+                raise ValueError("a hole that is not inside its outline")
+            (into, k), (out, n) = ends[0], ends[1]
+            rest = [*ring[k + 1:], *ring[:k + 1]]  # from the end of the edge the cut leaves by
+            skipped = (n - k) % len(ring)
+            if all(around[0][1] - 1e-9 <= p[1] <= around[-1][1] + 1e-9 for p in rest[:skipped]):
+                ring = [out, *rest[skipped:], into, *around]
+                break
+        else:
+            raise ValueError("no room for a cut from the outline into a hole")
     return ring
 
 
@@ -278,3 +300,11 @@ class Grid:
     def near(self, box: Box, reach: float) -> list[int]:
         found = {i for key in self._span(box, reach) for i in self._cells.get(key, ())}
         return sorted(i for i in found if box_gap(box, self._boxes[i]) <= reach)
+
+
+def opened(ring: Sequence[Point]) -> list[Point]:
+    """The ring with its cuts without width opened: KiCad keeps an area with holes as such a ring."""
+    if len({*ring}) == len(ring):
+        return list(ring)
+    rings = sorted(merged([[ring]]), key=signed_area)
+    return keyholed(rings[-1], rings[:-1]) if len(rings) > 1 and all(signed_area(r) < -1e-6 for r in rings[:-1]) else list(ring)

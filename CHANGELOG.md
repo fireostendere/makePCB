@@ -18,6 +18,7 @@
   `--editor` a pad that only EasyEDA's pour leaves open gets a short track over KiCad's copper.
 - KiCad boards: a custom pad is read as the true outline of its figures, a zone with its holes, a circle written as an arc
   whole, and a round pad by its first size; a hole with a mask opening and no copper is only a hole.
+- `--editor` lists the pours the editor left without copper as `pours_without_copper`.
 - `makepcb-diptrace-easyeda`: a part of several sections and a part that only the board has no longer count as a "Netlist
   Error" in EasyEDA's DRC; what it still reports is a difference between the sheets and the board, listed in
   `source_sheets_and_board_differ`. A pour's distance to the board's edge stands in the table's row for the edge; it stood

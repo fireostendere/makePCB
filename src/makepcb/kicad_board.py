@@ -11,7 +11,7 @@ from typing import Any
 
 from .board_reader import Board, Pad, Pour, Segment, rounded_rectangle
 from .easyeda_pro import _arc, _rings
-from .geom import Point, Shape, keyholed, merged, polygon_area, signed_area, stroke, transform
+from .geom import Point, Shape, keyholed, merged, opened, polygon_area, signed_area, stroke, transform
 from .native_readback import parse
 
 MIL = 0.0254
@@ -92,8 +92,9 @@ def drawn(node: list[Any]) -> tuple[list[Point], bool]:
     return [], False
 
 
-def _land(pad: list[Any], what: str) -> tuple[list[Point], float]:
-    """A pad's copper about its own centre, unturned: points and the radius they are swept with."""
+def _land(pad: list[Any], what: str, holed: set[str]) -> tuple[list[Point], float]:
+    """A pad's copper about its own centre, unturned: points and the radius they are swept with. One with holes is named
+    in `holed`."""
     shape = pad[3]
     w, h = (float(v) for v in _one(pad, "size"))
     if shape == "circle":
@@ -131,7 +132,9 @@ def _land(pad: list[Any], what: str) -> tuple[list[Point], float]:
             shapes += [[stroke(a, b, pen)] for a, b in zip(points, points[1:] + points[:1] * closed)] if pen else []
         rings = sorted(merged(shapes), key=signed_area)
         # shortcut: a pad of several islands keeps the largest, write the others as copper when a real one has them
-        return keyholed(rings[-1], [r for r in rings if signed_area(r) < -1e-6]), 0.0
+        if holes := [r for r in rings if signed_area(r) < -1e-6]:
+            holed.add(what)
+        return keyholed(rings[-1], holes), 0.0
     raise ValueError(f"{what}: a {shape} pad")
 
 
@@ -170,6 +173,7 @@ def read_board(path: Path) -> Board:
     odd: Counter[str] = Counter()
     footprint_copper: list[tuple[str, int, Shape]] = []  # part, copper layer, area
     custom: set[tuple[str, str]] = set()
+    holed: set[str] = set()  # kinds of objects, and pads, with an area that has holes
     fills: list[tuple[str, int, tuple[Point, ...]]] = []  # poured copper: net, layer, outline
 
     def figure(node: list[Any], place: Any, owner: str) -> None:
@@ -187,6 +191,9 @@ def read_board(path: Path) -> Board:
         stroke = _one_list(node, "stroke")
         width = float((_one(stroke, "width") or _one(node, "width") or [0])[0])
         solid = closed and str((_one(node, "fill") or ["no"])[0]) in ("yes", "solid")
+        if solid and len(whole := opened(points)) != len(points):
+            points = whole
+            holed.add("copper shapes" if owner == "copper shape" else "copper in footprints")
         # what converters of drawings leave around an area is no pen
         shape = Shape(tuple(points if solid or not closed else points + points[:1]), 0.0 if solid and width <= 0.01 else width / 2, filled=solid)
         if owner != "copper shape":
@@ -200,7 +207,9 @@ def read_board(path: Path) -> Board:
             on = layers_of(piece) if _one(piece, "layer") else layers
             fills.extend((net_of(node), layer, tuple(_points(piece))) for layer in on or ())
         rings = [r for r in map(_points, _all(node, "polygon")) if len(r) > 2]
-        for ring in [keyholed(rings[0], rings[1:]) if len(rings) > 1 else rings[0]] if rings else ():  # the others are holes
+        for ring in [keyholed(rings[0], rings[1:]) if len(rings) > 1 else opened(rings[0])] if rings else ():  # the others are holes
+            if len(ring) != len(rings[0]):
+                holed.add("keep-outs" if ban else "pours")
             if ban:
                 if _one(ban, "tracks") == ["not_allowed"] and layers != frozenset():
                     keepouts.append((layers, Shape(tuple(ring), filled=True)))
@@ -240,7 +249,7 @@ def read_board(path: Path) -> Board:
             what = f"{refdes}.{pad[1]}"
             if bore:
                 holes.append((spot, bore, refdes))
-            land, radius = _land(pad, what)
+            land, radius = _land(pad, what, holed)
             if pad[3] == "custom":
                 custom.add((refdes, str(pad[1])))
             if not bore:  # a pad without a hole is where its copper is
@@ -290,7 +299,7 @@ def read_board(path: Path) -> Board:
     return Board(path=path, source_sha256=hashlib.sha256(data).hexdigest(), outline=outline, layers=list(range(len(copper))),
                  layer_names=dict(enumerate(copper)), pads=pads, segments=segments, turns=[], pours=pours, texts=[], strokes=[],
                  holes=holes, ratlines=0, ratline_ends=[], clearances={}, silk_clearance=None, class_clearance=None,
-                 stats={"odd": odd, "source": "KiCad", "footprint_copper": footprint_copper, "custom": custom, "fills": fills,
+                 stats={"odd": odd, "source": "KiCad", "footprint_copper": footprint_copper, "custom": custom, "fills": fills, "holed": holed,
                                         "cutouts": rings,
                                         "bottom_components": sum(under for _, under in footprints.values()),
                                         "arc_segments_as_chords": sum(s.arc for s in segments), "outline_arcs_as_chords": 0,

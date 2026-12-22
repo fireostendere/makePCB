@@ -14,7 +14,7 @@ import pytest
 from makepcb import easyeda_pro, kicad_easyeda
 from makepcb.board_reader import Pad
 from makepcb.easyeda_editor import _bare_pours, _open_pads
-from makepcb.geom import Shape, box_of, keyholed, merged, polygon_area, signed_area
+from makepcb.geom import CUT, Shape, box_of, keyholed, merged, opened, polygon_area, signed_area
 from makepcb.kicad_board import read_board
 from makepcb.kicad_easyeda import (KEY, TWIN, Copies, Mended, _pack, _records, _text, as_on_sheets, bridges, contents, convert, main,
                                    read_source, touching)
@@ -284,7 +284,12 @@ def test_outline_of_shapes_that_overlap():
     assert signed_area(outline) == pytest.approx(7) and box_of(outline) == (0, 0, 3, 3)
     around, hole = sorted(merged([[square(0, 0, 4), square(1, 1, 2)]]), key=signed_area, reverse=True)
     assert (signed_area(around), signed_area(hole)) == pytest.approx((16, -4))
-    assert polygon_area(keyholed(around, [hole])) == pytest.approx(12)
+    ring = keyholed(around, [hole])  # EasyEDA takes the hole for copper unless the cut into it has a width
+    assert polygon_area(ring) == pytest.approx(12 - CUT) and len({*ring}) == len(ring)
+    pair = keyholed(square(0, 0, 9), [square(1, 1, 2), square(5, 1, 2)])  # two in a row, corners at one height
+    assert polygon_area(pair) == pytest.approx(81 - 8, abs=5 * CUT) and len({*pair}) == len(pair)
+    slit = [(4, 3), (4, 4), (0, 4), (0, 0), (4, 0), (4, 3), (3, 3), (3, 1), (1, 1), (1, 3), (3, 3)]  # as KiCad keeps it
+    assert polygon_area(opened(slit)) == pytest.approx(12 - CUT) and opened(square(0, 0, 2)) == square(0, 0, 2)
 
 
 PAD = '(pad "9" smd custom (at 0 0) (size 0.2 0.2) (layers "F.Cu") (options (anchor rect)) (primitives {}) (uuid "0"))'
@@ -307,7 +312,7 @@ def test_figures_kicad_has_and_the_importer_misreads(tmp_path):
     assert polygon_area(mine.shape.points) == pytest.approx(.9 * 1 + .02 + 2.2 * 1.2, abs=.02)
     disc = next(p for p in b.pads if p.copper and p.net == "GND")
     assert disc.shape.box == pytest.approx((60, -51, 62, -49), abs=.01)
-    assert polygon_area(b.pours[0].outline) == pytest.approx(12)
+    assert polygon_area(b.pours[0].outline) == pytest.approx(12, abs=2 * CUT) and b.stats["holed"] == {"pours"}
     assert (2.0, "P1") in {(size, owner) for _, size, owner in b.holes}
     hole = Copies.bare_hole('(pad "" np_thru_hole circle (at 9 9) (size 3 3) (drill 2) (layers "*.Mask") (uuid "2"))')
     assert '(size 2 2) (solder_mask_margin 0.5)' in hole and '(layers "*.Cu" "*.Mask")' in hole
@@ -360,6 +365,18 @@ def test_symbols_that_are_no_parts(tools, tmp_path):
     assert {s[1]: ["power"] in s for s in library[1:] if s[1].startswith("x:")} == {"x:LOGO": True, "x:VCC": True, "x:FLG": False}
 
 
+def test_edge_check_switched_off_in_kicad(tools, tmp_path):
+    board = changed_board(tmp_path)
+    settings = board.with_suffix(".kicad_pro")
+    settings.write_text(settings.read_text().replace('{"rules":', '{"rule_severities": {"copper_edge_clearance": "ignore"}, "rules":', 1))
+    convert(board, tmp_path / "mini.epro2", "", kicad_cli="kicad-cli")
+    with zipfile.ZipFile(tmp_path / "mini.epro2") as archive:
+        rule = next(f["ruleContext"] for h, f in _records(archive.read("mini.epru").decode())
+                    if h["type"] == "RULE" and json.loads(h["id"])[1] == "SAFE" and f["ruleState"] == "DEFAULT")
+    edge = rule["safeSpacing"][0]["content"][11]
+    assert edge[0] == 0 and round(edge[7] * 0.0254, 3) == 0.4  # a pour keeps its distance even so
+
+
 def test_height_of_a_part_has_its_unit(tools, tmp_path):
     value = '(property "Value" "x"'
     copies = Copies(read_source(changed_board(tmp_path, (value, '(property "Height" "0.75" (at 0 0 0) (layer "F.Fab")) ' + value)), "", tmp_path))
@@ -402,6 +419,7 @@ def test_short_track_where_the_pour_of_kicad_is_copper(tools):
     assert track.a == (.5, .5) and 3 < track.b[0] < 4 and (track.net, track.width) == ("GND", .25)  # the third has no way
     # all three open: the way leads to the editor's own copper instead, around the corner of KiCad's
     way = bridges(source, {0: 1, 1: 2}, [*lone, ("U9", "1", (3.5, .5))], {("GND", 1): [[square(2, 2, 1)]]})
+    assert all(s.width >= min(t.width for t in source.sent.segments) for s in way)
     assert way[0].a == (.5, .5) and max(s.b[1] for s in way) > 2 and all(s.b[1] < 1.5 or s.b[0] > 1.8 for s in way)
     tree = [{"name": "Connection Error", "list": [{"errorType": "Connection Error", "obj1": {"suffix": "(GND): U1_29"},
                                                    "explanation": {"errData": {"position": {"x": 100, "y": -200}}}}]}]
@@ -409,12 +427,12 @@ def test_short_track_where_the_pour_of_kicad_is_copper(tools):
 
 
 def test_pours_the_editor_left_empty_are_named(tmp_path):
-    """Right after the import no pour holds copper; a busy editor may save the project like that."""
+    """Right after the import no pour holds copper."""
     records = _records(imported())
     _pack(tmp_path / "bare.epro2", "bare", _text(records))
-    bare, pours = _bare_pours(tmp_path / "bare.epro2")
-    assert pours == len(bare) > 0 and all(name.startswith("GND on layer") for name in bare)
+    bare = _bare_pours(tmp_path / "bare.epro2")
+    assert len(bare) == sum(h["type"] == "POUR" for h, _ in records) and all(name.startswith("GND on layer") for name in bare)
     at, ident = next((i, h["id"]) for i, (h, _) in enumerate(records) if h["type"] == "POUR")
     records.insert(at + 1, [{"type": "POURED", "ticket": 1, "id": json.dumps(["POURED", ident])}, {"pourFill": [{"path": [[0, 0]]}]}])
     _pack(tmp_path / "full.epro2", "full", _text(records))
-    assert len(_bare_pours(tmp_path / "full.epro2")[0]) == pours - 1
+    assert len(_bare_pours(tmp_path / "full.epro2")) == len(bare) - 1

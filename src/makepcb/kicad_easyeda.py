@@ -46,7 +46,7 @@ from .native_readback import parse
 from .schematic_reader import Pin
 from .xml_load import parse_xml, read_bytes
 
-REACH, STEP = 4.0, 0.05  # mm: how far a short track goes for a pad the pour leaves open, and the grid it is looked for on
+REACH, STEP = 4.0, 0.025  # mm: how far a short track goes for a pad the pour leaves open, and the grid it is looked for on
 DUST = 0.005  # mm: the importer drops tracks shorter than about this
 ESCAPED = {"{slash}": "/", "{backslash}": "\\", "{colon}": ":", "{lt}": "<", "{gt}": ">", "{bar}": "|", "{space}": " "}
 KICAD_7 = 20221018  # a board of KiCad 7 or newer says this version or a later one
@@ -964,10 +964,11 @@ class Mended:
 
     def mend_board(self) -> None:
         """What the importer drew otherwise than KiCad has it is drawn anew: each kind of object that differs whole."""
-        there = self.read()
-        if board_off(self.source.sent, there).keys() & {"pads", "holes", "areas of custom pads"} and self.mend_pads(there):
+        there, holed = self.read(), self.source.sent.stats["holed"]  # EasyEDA misreads areas with holes as the importer writes them
+        kinds = {"copper shapes", "copper in footprints", "keep-outs", "pours"}
+        if (board_off(self.source.sent, there).keys() & {"pads", "holes", "areas of custom pads"} or holed - kinds) and self.mend_pads(there):
             there = self.read()
-        off = board_off(self.source.sent, there)
+        off = {**dict.fromkeys(sorted(holed & kinds), []), **board_off(self.source.sent, there)}
         b, ids, (_, records) = self.source.sent, self.ids, *self.of("PCB")
         copper = {*ids.values()}
 
@@ -1052,7 +1053,9 @@ class Mended:
                 centre = transform((pad["centerX"] * MIL, pad["centerY"] * MIL), at=at, angle=turn, flip_y=under)
                 ours, theirs = (min(side[ref, str(pad["num"])], key=lambda p: math.dist(p.shape.centre(), centre), default=None)
                                 for side in sides)
-                if ours is None or theirs is None or max(abs(a - b) for a, b in zip(
+                if ours is None or theirs is None:
+                    continue
+                if f"{ref}.{pad['num']}" not in self.source.sent.stats["holed"] and max(abs(a - b) for a, b in zip(
                         (*ours.at, *ours.shape.box, ours.hole, area(ours)), (*theirs.at, *theirs.shape.box, theirs.hole, area(theirs)))) < 2e-3:
                     continue
                 points, r = [inside(p) for p in ours.shape.points], ours.shape.radius / MIL
@@ -1078,7 +1081,8 @@ class Mended:
 
     def rules(self) -> None:
         """KiCad's clearances, widths, vias, net classes, pairs and custom rules: the importer leaves EasyEDA's defaults."""
-        b, limits = self.source.sent, ((self.source.settings.get("board") or {}).get("design_settings") or {}).get("rules") or {}
+        b, design = self.source.sent, (self.source.settings.get("board") or {}).get("design_settings") or {}
+        limits = design.get("rules") or {}
         kinds = {c["name"]: c for c in (self.source.settings.get("net_settings") or {}).get("classes") or []}
         usual, floor = kinds.get("Default") or {}, float(limits.get("min_clearance") or 0.0)
         safe = max(float(usual.get("clearance") or 0.2), floor)
@@ -1089,13 +1093,14 @@ class Mended:
         if len(around) > 1:
             self.source.changed[f"pours keep {', '.join(f'{v:g}' for v in sorted(around))} mm: all pour by {pour:g} mm"] += 1
         edge = limits.get("min_copper_edge_clearance")
+        bare = 0.0 if (design.get("rule_severities") or {}).get("copper_edge_clearance") == "ignore" else edge  # for copper but pours
 
         def spacing(context: dict[str, Any], gap: float) -> None:
             fit_rule("SAFE", context, b, gap, max(pour, gap), float(edge or max(pour, gap)))
-            if edge is not None:  # one for all copper, may be 0
+            if bare is not None:  # one for all copper, may be 0
                 rows = context["safeSpacing"][0]["content"]
                 for i in kicad_rules.EDGES:
-                    rows[i][:7] = [_m(float(edge))] * 7
+                    rows[i][:7] = [_m(float(bare))] * 7
 
         (_, records), = self.of("PCB")
         base: dict[str, dict[str, Any]] = {}
@@ -1217,6 +1222,7 @@ def bridges(source: Source, ids: dict[int, int], pads: list[tuple[str, str, Poin
     """Short tracks from pads EasyEDA's pour leaves open to the largest island of its pour or to a pad of the net, where
     KiCad's own pour is copper all the way: EasyEDA lays no spokes between neighbouring pads, and fills fewer corners."""
     b, found = source.sent, []
+    thin = min((s.width for s in b.segments), default=0.15)  # the board's rule is set by its narrowest track
     waiting = [min((p for p in b.pads if p.part and (p.owner, p.number) == (ref, number) and p.net), default=None,
                    key=lambda p: math.dist(p.shape.centre(), at)) for ref, number, at in pads]
     for pad in filter(None, waiting):
@@ -1226,8 +1232,8 @@ def bridges(source: Source, ids: dict[int, int], pads: list[tuple[str, str, Poin
             pour = [[list(ring)] for net, on, ring in b.stats["fills"] if on == layer and source.net(net) == pad.net]
             near = [p.shape for p in b.pads if p not in waiting and p.net == pad.net and (p.layers is None or layer in p.layers)
                     and distance(p.shape, pad.shape) < REACH]
-            if path := _path_on(pour, [pad.shape, *near], goal, near, pad.shape.centre(), min(
-                    0.25, pad.shape.box[2] - pad.shape.box[0], pad.shape.box[3] - pad.shape.box[1])):
+            if path := _path_on(pour, [pad.shape, *near], goal, near, pad.shape.centre(), (max(thin, min(
+                    0.25, pad.shape.box[2] - pad.shape.box[0], pad.shape.box[3] - pad.shape.box[1])), thin)):
                 width, points = path
                 found += [Segment(pad.net or "", layer, width, p, q, len(b.segments) + len(found) + i)
                           for i, (p, q) in enumerate(pairwise(points))]
@@ -1236,8 +1242,8 @@ def bridges(source: Source, ids: dict[int, int], pads: list[tuple[str, str, Poin
 
 
 def _path_on(pour: list[Island], lands: list[Shape], goal: list[Island], ends: list[Shape], start: Point,
-             width: float) -> tuple[float, list[Point]] | None:
-    """A way for a track of `width`, or of a narrower one, from `start` over copper to where the goal is copper."""
+             widths: tuple[float, float]) -> tuple[float, list[Point]] | None:
+    """A way for a track of the first of `widths`, or else of the second, from `start` over copper to where the goal is copper."""
     n = int(REACH / STEP)
     spot = lambda c: (start[0] + c[0] * STEP, start[1] + c[1] * STEP)  # noqa: E731
 
@@ -1254,7 +1260,7 @@ def _path_on(pour: list[Island], lands: list[Shape], goal: list[Island], ends: l
         return inside
 
     copper, target = cells(pour, lands), cells(goal, ends)
-    for wide in (width, min(width, 0.15)):
+    for wide in widths:
         r = wide / 2 / STEP
         pen = [(i, j) for i in range(-int(r + 1), int(r + 2)) for j in range(-int(r + 1), int(r + 2)) if math.hypot(i, j) <= r + 0.5]
         fits = lambda c, on: all((c[0] + i, c[1] + j) in on for i, j in pen)  # noqa: B023, E731

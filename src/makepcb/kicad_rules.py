@@ -125,10 +125,12 @@ class Tables:
         self.at(("NET_CLASS", name), "TRACK")["track"]["content"][0]["stroDef"] = _m(float(fields.get("track_width") or 0.25))
 
     def pair(self, scope: Scope, fields: dict[str, Any], floor: float, narrowest: float | None) -> None:
-        """How the pairs of a class are laid. KiCad's DRC asks their copper for no more than the class's clearance."""
+        """How the pairs of a class are laid. Between the two tracks KiCad's DRC asks for the class's clearance or for the
+        pair's gap, whichever is less."""
         table = self.at(scope, "DIFFER_ENTAIL")
         width = float(fields.get("diff_pair_width") or fields.get("track_width") or 0.2)
         gap = max(float(fields.get("clearance") or self.safe), floor)
+        gap = max(min(gap, float(fields.get("diff_pair_gap") or gap)), floor)
         table["stroWidth"]["content"][0].update(stroMin=_m(min(width, narrowest or width)), stroDef=_m(width))
         table["spacing"]["content"][0].update(spacMin=_m(gap), spacDef=_m(max(gap, float(fields.get("diff_pair_gap") or gap))))
         table["differPairLenTolerMax"] = FREE
