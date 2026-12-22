@@ -1,0 +1,655 @@
+{
+ "schema": "placer_artifacts/1",
+ "generated_utc": "2026-12-19T23:56:23Z",
+ "purpose": "Roadmap M3.5: pointers and hashes of the original makePCB learned placer/tester artifacts that live outside the repo (WSL). No weights, no board data.",
+ "host": "WSL",
+ "python": "$PCB_TRAIN_VENV/bin/python (run with LD_LIBRARY_PATH=/opt/rocm/lib)",
+ "dataset": {
+  "version": "v2",
+  "records": "$PCBDATA/data/v2_boards.jsonl.gz",
+  "split": "$PCBDATA/data/v2/split.tsv",
+  "split_sha256": "3c6e0f26ee62b919d5aca84e1847f7ebbdd3c347ae0986b14252dca72932b643",
+  "records_sha256": "22c47cc3a5ad7a899f52c804306cfbfd19b0d98a3b4996806a221cf9f9836cd6",
+  "split_counts": {
+   "train": 143870,
+   "val": 8532,
+   "test": 7249
+  },
+  "prepared_dir": "$PCBDATA/data/v2_prep",
+  "prepared_files": 67,
+  "prepared_listing_sha256": "a9cff9960738ec4794250a6f824b466d26e1f9e350851391308d215ae404b94a",
+  "prepared_listing_note": "sha256 of `cd data/v2_prep && find . -type f | sort | xargs sha256sum`",
+  "note": "'v2' is the directory/file naming; the records' own `v` field is the KiCad file version, not a dataset version"
+ },
+ "feature_normalisation": {
+  "stored_in_checkpoint": false,
+  "stored_in_prep_output": false,
+  "where": "computed per board in train/prep.py board_arrays(): centre on the board box, divide by half the longer side (coordinates in [-1,1]); fixed constants in train/model.py (pin_off*4, pin_size*10, fourier features, log1p(npads)); no dataset-wide mean/std exists",
+  "needed_to_reproduce": [
+   "train/prep.py",
+   "train/model.py"
+  ]
+ },
+ "artifacts": [
+  {
+   "role": "placer_model_code",
+   "path": "$PCBDATA/train/model.py",
+   "bytes": 15534,
+   "sha256": "5929eba4360a1596c5c00b42194992cb18937e36d6d70bcda13e63f302b2016a",
+   "mtime_utc": "2026-12-13T00:53:56Z",
+   "note": "Placer (diffusion), Tester, Encoder, collate; no dataset statistics inside"
+  },
+  {
+   "role": "feature_prep_and_normalisation_code",
+   "path": "$PCBDATA/train/prep.py",
+   "bytes": 7790,
+   "sha256": "2f6f54cdea95502b6893df1789ca6e560bfcbade8866dcb1eadb04c79e4c8235",
+   "mtime_utc": "2026-12-12T03:36:15Z",
+   "note": "board_arrays(): per-board centring and scaling by half the longer side, fixed constants (COURTYARD 0.25mm, MAX_PARTS 256, MAX_PINS 4096); imports GROUND_NAME from the makePCB repo with a regex fallback"
+  },
+  {
+   "role": "placer_train_code",
+   "path": "$PCBDATA/train/train_placer.py",
+   "bytes": 12226,
+   "sha256": "dcc71741e9d85b16e274438d32c812d3057183ce6e641a689bfbbde129ab7cba",
+   "mtime_utc": "2026-12-12T22:22:25Z"
+  },
+  {
+   "role": "tester_train_code",
+   "path": "$PCBDATA/train/train_tester.py",
+   "bytes": 7077,
+   "sha256": "0bee9823acb9b9ee6f70c2a2d86bef4c8c89e40b3055ad9fa90317bf68bbf92e",
+   "mtime_utc": "2026-12-12T06:21:45Z"
+  },
+  {
+   "role": "sampler_code",
+   "path": "$PCBDATA/train/sample_placements.py",
+   "bytes": 8077,
+   "sha256": "61119ce2349dc5bb32bc5635092d804f3fda48995264cda53412847129749b55",
+   "mtime_utc": "2026-12-13T00:55:09Z",
+   "note": "hard-codes device cuda; not runnable on CPU as a CLI"
+  },
+  {
+   "role": "placer_checkpoint_v2_placer_best",
+   "path": "$PCBDATA/train/runs/v2_placer/best.pt",
+   "bytes": 170445485,
+   "sha256": "8434126fdfa7d8d64ee18a7f013a76c66227925a5b38566007ab6ac8a3de19fa",
+   "mtime_utc": "2026-12-12T11:48:23Z",
+   "note": "keys: args,best,ema,model,opt,step; sampling uses ema"
+  },
+  {
+   "role": "placer_checkpoint_v2_placer_last",
+   "path": "$PCBDATA/train/runs/v2_placer/last.pt",
+   "bytes": 170445485,
+   "sha256": "7ed6cd80879200792fe84603d1c714267dc38e832c936237a41e5b6c4397a318",
+   "mtime_utc": "2026-12-12T11:48:22Z"
+  },
+  {
+   "role": "placer_args_v2_placer",
+   "path": "$PCBDATA/train/runs/v2_placer/args.json",
+   "bytes": 215,
+   "sha256": "0e296bf6251c1735104405a6f06688e0d3ccb72a2306b2a4ee667e53e517255a",
+   "mtime_utc": "2026-12-12T05:41:04Z"
+  },
+  {
+   "role": "placer_log_v2_placer",
+   "path": "$PCBDATA/train/runs/v2_placer/log.jsonl",
+   "bytes": 71312,
+   "sha256": "7400e1724b54bd569ae0cb678b2d0284dd3e4ce121e517bb00577ea671388a2c",
+   "mtime_utc": "2026-12-12T11:48:22Z"
+  },
+  {
+   "role": "placer_checkpoint_v2_placer_cond_best",
+   "path": "$PCBDATA/train/runs/v2_placer_cond/best.pt",
+   "bytes": 170448473,
+   "sha256": "e8c6d85720aa0d1232bf5da92ed42b53f799faebe1a4305e04d89f7c74e101c1",
+   "mtime_utc": "2026-12-13T00:51:39Z",
+   "note": "fine-tuned from v2_placer/best.pt with cond=True (fixed parts); 40000 steps"
+  },
+  {
+   "role": "placer_checkpoint_v2_placer_cond_last",
+   "path": "$PCBDATA/train/runs/v2_placer_cond/last.pt",
+   "bytes": 170448473,
+   "sha256": "aba388e5a52e7b2eb0fe946ee284c376588557f3434d3d49915cd6603c7c44b5",
+   "mtime_utc": "2026-12-13T00:51:39Z"
+  },
+  {
+   "role": "placer_args_v2_placer_cond",
+   "path": "$PCBDATA/train/runs/v2_placer_cond/args.json",
+   "bytes": 270,
+   "sha256": "fa63a481cf388489a40e30d85c0801a1a8386ccb8b048a27e885908950f5e35d",
+   "mtime_utc": "2026-12-12T22:23:16Z"
+  },
+  {
+   "role": "placer_log_v2_placer_cond",
+   "path": "$PCBDATA/train/runs/v2_placer_cond/log.jsonl",
+   "bytes": 26028,
+   "sha256": "1232cf11b59c40ca2773abc4dc52731499917e8a3b794f01c53a4ae969fdc440",
+   "mtime_utc": "2026-12-13T00:51:38Z"
+  },
+  {
+   "role": "tester_checkpoint_tester_v1_best",
+   "path": "$PCBDATA/train/runs/tester_v1/best.pt",
+   "bytes": 42348179,
+   "sha256": "1240a6119bcb6aff59dc7ea69b3cf91d9353e12a2173d6740c06a81de67aae4f",
+   "mtime_utc": "2026-12-12T12:02:04Z",
+   "note": "keys: epoch,layers,model,row; layers=8; epoch 16"
+  },
+  {
+   "role": "tester_checkpoint_tester_v1_last",
+   "path": "$PCBDATA/train/runs/tester_v1/last.pt",
+   "bytes": 42348179,
+   "sha256": "47730fdc9e4ea9e4d390d1defb6af0d34ceae94d59a306b4a0eea540ba00b8ad",
+   "mtime_utc": "2026-12-12T12:02:45Z"
+  },
+  {
+   "role": "tester_log_tester_v1",
+   "path": "$PCBDATA/train/runs/tester_v1/log.jsonl",
+   "bytes": 4623,
+   "sha256": "a625f5ec71e8050938a6f7f30a10b62a0d9cdde687fbf1a10af804cea30973e4",
+   "mtime_utc": "2026-12-12T12:02:45Z"
+  },
+  {
+   "role": "dataset_v2_board_records",
+   "path": "$PCBDATA/data/v2_boards.jsonl.gz",
+   "bytes": 943256627,
+   "sha256": "22c47cc3a5ad7a899f52c804306cfbfd19b0d98a3b4996806a221cf9f9836cd6",
+   "mtime_utc": "2026-12-12T04:06:58Z",
+   "note": "extract.py output; one JSON record per board; input of prep.py"
+  },
+  {
+   "role": "dataset_v2_split",
+   "path": "$PCBDATA/data/v2/split.tsv",
+   "bytes": 12617464,
+   "sha256": "3c6e0f26ee62b919d5aca84e1847f7ebbdd3c347ae0986b14252dca72932b643",
+   "mtime_utc": "2026-12-12T04:11:43Z",
+   "note": "path<TAB>train|val|test; 143870 train, 8532 val, 7249 test (159651 rows)"
+  },
+  {
+   "role": "bench_code",
+   "path": "$PCBDATA/bench/bench.py",
+   "bytes": 14681,
+   "sha256": "08f23209f04daa83945c86f2f0dded486423861b377d03905deee39aa8fafd76",
+   "mtime_utc": "2026-12-12T22:05:33Z"
+  },
+  {
+   "role": "bench_report_code",
+   "path": "$PCBDATA/bench/report.py",
+   "bytes": 6122,
+   "sha256": "8e3bc9625515b9dfe202c031fdb900757dd4b87fd0be336be1d6d6c38aaeb27b",
+   "mtime_utc": "2026-12-12T22:06:49Z"
+  },
+  {
+   "role": "bench_labels_code",
+   "path": "$PCBDATA/bench/labels.py",
+   "bytes": 8260,
+   "sha256": "38f9e63355c71ec89114a9e290dafe5042cfe9cd1f7b095d0f6cf8140cccb53f",
+   "mtime_utc": "2026-12-12T22:02:51Z"
+  },
+  {
+   "role": "bench_hints_code",
+   "path": "$PCBDATA/bench/make_hints.py",
+   "bytes": 2851,
+   "sha256": "4d857fd165eee27b88c6362327e071cdefeec9ddb39dbd19a4b54d9c4855a13a",
+   "mtime_utc": "2026-12-12T22:06:39Z"
+  }
+ ],
+ "prepared_data_files": [
+  {
+   "file": "packed_train/box.npy",
+   "sha256": "df7d1c95fc14ef5b84c03e0a327310f041e787424c4419726c1da66e586ea43a"
+  },
+  {
+   "file": "packed_train/box.offs.npy",
+   "sha256": "b66203fc0198b4a0ea5afe232152248c5c3cda0d6a62c0dd16ac58f37cb40021"
+  },
+  {
+   "file": "packed_train/net_ground.npy",
+   "sha256": "bb824693f402bcb6b5a32708599f820bb7d3d8c85ce77d37baa8993829602f62"
+  },
+  {
+   "file": "packed_train/net_ground.offs.npy",
+   "sha256": "109253a6e77c1a3d7dc79e2192eff2ca1d553321eb1917b1af32394c6a62d45f"
+  },
+  {
+   "file": "packed_train/part_local_mid.npy",
+   "sha256": "258ef29cc17aae2c0a4fe4aa05c3ff0f9b04c907654d71cce2b14f3a8ddf3bff"
+  },
+  {
+   "file": "packed_train/part_local_mid.offs.npy",
+   "sha256": "13914ef840a3ff5684d2470d3d6b2a2760a98277931902d90098a77f2985b5e6"
+  },
+  {
+   "file": "packed_train/part_npads.npy",
+   "sha256": "ffaaf8b93524536dbf8e066533ce8a2de67f5a35573bb22ae7b74bfceb2f04ef"
+  },
+  {
+   "file": "packed_train/part_npads.offs.npy",
+   "sha256": "13914ef840a3ff5684d2470d3d6b2a2760a98277931902d90098a77f2985b5e6"
+  },
+  {
+   "file": "packed_train/part_side.npy",
+   "sha256": "cc7593505b68b939214e5ad89e20ba4b737126be899448e94052907c27d8891f"
+  },
+  {
+   "file": "packed_train/part_side.offs.npy",
+   "sha256": "13914ef840a3ff5684d2470d3d6b2a2760a98277931902d90098a77f2985b5e6"
+  },
+  {
+   "file": "packed_train/part_size.npy",
+   "sha256": "2504f066de88d66413157f8665f804dad94d3fed3451e0ae1b436505d5fd2c7a"
+  },
+  {
+   "file": "packed_train/part_size.offs.npy",
+   "sha256": "13914ef840a3ff5684d2470d3d6b2a2760a98277931902d90098a77f2985b5e6"
+  },
+  {
+   "file": "packed_train/part_state.npy",
+   "sha256": "f87b42be04594096c646d344f223dbbe75217effccb18ffc10602e250fd3aed6"
+  },
+  {
+   "file": "packed_train/part_state.offs.npy",
+   "sha256": "13914ef840a3ff5684d2470d3d6b2a2760a98277931902d90098a77f2985b5e6"
+  },
+  {
+   "file": "packed_train/paths.txt",
+   "sha256": "df9df976b31aa9f91bd741f4c2a874d22f7d08b3aa3b90c75a9046b8e0cae6d7"
+  },
+  {
+   "file": "packed_train/pin_kind.npy",
+   "sha256": "01774086072080d3a016d3edf41e15fddb204e418a6c066d34a398b69cb5c876"
+  },
+  {
+   "file": "packed_train/pin_kind.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "packed_train/pin_net.npy",
+   "sha256": "0e9f9e44e213b7724f69c224e4438a40a37ecd0fc6d50ad659394521565d2fcb"
+  },
+  {
+   "file": "packed_train/pin_net.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "packed_train/pin_off.npy",
+   "sha256": "ada56020843468b89169b41fe00b63287533476d53d2d4cf82dce7646da12e34"
+  },
+  {
+   "file": "packed_train/pin_off.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "packed_train/pin_part.npy",
+   "sha256": "e19a172e5625c162a423e456eeb21ad088e1f806d84838e3263dedd9ffdde7df"
+  },
+  {
+   "file": "packed_train/pin_part.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "packed_train/pin_size.npy",
+   "sha256": "55d0c0cb67670f44b039129d5c0ccaeca65de7dc1e8d16de060f2c8cabd14ee6"
+  },
+  {
+   "file": "packed_train/pin_size.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "packed_train/pin_turn.npy",
+   "sha256": "0e8b40523690d0e86e86c52ea55633746aad68cf0607f510efb933e7da190916"
+  },
+  {
+   "file": "packed_train/pin_turn.offs.npy",
+   "sha256": "be37a055c7d411c48d304c908cd53cdf34301d72183b364ba280028f8bd4c4d2"
+  },
+  {
+   "file": "test_000.pkl",
+   "sha256": "5c68ea814dfd3fda10f00614ed70a3afad6c151f48564e2cc440fb9f58f056d7"
+  },
+  {
+   "file": "test_001.pkl",
+   "sha256": "938f82180113ed5a19c4b5f29cff18656f58f93ad06ed756412545fcbdbc4181"
+  },
+  {
+   "file": "train_000.pkl",
+   "sha256": "8cce8e3ec41eb2bc62d5c828c847faa69e47783a39ddf9628ffa24bbf815ceb0"
+  },
+  {
+   "file": "train_001.pkl",
+   "sha256": "2c748dfab6dca79d083be47e6e25d431066966c0f9f5599b26e035e5604996b1"
+  },
+  {
+   "file": "train_002.pkl",
+   "sha256": "f42ca070876114de43150ce2d7ac981df26510e3137f4f9b0629d121b2d14031"
+  },
+  {
+   "file": "train_003.pkl",
+   "sha256": "284143ed21207be4a4e26a3f119465be5cab27e264dcb83dac55bdb42a9ce07a"
+  },
+  {
+   "file": "train_004.pkl",
+   "sha256": "20b91dc53a01ec6f5b3208086dd41955de3aaacd051cf640266549ae019fcea4"
+  },
+  {
+   "file": "train_005.pkl",
+   "sha256": "1c7615a8ea35198faa5b1ff095a535282514c9c9ff5189f00e1ebe38200dc88d"
+  },
+  {
+   "file": "train_006.pkl",
+   "sha256": "0753b8b3d2c56c8780eecebaabef36bbb815587b49040d0ced0a4ea0189d21ab"
+  },
+  {
+   "file": "train_007.pkl",
+   "sha256": "9a886eee8ff139bbb4138fd87804137231ff54c8447a6fbf55e1bd62e8050c2c"
+  },
+  {
+   "file": "train_008.pkl",
+   "sha256": "d77a39e772759c438be12e7171118c9b7316d5b7e5352e09d771a03e21911c04"
+  },
+  {
+   "file": "train_009.pkl",
+   "sha256": "2d301ad5bd56034918b4e45acadca28f4c5b9a5f10e3f67d199f60044bb724b8"
+  },
+  {
+   "file": "train_010.pkl",
+   "sha256": "d907998c25165b4b1ef7964ce34e146b4df9b285e6f72f840209de753313fc86"
+  },
+  {
+   "file": "train_011.pkl",
+   "sha256": "c6cbc3595d78050306615a0d51206fead8d99528095545a38b3f693993f8f0a6"
+  },
+  {
+   "file": "train_012.pkl",
+   "sha256": "b5d0b80c2deb2a339fca8d6bf42d06a1eb50cb0ae093e449e8a19688a9a97ba4"
+  },
+  {
+   "file": "train_013.pkl",
+   "sha256": "9a05f7653b025353ebec489ec5d2b8b90f320dc47299ad25e1cf31f709496e9e"
+  },
+  {
+   "file": "train_014.pkl",
+   "sha256": "00eaac3ca6aed80cc3b6e7ab7cec9835231c5c55e34295e2bfd21a0339cad12d"
+  },
+  {
+   "file": "train_015.pkl",
+   "sha256": "fc061fdc7bdfa4047d7affe22d3649077fc651bc2786bb42166436af4e2dcf56"
+  },
+  {
+   "file": "train_016.pkl",
+   "sha256": "76de786318971aabdc241007d6b98e4085537a40ef4bf97879661b076df186fc"
+  },
+  {
+   "file": "train_017.pkl",
+   "sha256": "ef3d495c78fe16919d9693da04c99f9ddc1738fab12d0f3c7ca2d3afdb77578a"
+  },
+  {
+   "file": "train_018.pkl",
+   "sha256": "2933d41f790d6e8165d9fb1922551dec43d3124ad8fabbe0fe4a7b7000c62573"
+  },
+  {
+   "file": "train_019.pkl",
+   "sha256": "0032afabe00e200ef23724d7a099ff55e5accb39d6cc8cf9f4761099b07f1d21"
+  },
+  {
+   "file": "train_020.pkl",
+   "sha256": "75d2bfe1064ec412e6a64214a28cb485d073b6855dd9a70f8411f1c006ffa7ac"
+  },
+  {
+   "file": "train_021.pkl",
+   "sha256": "918d3aa16c6580be6f4624eaeb7c4af9cfc39b5b17c5c6c140557f7ad578a06f"
+  },
+  {
+   "file": "train_022.pkl",
+   "sha256": "47c3e5c2c8e9e24ac249784733f5f89e5ae1e2c3a7add56374b61c0c1dee457b"
+  },
+  {
+   "file": "train_023.pkl",
+   "sha256": "959e08d06db5a9d12a273a2a92effd89c248c1199a172accdfa31e4c0278de8e"
+  },
+  {
+   "file": "train_024.pkl",
+   "sha256": "fb015378bca123440e2759ac598fa3709c44f71eb1f10bfabc1f4a8fdafbb199"
+  },
+  {
+   "file": "train_025.pkl",
+   "sha256": "88b1b67e66f6876efd92ed8e6c3538711182a84afae6fc5229e7f85cae4ee6f1"
+  },
+  {
+   "file": "train_026.pkl",
+   "sha256": "f486127ac95bf624ae60ee1bf5887ff37fea21428e78b2d8d70a7e6572752782"
+  },
+  {
+   "file": "train_027.pkl",
+   "sha256": "e09689001eeb4a0952ac9663735641cbf19c9ccb0820bf00f7ec5ac9bb7461e4"
+  },
+  {
+   "file": "train_028.pkl",
+   "sha256": "0546db66c8dfcf36418655d03dbbb285d157d3e55d87513d8c858696d9e83632"
+  },
+  {
+   "file": "train_029.pkl",
+   "sha256": "f785fcfd0e9ac683355a5b549387743d695c3566d0a867f6d3bff02c50de51d0"
+  },
+  {
+   "file": "train_030.pkl",
+   "sha256": "6cb60ec2d07361386dd2c0014fe731694f1cfe6fb77ba61df6b33d8dd6d95e7c"
+  },
+  {
+   "file": "train_031.pkl",
+   "sha256": "509a6e001c766d0330ecf01431779bf6a4f3e0f05f1a59ee48cd94fd90c074b5"
+  },
+  {
+   "file": "train_032.pkl",
+   "sha256": "574dcf78c9dbe728ee6381e42444bc3a9deae2f0641d2a82c31387c07215fe17"
+  },
+  {
+   "file": "train_033.pkl",
+   "sha256": "cfd2bd1e469ce0018b7384ed9358df104fd38405576db73522848b1f9c67d742"
+  },
+  {
+   "file": "train_034.pkl",
+   "sha256": "07be7a82bd7587666e69ef4763106777f1506ed5b28f372c1a1188166879f058"
+  },
+  {
+   "file": "val_000.pkl",
+   "sha256": "bd2fec929faafe354aa6344b60a5f35e1751123e435c1b60df4db91caecb3492"
+  },
+  {
+   "file": "val_001.pkl",
+   "sha256": "406db6e1aba4955d3f03d594338fcb498bccd864ff6c7215fa6b862396461987"
+  },
+  {
+   "file": "val_002.pkl",
+   "sha256": "7f5a2e38f68a2f21dd85c9e5579039291b60b9ab43f8456badd273d3cd9c6a03"
+  }
+ ],
+ "load_check": {
+  "device": "cpu",
+  "torch": "2.9.1+rocm7.2.0.git7e1940d4",
+  "board_source": "data/v2_prep/test_000.pkl (one board with 10..25 parts, batch of 2 copies)",
+  "board": {
+   "shard": "data/v2_prep/test_000.pkl",
+   "n_shard": 4000,
+   "parts": 11,
+   "pins": 61,
+   "nets": 20
+  },
+  "v2_placer_cond_best": {
+   "ok": true,
+   "params": 10635524,
+   "load": "Placer(d=256,layers=8,cond=True).load_state_dict(ck['ema'],strict=False): missing_keys=[] unexpected_keys=[]",
+   "sample": "Placer.sample(steps=10) -> shape [2, 11, 4] finite=True"
+  },
+  "v2_placer_best": {
+   "ok": true,
+   "params": 10635524,
+   "load": "Placer(d=256,layers=8,cond=False); missing_keys=['fixed_emb'] (expected, pre-cond checkpoint), unexpected_keys=[]",
+   "sample": "Placer.sample(steps=10) -> shape [2, 11, 4] finite=True"
+  },
+  "tester_v1_best": {
+   "ok": true,
+   "params": 10572047,
+   "layers": 8,
+   "load": "Tester(layers=8).load_state_dict(ck['model'])",
+   "forward": "Tester(batch, state) -> share shape [2], gates shape [2, 13]; share of sampled placements (sigmoid) [0.995, 0.992]",
+   "val_row_in_checkpoint": {
+    "epoch": 16,
+    "loss": 0.34317554732163746,
+    "mae": 0.0786391943693161,
+    "rho_within_board": 0.6515873015873016,
+    "gate_acc": 0.8693333268165588,
+    "n_val": 87
+   }
+  }
+ },
+ "bench_report_sources": {
+  "bench_results/bench_200.md part 1 (human, model1, model, model+)": [
+   "bench/v2/b200_human.jsonl + bench/v2/b200_model.jsonl (identical rows to b200_free.jsonl)",
+   "bench/v2/b200_model_r1.jsonl",
+   "bench/v2/b200_model_r2.jsonl"
+  ],
+  "bench_results/bench_200.md part 2 (human, model1_fx, model_fx)": [
+   "bench/v2/b200_free.jsonl or b200_human.jsonl for human",
+   "bench/v2/b200_model_fx.jsonl"
+  ],
+  "bench_results/bench_4arms.md": [
+   "bench/v2/bench4.jsonl (also reproduced by bench3.jsonl + bench_model.jsonl)"
+  ],
+  "check": "tables recomputed with the report.py aggregation: all means/medians/full-route counts/HPWL ratios match; bootstrap CIs match within 0.2 pp",
+  "files": [
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_human.jsonl",
+    "bytes": 198047,
+    "sha256": "16c35e2a8cf0965453c6f137d2282d152c97045c397f232c9ac503e9b51a0486",
+    "mtime_utc": "2026-12-13T00:52:23Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_model.jsonl",
+    "bytes": 1085513,
+    "sha256": "af97b90517d52ddd7e06a3fc0bd3c702959ffabe57b0edce67191c45c0bf4334",
+    "mtime_utc": "2026-12-13T04:07:10Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_free.jsonl",
+    "bytes": 1283560,
+    "sha256": "8e9f0293935da2f83633a9838e81d7eed86e5718196a58f526da1d3aac0feb45",
+    "mtime_utc": "2026-12-13T04:09:12Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_all.jsonl",
+    "bytes": 1311634,
+    "sha256": "f6eb24a8dad3401bb0cf94731d2debdf04106c7531d976985242108f0cf751e6",
+    "mtime_utc": "2026-12-13T03:05:42Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_model_r1.jsonl",
+    "bytes": 315792,
+    "sha256": "c956c5f173380421e760892663f63cbed6cd56838395d4900f1727547325bf57",
+    "mtime_utc": "2026-12-13T06:03:43Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_model_r2.jsonl",
+    "bytes": 152618,
+    "sha256": "553afcf0405e880f0cd76e8ccb66bc84fdeaef6419e6bfbdb9158ac4a5e8a289",
+    "mtime_utc": "2026-12-13T08:28:37Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b200_model_fx.jsonl",
+    "bytes": 834937,
+    "sha256": "907d7dfee50492237c68160ecc446b002c2fc20ad39cd0bc34381914789c6be0",
+    "mtime_utc": "2026-12-13T08:31:25Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/b60_model_p.jsonl",
+    "bytes": 305964,
+    "sha256": "a5de2d1c569595333fa4efa8f790e2a92a0a7582d1707ae92ee320026f333501",
+    "mtime_utc": "2026-12-13T07:22:07Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/bench3.jsonl",
+    "bytes": 177272,
+    "sha256": "64939761626188c0c9476273edc6d737e5186a4192d316ad042d0c58bb876ee9",
+    "mtime_utc": "2026-12-12T10:21:04Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/bench4.jsonl",
+    "bytes": 246343,
+    "sha256": "528353afc9be7a7032981a01a784f122274d33490c931153eca970a0147d1b7f",
+    "mtime_utc": "2026-12-12T12:52:53Z"
+   },
+   {
+    "role": "bench_result",
+    "path": "$PCBDATA/bench/v2/bench_model.jsonl",
+    "bytes": 69071,
+    "sha256": "a1e7623f03798dc569e427705c860562bbd61346576951c10b63cf7113a42121",
+    "mtime_utc": "2026-12-12T12:52:48Z"
+   }
+  ]
+ },
+ "candidate_files": [
+  {
+   "role": "candidate_placements",
+   "path": "$PCBDATA/data/v2/b200_cands.jsonl",
+   "bytes": 15497806,
+   "sha256": "d1d75018385c0cf8a53f8e160d4a7267836c4e39c1eb8c4e9a0efee4830bcef7",
+   "mtime_utc": "2026-12-12T22:12:15Z"
+  },
+  {
+   "role": "candidate_placements",
+   "path": "$PCBDATA/data/v2/b200_cands_fx.jsonl",
+   "bytes": 15479048,
+   "sha256": "f159bd7db1da56880b7182c771bb5602d578189925c7230c81c910fae5ffa0b7",
+   "mtime_utc": "2026-12-12T22:19:49Z"
+  },
+  {
+   "role": "candidate_placements",
+   "path": "$PCBDATA/data/v2/b200_cands_p.jsonl",
+   "bytes": 15492521,
+   "sha256": "ba8f3e3e5c3111e014e22ab7765b3c6c51df10c38ca72351a0aea55e59965b54",
+   "mtime_utc": "2026-12-13T01:02:49Z"
+  },
+  {
+   "role": "candidate_placements",
+   "path": "$PCBDATA/data/v2/b200_cands_r1.jsonl",
+   "bytes": 4321899,
+   "sha256": "d85525d62bb21ade4e687baf1c304528edc1e633c37dda2de50c66229f87a427",
+   "mtime_utc": "2026-12-13T04:08:42Z"
+  },
+  {
+   "role": "candidate_placements",
+   "path": "$PCBDATA/data/v2/b200_cands_r2.jsonl",
+   "bytes": 3871605,
+   "sha256": "6fc03723d8835866531d1b00578b171a7839a85f0adb0724366fb888c8505383",
+   "mtime_utc": "2026-12-13T07:24:30Z"
+  }
+ ],
+ "missing": [
+  {
+   "what": "command line / config that produced the 200-board candidate files",
+   "detail": "b200_cands*.jsonl and logs record k, tester_share, proxy metrics but not which placer/tester checkpoint was used; the ckpt choice per bench arm (v2_placer vs v2_placer_cond) is not recorded in any file found"
+  },
+  {
+   "what": "global feature normalisation / dataset statistics",
+   "detail": "none exist: normalisation is per board in prep.py"
+  },
+  {
+   "what": "extract.py provenance for v2_boards.jsonl.gz",
+   "detail": "script exists at $PCBDATA/extract.py but its version at build time (2026-12-12 05:06) is not pinned; no hash of the inputs (github_index.jsonl) was checked here"
+  },
+  {
+   "what": "CPU-runnable sampling CLI",
+   "detail": "train/sample_placements.py hard-codes device 'cuda'"
+  }
+ ]
+}

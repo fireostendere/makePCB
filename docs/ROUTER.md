@@ -19,6 +19,13 @@ other. An ordinary signal cannot rip up a priority track. This does not freeze
 pours or override the usual neck-down policy. Inspect PCB-WIDTH and specify
 `Policy.min_width` in the Python API when narrowing is prohibited.
 
+Without a rules file a net that is a supply by its name is held to the house
+default width and is never laid narrower: PCB-WIDTH has no current to judge a
+neck by, fails any narrower segment, and the route guard would turn down the
+whole plan. Into a pad too narrow for that width it takes the short neck the gate
+allows (under 1 mm, on the pad's layer) and runs at its width beyond it
+(`Policy.neck`). A connection with no way like that is left open and reported.
+
 ## How the limits work
 
 - A failed net gets **one** attempt per combination of other routed copper and
@@ -43,7 +50,25 @@ pours or override the usual neck-down policy. Inspect PCB-WIDTH and specify
   five times this value. Each cap applies **per pass**: on exhaustion A* can
   make one weighted retry (1.2) under the same cap. Different widths, pieces and
   negotiation can each start new searches. `expanded` sums actual expansions for
-  the net attempt. These limits are not wall-clock timeouts.
+  the net attempt. These limits are not wall-clock timeouts; `--seconds` (Python
+  `Search(seconds=...)`) is one, for the whole routing call: no new net starts
+  after it, and a running A* stops within 4096 expansions (`deadline: ...` in
+  the log). The nets still waiting are left in pieces.
+- Each verbose line names why a search gave up, once per failed search:
+  `fail-unreachable` (not even the flood reaches a goal: proved for the window
+  searched), `fail-no-path` (A* expanded every state it keeps: it keeps one
+  heading per cell, so this is not a proof), `fail-cap` (the expansion budget),
+  `fail-deadline` (the wall clock). `t-map`, `t-refill`, `t-masks`, `t-search`
+  and `t-negotiate` are seconds spent per stage on that net; plan_route also
+  logs `timing: route ... s, guard ... s` (the before/after checks).
+- Two opt-in search hooks, off by default, in Python only:
+  `Search(reference_window=True)` runs route_reference's exact heading-state
+  search in a local window whose A* path bends or that A* failed in (at most
+  four states per A* expansion) and keeps its path only when it is cheaper;
+  `Search(global_guide=True)` plans every net coarsely first (route_global)
+  and searches each net's pieces inside its corridor before the usual search
+  (`corridor=` and `global-fallback=` in the log). Nets with a route guide keep
+  their guide.
 - For a net being routed, the CLI and MCP report advisory checks of single-side
   pads with a same-component neighbour at up to 0.8 mm pitch. `--via-reach` is
   the margin around the pad box (1.5 mm, 0 disables). The probe uses reachable
@@ -129,3 +154,30 @@ These digests detect accidental edits, not an adversary regenerating the plan.
 Legacy plans do not gain a historical rules hash. Regenerate them when policy
 identity matters. Bare third-party `apply_trace_edits` does **not** enforce the
 makePCB guard; use the makePCB entry points above.
+
+## Opt-in modules beside the router
+
+Each is opt-in, not default: `makepcb-route` and `plan_route` run exactly as
+above unless a caller uses one of these in Python (the action interface also as
+MCP tools). Each module's docstring and tests say what it does and does not prove.
+
+- `route_reference.py`: exact reference A* over (layer, cell, heading, cells since
+  the last via), an oracle for the router's compressed A* on small windows.
+- `route_diagnose.py`: why open connections stay open (escapes, via sites,
+  blockers, congestion), read-only, on the router's own grid.
+- `route_global.py`: coarse global routing over tiles as a soft corridor for the
+  fine A*, falling back to the full search when the guide fails.
+- `route_repair.py`: scoped rip-up and repair of the fewest nets that wall an open
+  piece in; the result replaces the incumbent only when the route guard passes it
+  and it completes more connections while keeping every one it had.
+- `incremental.py`: the route checks of one edit on an explicit dependency
+  closure; whatever cannot be proven local runs in full and says why.
+- `route_actions.py`: the action catalog (observe, enumerate, simulate, verify,
+  apply) for a deterministic policy or a frozen model; MCP tools `observe_route`,
+  `enumerate_actions`, `simulate_action`, `verify_candidate`, `apply_verified`.
+- `grid_job.py`, `sweep_backend.py`, `sweep_negotiate.py`: a frozen grid job, the
+  H/V/Z sweep backend checked against a CPU oracle, and negotiated congestion
+  over it; a backend never writes.
+- `polish.py`: polish operators (straight runs, corner arcs, pad entries, dead
+  branches and isolated vias, width transitions) as candidate edits, judged again
+  on the refilled whole board under the same rules.

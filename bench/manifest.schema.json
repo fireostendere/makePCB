@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "makepcb.bench.manifest.v1",
+  "title": "makePCB benchmark manifest",
+  "description": "Immutable inputs of one benchmark split. src/makepcb/bench_runner.py validates the same rules by hand (the core has no dependencies) and refuses a run whose board bytes, semantic hash or rules differ. A family must stay in one split. Paths are relative to the manifest. $defs/trial is one row of the results JSONL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "split_version", "seeds", "arms", "budgets", "boards"],
+  "properties": {
+    "schema": {"const": "makepcb.bench.manifest.v1"},
+    "split_version": {"type": "string", "minLength": 1},
+    "seeds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
+    "arms": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/arm"}},
+    "budgets": {"$ref": "#/$defs/budgets"},
+    "boards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "family_id", "split", "path", "sha256", "semantic_sha256", "rules", "locks"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"},
+          "family_id": {"type": "string", "minLength": 1},
+          "split": {"enum": ["train", "validation", "test"]},
+          "path": {"type": "string", "minLength": 1},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "semantic_sha256": {"$ref": "#/$defs/sha256", "description": "makepcb-bench hash: the board as makePCB reads it"},
+          "rules": {
+            "oneOf": [
+              {"type": "null"},
+              {"type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+               "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/sha256"}}}
+            ]
+          },
+          "locks": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1},
+                    "description": "nets whose copper no edit may touch"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "arm": {"enum": ["A", "B", "C", "D", "E", "F", "G", "Z0", "Z1", "Z2", "L", "P"]},
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timeout_s", "memory_mb", "attempts", "workers"],
+      "properties": {
+        "timeout_s": {"type": "number", "exclusiveMinimum": 0},
+        "memory_mb": {"type": "integer", "minimum": 64},
+        "attempts": {"type": "integer", "minimum": 1},
+        "workers": {"type": "integer", "minimum": 1},
+        "router_seconds": {"type": "number", "exclusiveMinimum": 0,
+                           "description": "optional wall-clock limit passed to the router (Search.seconds), below timeout_s so a slow board returns its partial result instead of being killed; absent = no limit"}
+      }
+    },
+    "nullable_number": {"type": ["number", "null"]},
+    "nullable_count": {"type": ["integer", "null"], "minimum": 0},
+    "trial": {
+      "$id": "makepcb.bench.trial.v1",
+      "description": "One trial. Unknown values are null, never zero. Every status but complete carries reasons.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "manifest_sha256", "split_version", "board_id", "family_id", "split", "board_sha256",
+                   "semantic_sha256", "rules_sha256", "locks", "arm", "seed", "task", "device", "versions", "budgets",
+                   "status", "reasons", "started_at", "wall_s", "route_s", "max_rss_mb", "nets_requested",
+                   "nets_left", "edits", "native_drc", "artifacts"],
+      "properties": {
+        "schema": {"const": "makepcb.bench.trial.v1"},
+        "manifest_sha256": {"$ref": "#/$defs/sha256"},
+        "split_version": {"type": "string"},
+        "board_id": {"type": "string"},
+        "family_id": {"type": "string"},
+        "split": {"enum": ["train", "validation", "test"]},
+        "board_sha256": {"$ref": "#/$defs/sha256"},
+        "semantic_sha256": {"$ref": "#/$defs/sha256"},
+        "rules_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+        "locks": {"type": "array", "items": {"type": "string"}},
+        "arm": {"$ref": "#/$defs/arm"},
+        "seed": {"type": "integer", "minimum": 0},
+        "task": {"type": "string"},
+        "device": {"type": ["string", "null"]},
+        "versions": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+        "budgets": {"$ref": "#/$defs/budgets"},
+        "status": {"enum": ["complete", "partial", "timeout", "rejected", "error", "unsupported", "not_run"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "started_at": {"type": "string", "format": "date-time"},
+        "wall_s": {"$ref": "#/$defs/nullable_number"},
+        "route_s": {"$ref": "#/$defs/nullable_number"},
+        "max_rss_mb": {"$ref": "#/$defs/nullable_number"},
+        "nets_requested": {"$ref": "#/$defs/nullable_count"},
+        "nets_left": {"$ref": "#/$defs/nullable_count"},
+        "edits": {"$ref": "#/$defs/nullable_count"},
+        "native_drc": {"type": ["object", "null"], "description": "null: native DRC was not run"},
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+            "properties": {"path": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha256"}}
+          }
+        }
+      },
+      "if": {"properties": {"status": {"not": {"const": "complete"}}}},
+      "then": {"properties": {"reasons": {"minItems": 1}}}
+    }
+  }
+}

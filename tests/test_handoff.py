@@ -210,7 +210,7 @@ def _board_project(tmp_path: Path, board_source: Path | None = None) -> Path:
 def test_board_stage_passes_a_board_that_passes_every_gate(tmp_path, capsys) -> None:
     assert quality_gate.main([str(_board_project(tmp_path))]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS    PCB-") == 29 and "board gates passed" in out
+    assert out.count("PASS    PCB-") == 30 and "board gates passed" in out
     assert "Pending: gate 1 (Electrical checks)" in out
 
 
@@ -222,12 +222,14 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
     assert {gate["id"]: gate["status"] for gate in report["design_gates"]} == {
         "PCB-UNROUTED": "PASS", "PCB-ANGLES": "FAIL", "PCB-WIDTH": "FAIL", "PCB-VIAS": "PASS",
         "PCB-POUR": "PASS", "PCB-STITCH": "PASS", "PCB-SILK": "REMARK", "PCB-DIFFPAIR": "FAIL", "PCB-REFPLANE": "PASS",  # POUR: SMD spokes are the default since 2026-12-18
+        "PCB-RETURNPATH": "REMARK",  # its open GND islands
         "PCB-CLEARANCE": "PASS", "PCB-FAB": "PASS", "PCB-FABLIMITS": "FAIL", "PCB-LANDPATTERN": "FAIL",
         "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
         "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-PIN1": "REMARK", "PCB-POUREDGE": "PASS",
         "PCB-VIAJOINT": "FAIL", "PCB-JOGS": "FAIL", "PCB-REFDES": "FAIL", "PCB-PAIRFANOUT": "PASS",
-        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL", "PCB-NETLIST": "PASS",
-        "PCB-NATIVE": "FAIL",
+        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL",
+        "PCB-3DMODEL": "REMARK",  # its USB socket's .stp is not beside the board
+        "PCB-NETLIST": "PASS", "PCB-NATIVE": "FAIL",
     }
     counts = {gate["id"]: gate["numbers"]["findings"] for gate in report["design_gates"]}
     assert (counts["PCB-ANGLES"], counts["PCB-WIDTH"], counts["PCB-SILK"],
