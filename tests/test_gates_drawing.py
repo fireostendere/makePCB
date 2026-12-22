@@ -184,9 +184,12 @@ def test_locked_baseline_is_checked_by_handoff(tmp_path):
     assert "original drawing SHA stale" in str(handoff.gate_report(tmp_path, offline=True)["blocked"])
 
 
-def linked_drawing():
+def linked_drawing(second_entry_at=None):
     """An explicit child, a branched bus and an in-segment tap. Not an ERC fixture."""
     s = complete_schematic()
+    if second_entry_at is not None:
+        r9 = s.part("R9", "TwoPin", (20, 3), ["MID", None])
+        s.wire("MID", [(14.92, 3.0), (14.92, second_entry_at)], ("Pin", r9, 0), ("Bus", 0, 1))
     block = s.part("B1", "Block", (12.54, 4), ["MID"], value="Child")
     child = s.part("HC1", "HConn", (0, 0), ["LOCAL"], sheet=1, value="X")
     s.wire("MID", [(10, 4), (10, 8)], ("Pin", block, 0), ("Bus", 0, 1))
@@ -199,7 +202,8 @@ def linked_drawing():
     pin = root.find("Library/Components/Component[@ComponentStyle='Block']/Part/Pins/Pin")
     pin.set("PadId", str(child))
     pin.find("PadNumber").text = "HC1"
-    sch.find("Nets/Net/Wires/Wire[@Connected2='Bus']").set("Bus2", "7")
+    for wire in sch.findall("Nets/Net/Wires/Wire[@Connected2='Bus']"):
+        wire.set("Bus2", "7")
     sch.append(ET.fromstring("""
         <Buses><Bus Id="7"><Name>DATA</Name><Nets>
           <Net NetId="1" ConnectionNumber="1"/><Net NetId="2" ConnectionNumber="2"/>
@@ -281,10 +285,20 @@ def test_unlisted_taps_are_preserved_but_not_electrically_accepted(tmp_path):
     assert guard.status == "PASS" and guard.numbers["original"]["unlisted_bus_taps"] == 1
     assert form.status == "FAIL"
     assert form.numbers["unlisted_bus_taps"] == form.numbers["unlisted_bus_nets"] == 1
-    assert any("taps bus 7 but net 1 is not listed" in f.message for f in form.findings)
+    assert any("is the only entry of net 1 on bus 7" in f.message for f in form.findings)
     # Even an ostensibly beneficial change to the source discrepancy needs review.
     assert checked(tmp_path, source, unlisted)["SCH-DRAWING"].status == "FAIL"
     assert checked(tmp_path, unlisted, source)["SCH-DRAWING"].status == "FAIL"
+
+
+def test_two_entries_of_a_net_on_the_bus_line_are_a_connection(tmp_path):
+    def said(root):
+        source = ET.tostring(root)
+        return [f.message for f in checked(tmp_path, source, source)["SCH-WIRE-FORM"].findings]
+    assert any("only entry of net 1 on bus 7" in m for m in said(linked_drawing()))
+    joined = said(linked_drawing(second_entry_at=8.0))
+    assert not [m for m in joined if "bus" in m or "reaches" in m], joined
+    assert any("not on the line of bus 7" in m for m in said(linked_drawing(second_entry_at=7.0)))
 
 
 @pytest.mark.parametrize("field", ["Nets", "Wires"])
