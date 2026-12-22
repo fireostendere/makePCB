@@ -10,7 +10,15 @@
 - New: `makepcb-kicad-easyeda board.kicad_pcb --out project.eprj2 --editor easyeda-pro.exe` converts a KiCad project,
   board and schematic, into one EasyEDA Pro project. EasyEDA's own KiCad importer draws it from prepared copies, so that
   `PWR_FLAG` no longer joins nets, a hierarchy stays one schematic and keep-outs inside footprints are kept; the result is
-  compared with the board and with KiCad's netlist before it is kept.
+  compared with the board and with KiCad's netlist before it is kept. Net classes keep their own clearances, differential
+  pairs and the rules of a `.kicad_dru` go over as EasyEDA's rules, blind vias keep their layers, copper that joins pads
+  inside a footprint becomes bridging copper, and boards of KiCad 5 and 6 are taken.
+- `makepcb-diptrace-easyeda`: a part of several sections and a part that only the board has no longer count as a "Netlist
+  Error" in EasyEDA's DRC; what it still reports is a difference between the sheets and the board, listed in
+  `source_sheets_and_board_differ`. A pour's distance to the board's edge stands in the table's row for the edge; it stood
+  in the row for cut-outs alone.
+- EasyEDA Pro boards: blind and buried vias are read with the layers they join. KiCad boards: the same, and a teardrop is
+  read as it was poured.
 - EasyEDA Pro: the corner of a rectangular pad is read and written as a percentage, as the editor draws it (it was taken
   for a length). Holes off the middle of their pad and unplated holes are read from `.epro2`/`.eprj2` too, and a pin that
   lies off the sheet's grid is joined to its wire.

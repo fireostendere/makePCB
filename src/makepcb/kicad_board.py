@@ -114,6 +114,7 @@ def _land(pad: list[Any], what: str) -> tuple[list[Point], float]:
         for figure in _one(pad, "primitives"):
             points, _ = drawn(figure)
             pen = float((_one(figure, "width") or [0])[0]) / 2
+            pen = pen if pen > 0.005 else 0.0  # what converters of libraries leave: a pen of 0.01 mm
             spots += [(x + s * pen, y + t * pen) for x, y in points for s, t in ((-1, -1), (1, 1))]
         xs, ys = zip(*spots, strict=True)
         return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))], 0.0
@@ -186,7 +187,8 @@ def read_board(path: Path) -> Board:
                 continue
             for layer in sorted(range(len(copper)) if layers is None else layers):
                 if _one_list(_one_list(node, "attr"), "teardrop"):
-                    shape = Shape(tuple(ring), filled=True)
+                    poured = list(_all(node, "filled_polygon"))  # its copper keeps clear of the neighbours, its outline does not
+                    shape = Shape(tuple(_points(poured[0]) if len(poured) == 1 else ring), filled=True)
                     pads.append(Pad("copper shape", str(len(pads)), net_of(node) or None, frozenset({layer}), shape,
                                     shape.centre(), copper=True))
                     continue
@@ -249,9 +251,9 @@ def read_board(path: Path) -> Board:
     for item in _all(tree, "via"):
         at, size, bore = _at(_one(item, "at")), _one(item, "size")[0], _one(item, "drill")[0]
         ends = {index[n] for n in _one(item, "layers") if n in index}
-        if ends != {0, len(copper) - 1}:
-            odd["blind or buried vias"] += 1
-        pads.append(Pad("via", "", net_of(item) or None, None, Shape((at,), size / 2), at, bore, via=True))
+        through = ends == {0, len(copper) - 1}
+        pads.append(Pad("via", "", net_of(item) or None, None if through else frozenset(range(min(ends), max(ends) + 1)),
+                        Shape((at,), size / 2), at, bore, via=True))
         holes.append((at, bore, "via"))
     for item in _all(tree, "zone"):
         zone(item)

@@ -209,7 +209,7 @@ class _Writer:
         self.symbols: dict[Any, tuple[str, list[str]]] = {}
         self.devices: dict[str, str] = {}
         self.unique: dict[str, str] = {}
-        self.channel: dict[str, str] = {}
+        self.sections: dict[str, dict[int, str]] = defaultdict(dict)  # reference -> section -> its place on the sheets
         self.device_of: dict[str, str] = {}
         self.plain_numbers()
         self.check()
@@ -708,7 +708,7 @@ class _Writer:
             element, at = self.elements[part.id], place(part.at)
             turn = round(_degrees(element) / 90) * 90 % 360
             nth += 1
-            self.channel.setdefault(part.refdes, f"${rank}e{nth}")
+            self.sections[part.refdes][int(part.section)] = f"${rank}e{nth}"  # as the editor numbers them on loading
             ident = component(*ready[part.id], at, turn)
             source = self.symbol_source[part.style][int(part.section)].findall("Pins/Pin")
             for pin, drawn in zip(part.pins, source):
@@ -1019,9 +1019,10 @@ class _Writer:
                 return
             self.lost[f"{refdes} is on the board and not on the sheets"] += 1
             self.device_of[refdes] = self.late_devices[refdes]
+        sections = self.sections.get(refdes, {})
         ident = doc.add("COMPONENT", partitionId="", groupId=0, layerId=2 if under else 1, x=_m(at[0]), y=_m(at[1]), angle=turn,
                         attrs={"Unique ID": self.unique.get(refdes, ""), "Reuse Block": "", "Group ID": "",
-                               "Channel ID": self.channel.get(refdes, "")},
+                               "Channel ID": sections[min(sections)] if sections else ""},
                         locked=False, zIndex=0, footprintPrimitives=True)
         for pad in part.findall("Pads/Pad"):
             number, own = self.pad_ids[key][pad.get("Id") or ""]
@@ -1031,6 +1032,10 @@ class _Writer:
         self.attribute(doc, ident, "Footprint", self.footprints[key][0], under)
         self.attribute(doc, ident, "Designator", refdes, under, mark)
         self.attribute(doc, ident, "Device", self.device_of[refdes], under)
+        if len(sections) > 1:
+            self.attribute(doc, ident, "Multi-Part Group", "", under)
+        if not sections:  # or the editor's DRC and its update from the sheets want it off the board
+            self.attribute(doc, ident, "Convert to PCB", "no", under)
 
     def attribute(self, doc: _Doc, parent: str, key: str, value: str, under: bool, mark: Any = None) -> None:
         layer, at, height, turn = (4 if under else 3), (None, None), 1.143, 0.0
@@ -1102,14 +1107,14 @@ class _Writer:
 def fit_rule(rule: str, context: dict[str, Any], b: Board, safe: float, pour: float, edge: float) -> None:
     """Set EasyEDA's rule for clearances, track widths or vias so that what the board holds passes. In mm: `safe`
     between copper, `pour` around a pour, `edge` from a pour to the board's edge."""
-    if rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 the board's edge, 11 and 12 holes
+    if rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 a cut-out, 11 the board's edge, 12 a hole
         for i, row in enumerate(context["safeSpacing"][0]["content"]):
             for j in range(len(row)):
                 if j <= 6 and i in (*range(7), 8, 11, 12):
                     row[j] = _m(safe)
-                elif i == 7 or j == 7 and i in (11, 12):
+                elif i == 7 or j == 7 and i == 12:
                     row[j] = _m(pour)
-                elif j == 7 and i == 8:
+                elif j == 7 and i in (8, 11):
                     row[j] = _m(edge)
     elif rule == "TRACK":
         widths = [s.width for s in b.segments] + [2 * p.shape.radius for p in b.pads if p.copper and _edges(p.shape)]
@@ -1190,13 +1195,14 @@ def _objects(board: Board) -> dict[str, list[Any]]:
                  for p in board.pads if p.part],
         "tracks": [((net, order.index(layer)), (*min(a, b), *max(a, b), width)) for net, layer, a, b, width in strokes],
         "arcs": list(arcs.items()),
-        "vias": [((p.net or "",), (*p.at, p.hole, p.shape.radius)) for p in vias.values()],
+        "vias": [((p.net or "", None if p.layers is None or len(p.layers) == len(order) else _side(p.layers, order)),
+                  (*p.at, p.hole, p.shape.radius)) for p in vias.values()],
         "copper shapes": [((p.net or "", k), p.shape.box) for p in board.pads if p.copper and p.shape.filled
                           for k in (_side(p.layers, order) or range(len(order)))],
         "pours": [((p.net or "", order.index(p.layer)), box_of(p.outline)) for p in board.pours],
         "keep-outs": [((None if layers is None else k,), area.box) for layers, area in board.keepouts
                       for k in ((0,) if layers is None else _side(layers, order) or ())],
-        "outline": [((), box_of(board.outline))],
+        "outline": [((), box_of(board.outline))] if board.outline else [],
         "holes": [((), (*at, size)) for at, size, owner in board.holes if owner != "via"],
         "differential pairs": [((a.upper(), b.upper()), ()) for a, b, _ in board.diff_pairs],  # the editor capitalises
     }

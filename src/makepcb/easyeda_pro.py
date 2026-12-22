@@ -222,8 +222,8 @@ def _stream(project: Project, text: str) -> None:
                 elif t == "PAD_NET" and key:
                     rows.append(["PAD_NET", key[1], key[2], f.get("padNet")])
                 elif t == "VIA":
-                    rows.append(["VIA", i, 0, f.get("netName"), "", f.get("centerX"), f.get("centerY"), f.get("holeDiameter"),
-                                 f.get("viaDiameter")])
+                    rows.append(["VIA", i, 0, f.get("netName"), f.get("ruleName") if f.get("viaType") == "BLIND" else "",
+                                 f.get("centerX"), f.get("centerY"), f.get("holeDiameter"), f.get("viaDiameter")])
                 elif t == "LINE":
                     rows.append(["LINE", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
                                  f.get("endY"), f.get("width"), 0])
@@ -251,6 +251,10 @@ def _stream(project: Project, text: str) -> None:
                         rows.append(["RULE", "1", key[2], default, ["mm", context["safeSpacing"][0].get("content")]])
                     elif key[1] == "TRACK" and (context.get("track") or {}).get("content"):
                         rows.append(["RULE", "3", key[2], default, ["mm", context["track"]["content"][0].get("stroMin")]])
+                    elif key[1] == "BLIND":  # the older format has the same rows without names of their fields
+                        rows.append(["RULE", "4", key[2], default, [
+                            [b.get("name"), b.get("staLayerId"), b.get("endLayerId")]
+                            for b in (context.get("blinds") or {}).get("content") or []]])
             (project.boards if kind == "PCB" else project.footprints)[uuid] = rows
         elif kind == "SYMBOL":
             rows.append(["HEAD", {"symbolType": meta.get("docType", PART)}])
@@ -522,6 +526,11 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             elif row[0] == "FILL" and row[4] in (TOP, BOTTOM) and len(row) > 7 and row[7]:
                 drawn_in_footprints.append((refdes, index[FLIP[row[4]] if under else row[4]],
                                             Shape(_mm([place(p) for p in _path(row[7][0])[0]]), filled=True)))
+            elif row[0] == "POLY" and row[4] in (TOP, BOTTOM):
+                points, closed = _path(row[6])
+                if len(points) >= 2:
+                    drawn_in_footprints.append((refdes, index[FLIP[row[4]] if under else row[4]], Shape(
+                        _mm([place(p) for p in (points + points[:1] if closed else points)]), row[5] * MIL / 2)))
             elif row[0] == "POLY" and row[4] in SIDE_LAYERS:
                 side = SIDE_LAYERS[FLIP[row[4]] if under else row[4]]
                 points, closed = _path(row[6])
@@ -538,10 +547,16 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         add_pad(row, "board", str(row[5]), row[3] or None, lambda p: p, 0.0, False)
         pads[-1].copper = False
 
+    spans: dict[str, frozenset[int] | None] = {}  # a blind via's rule -> the layers it joins
+    for row in by_kind.get("RULE", []):
+        for name, *ends in (b[:3] for b in row[4] or [] if isinstance(b, list)) if row[1] == "4" else ():
+            if len(ends) == 2 and set(ends) <= index.keys():
+                span = frozenset(range(min(index[e] for e in ends), max(index[e] for e in ends) + 1))
+                spans[name] = None if len(span) == len(index) else span
     for row in by_kind.get("VIA", []):
         at = (row[5] * MIL, row[6] * MIL)
         hole, size = row[7] * MIL, row[8] * MIL
-        pads.append(Pad("via", "", row[3] or None, None, Shape((at,), size / 2), at, hole, via=True))
+        pads.append(Pad("via", "", row[3] or None, spans.get(row[4]), Shape((at,), size / 2), at, hole, via=True))
         holes.append((at, hole, "via"))
 
     segments: list[Segment] = []

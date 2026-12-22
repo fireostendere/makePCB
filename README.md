@@ -235,11 +235,17 @@ It needs KiCad (its `kicad-cli` gives the netlist), EasyEDA Pro 4 and Node.js: t
 inside EasyEDA, which `node` runs from the editor's files. Used from EasyEDA's own menu that importer joins every net that
 has a `PWR_FLAG`, splits a hierarchy into separate schematics and loses keep-outs inside footprints. The command gives it
 copies without those traps, names every wire as KiCad names its net, sets KiCad's clearances, widths, via sizes, net
-classes and pour order, and keeps the file only if the pins agree with KiCad's netlist and the pads, tracks, vias, copper
-shapes, pours, keep-outs, holes, cut-outs and outline with the board. Drawing (silk, symbols' figures, texts) is carried
-over and not compared. Each use of a sheet becomes a page of its own. The KiCad files are not written. It stops on blind
-vias and on files older than KiCad 7. For an `.eprj2` the editor pours and checks as above, and `OPEN_ONLY_HERE` lists the
-nets its own pour leaves open.
+classes with their own clearances, differential pairs and pour order, and keeps the file only if the pins agree with
+KiCad's netlist and the pads, tracks, vias with their layers, copper shapes, pours, keep-outs, holes, cut-outs and outline
+with the board. Drawing (silk, symbols' figures, texts) is carried over and not compared. Each use of a sheet becomes a
+page of its own. The KiCad files are not written.
+
+The rules of a `.kicad_dru` go over when their condition names a kind of copper, a net class or a net; a rule that allows
+less under any other condition becomes the common one for its kinds of copper, and a stricter one is listed in
+`not_carried`. A board of KiCad 5 or 6 is renewed in a temporary copy; a schematic of KiCad 5 (`.sch`) has to be saved in a
+newer KiCad first. For an `.eprj2` the editor pours and checks as above, and `OPEN_ONLY_HERE` lists the nets its own pour
+leaves open: EasyEDA lays no spokes between neighbouring pads of a net, as KiCad does. Its DRC knows neither KiCad's
+allowance for a part's own pads at a board edge drawn in that part, nor pads joined inside a part.
 
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
 of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens
@@ -249,7 +255,7 @@ the copy back and keeps it only if it holds exactly the proposed board; the sour
 in EasyEDA Pro, rebuild the copper pours and run its DRC: makePCB does not run EasyEDA. Read from the board besides
 parts, tracks, vias and pours: copper fills, regions that prohibit routing (as keep-outs) and declared differential
 pairs. Not read: the poured copper saved in the file (it is computed here), cut-outs inside the outline, net classes,
-blind and buried via spans, hierarchy blocks, buses and no-connect marks. `SCH-WIRE-FORM` reads DipTrace's records and is
+hierarchy blocks, buses and no-connect marks. `SCH-WIRE-FORM` reads DipTrace's records and is
 `NOT_RUN` on such a schematic.
 
 Run these commands inside the installed environment, or prefix each with `uv run`. Keep KiCad project settings and hierarchical sheets alongside native input files. For board imports set `MAKEPCB_KICAD_PYTHON` to the absolute path to KiCad's Python executable if its bindings are outside the active Python or the system Python on Linux. Additional PCB formats depend on the importers in that KiCad installation. Use `--adapter board-import` to select the importer explicitly.
