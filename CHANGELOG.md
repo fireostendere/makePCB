@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New: `makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.epro2` converts a
+  DipTrace board and its schematic into one EasyEDA Pro project. The project is read back and
+  compared with both sources before it is kept; what cannot be carried over stops it, what is
+  drawn otherwise is listed. With `--editor` the installed EasyEDA Pro 4 imports it in a hidden
+  window, pours the copper, runs its DRC and its own netlist is compared too (`.eprj2`).
+- EasyEDA Pro boards: a pad drawn as a polygon is read where it lies. Its outline is kept in the
+  footprint's frame and was shifted by the pad's place before. Rounded rectangular pads are read
+  with their corners, and holes without copper are read as holes.
+
 ## 0.3.1
 
 - EasyEDA Pro 4: an `.eprj2` is read from its save history, which is what the editor

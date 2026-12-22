@@ -360,7 +360,11 @@ def _pad_shape(
         unknown[kind] += 1
     # Corner: the radius of a rounded rectangle in percent of its shorter side (a 2.24 x 2.22
     # land with Corner="11.2613" has the 0.25 mm corners of its IPC footprint)
-    r = min(_f(stack, "Corner") / 100.0, 0.5) * min(w, h) if kind == "Rectangle" else 0.0
+    return rounded_rectangle(w, h, min(_f(stack, "Corner") / 100.0, 0.5) * min(w, h) if kind == "Rectangle" else 0.0, ox, oy)
+
+
+def rounded_rectangle(w: float, h: float, r: float, ox: float = 0.0, oy: float = 0.0) -> list[Point]:
+    """Outline of a rectangle round (ox, oy) with corners of radius r."""
     if r <= 1e-9:
         return [(ox - w / 2, oy - h / 2), (ox + w / 2, oy - h / 2), (ox + w / 2, oy + h / 2),
                 (ox - w / 2, oy + h / 2)]
