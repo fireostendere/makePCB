@@ -2,7 +2,8 @@
 
     makepcb <design or netlist> [--adapter <name>] [--native <folder>] [--rules <file.json>]
             [--schematic <file.dchxml>] [--preserve-drawing <original.dchxml>]
-            [--pin-contract <pins.json>] [--refill] [--json] [--offline]
+            [--pin-contract <pins.json>] [--presentation-of <original.dchxml>]
+            [--refill] [--json] [--offline]
 
 A gate either blocks or remarks. A blocking gate looks for what can stop the circuit or
 the board from working; its finding is a FAIL. A remarking gate looks at how the drawing
@@ -25,6 +26,7 @@ from importlib.metadata import entry_points
 from . import altium, easyeda, easyeda_pro, interchange, kicad
 from .drawing import preserve
 from .pin_contract import check_pins
+from .presentation import check_presentation
 from .xml_load import diptrace_export, parse_xml, read_bytes
 from .board_reader import read_board
 from .board_gates import run_board_gates
@@ -44,19 +46,22 @@ def run_gates(
     path: Path, *, native: Path | None = None, rules: Path | None = None,
     schematic: Path | None = None, adapter: str = "auto", refill: bool = False,
     preserve_drawing: Path | None = None, pin_contract: Path | None = None, document: str | None = None,
+    presentation: Path | None = None,
 ) -> list[GateResult]:
     """All gates for one export; the kind comes from the file, not from its name.
     ``schematic`` is the board's own schematic for PCB-NETLIST, or a reference schematic
     for a presentation-only edit (SCH-IDENTITY). ``refill``: judge freshly
     poured copper, not the fill saved in the file (a DipTrace board's pours computed by
-    makePCB, a KiCad board's zones refilled by KiCad's DRC)."""
-    if preserve_drawing is not None or pin_contract is not None:
+    makePCB, a KiCad board's zones refilled by KiCad's DRC). ``presentation``: the original
+    of a presentation-only edit (SCH-PRESENTATION and its review remarks)."""
+    if preserve_drawing is not None or pin_contract is not None or presentation is not None:
         if adapter != "auto":
-            raise ValueError("--preserve-drawing and --pin-contract require DipTrace XML auto-detection")
+            raise ValueError("--preserve-drawing, --pin-contract and --presentation-of require DipTrace XML "
+                             "auto-detection")
         data = _design_bytes(path)
         export = diptrace_export(path, data, parse_xml(data))
         kind = export.root.get("Type")
-        if kind == "DipTrace-PCB" and pin_contract is not None and preserve_drawing is None:
+        if kind == "DipTrace-PCB" and pin_contract is not None and preserve_drawing is None and presentation is None:
             if schematic is None:
                 raise ValueError("--pin-contract on a board also requires --schematic")
             board = read_board(path, export=export)
@@ -75,6 +80,8 @@ def run_gates(
             guards.append(preserve(export, preserve_drawing, copies))
         if pin_contract is not None:
             guards.extend(check_pins(pin_contract, sch, export))
+        if presentation is not None:
+            guards.extend(check_presentation(presentation, path))
         return [*guards, *run_schematic_gates(sch, native, rules, schematic)]
     options = dict(native=native, rules=rules, schematic=schematic)
     if adapter not in ("auto", "board-import", "netlist"):
@@ -170,6 +177,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="check pinned C header GPIO declarations against DipTrace XML terminals")
     parser.add_argument("--preserve-drawing", type=Path,
                         help="protect the original DipTrace symbols, wires and junctions against loss")
+    parser.add_argument("--presentation-of", type=Path, metavar="ORIGINAL",
+                        help="original DipTrace schematic of a presentation-only edit: the circuit must "
+                        "stay the same; frames and descriptions are listed for a human review")
     parser.add_argument("--refill", action="store_true",
                         help="judge freshly poured copper, not the fill saved in the file "
                         "(computed anyway for a DipTrace board whose saved fill is missing or stale)")
@@ -183,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         results = run_gates(args.file, native=args.native, rules=args.rules,
                             schematic=args.schematic, adapter=args.adapter, refill=args.refill,
                             preserve_drawing=args.preserve_drawing, pin_contract=args.pin_contract,
-                            document=args.document)
+                            document=args.document, presentation=args.presentation_of)
     except (OSError, ValueError) as error:
         print(f"ERROR: {args.file}: {error}", file=sys.stderr)
         return 2

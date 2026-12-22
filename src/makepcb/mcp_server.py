@@ -57,9 +57,10 @@ def main() -> None:
                    rules: str | None = None, priority_nets: list[str] | None = None, power_first: bool = False,
                    unchanged_attempts: int = 1, max_tries: int = 8, local_margin: float = 2.0,
                    local_budget: int = 30_000, local_only: bool = False, budget: int = 400_000,
-                   via_reach: float = 1.5) -> dict:
+                   via_reach: float = 1.5, seconds: float | None = None) -> dict:
         """Propose new tracks for a DipTrace board XML in x0,y0,x1,y1 mm. Omit nets to find
-        open nets. Set local_only for a bounded first pass. Margins and via_reach in mm.
+        open nets. Set local_only for a bounded first pass. Margins and via_reach in mm;
+        seconds: a wall-clock limit for the search (none by default).
         Returns the edit plan, unfinished nets and search log, never writes or signs off."""
         try:
             from .router import Search, plan_route as propose
@@ -69,12 +70,67 @@ def main() -> None:
             raise ValueError("Install makepcb[route] for routing") from exc
         search = Search(margin_mm=local_margin, local_budget=local_budget, escalate=not local_only,
                         unchanged_attempts=unchanged_attempts, via_reach_mm=via_reach,
-                        priority_nets=tuple(priority_nets or ()), power_first=power_first)
+                        priority_nets=tuple(priority_nets or ()), power_first=power_first, seconds=seconds)
         diagnostics: list[str] = []
         plan, requested, left = propose(read_board(Path(path)), parse_box(box), nets=nets, width=width,
                                         rules=Path(rules) if rules else None, search=search,
                                         budget=budget, max_tries=max_tries, log=diagnostics.append)
         return {**plan.preview(), "nets": requested, "left": left, "diagnostics": diagnostics}
+
+    sessions: list = []   # one route action session per server, made on first use
+
+    def route_session():
+        if not sessions:
+            import tempfile
+            try:
+                from .route_actions import RouteSession
+            except ModuleNotFoundError as exc:
+                if exc.name != "numpy":
+                    raise
+                raise ValueError("Install makepcb[route] for routing") from exc
+            sessions.append(RouteSession(Path(tempfile.mkdtemp(prefix="makepcb-route-"))))
+        return sessions[0]
+
+    @server.tool()
+    def observe_route(path: str, box: str, nets: list[str] | None = None, locked: list[str] | None = None,
+                      actions: int = 8, seconds: float | None = None, rules: str | None = None) -> dict:
+        """Observe a DipTrace board XML for routing in x0,y0,x1,y1 mm: a stable state_id, the open
+        pad groups with their blockers, the remaining budget (actions and seconds for the whole run)
+        and what may not change. The board becomes the session's current revision. Never writes."""
+        scope = {"box": list(parse_box(box)), **({"nets": nets} if nets else {}),
+                 **({"locked": locked} if locked else {})}
+        return route_session().observe_route(Path(path), scope, {"actions": actions, "seconds": seconds},
+                                             Path(rules) if rules else None)
+
+    @server.tool()
+    def enumerate_actions(state_id: str) -> dict:
+        """The closed catalog of legal actions for an observed state; stop is always one."""
+        return {"state_id": state_id, "actions": route_session().enumerate_actions(state_id)}
+
+    @server.tool()
+    def simulate_action(choice: str, budget: float | None = None) -> dict:
+        """choice: the policy's answer as strict JSON {"state_id": "...", "action_id": "..."}; any
+        other key, a stale state or an id outside the catalog is refused. Runs the action on a copy
+        through the router and its guard (budget: wall seconds for it) and returns the candidate and
+        its real outcome. Spends one action; never changes the board."""
+        session = route_session()
+        picked = session.select(choice)
+        return session.simulate_action(picked["state_id"], picked["action_id"], budget)
+
+    @server.tool()
+    async def verify_candidate(candidate_id: str) -> dict:
+        """Write a candidate through the DipTrace MCP adapter to a new file, read it back into the
+        evidence envelope and return the refusals; verified only when there are none."""
+        import asyncio
+        # the adapter runs its own event loop (asyncio.run), which cannot start inside this one
+        refusals = await asyncio.to_thread(route_session().verify_candidate, candidate_id)
+        return {"candidate_id": candidate_id, "verified": not refusals, "refusals": refusals}
+
+    @server.tool()
+    def apply_verified(candidate_id: str, expected_revision: str) -> dict:
+        """Make a verified candidate's written file the session's revision, only if its base is both
+        expected_revision and the current revision. The source board is never touched."""
+        return route_session().apply_verified(candidate_id, expected_revision)
 
     @server.tool()
     def inspect_impact(before: str, after: str, before_rules: str | None = None,

@@ -10,6 +10,49 @@
 - EasyEDA Pro boards: a pad drawn as a polygon is read where it lies. Its outline is kept in the
   footprint's frame and was shifted by the pad's place before. Rounded rectangular pads are read
   with their corners, and holes without copper are read as holes.
+- PCB-SPACING: two parts' body outlines keep JLCPCB's published minimum for their
+  package pair (chip, SOT, SOP/SOIC, QFP, QFN, BGA; jlcpcb.com/help/article/minimum-spacing-for-smd-components,
+  read 2026-12-20), told from the pads and the outline, not from names; a pair the table does not
+  name or a part it cannot class keeps 0.25 mm. The table lives in the fab limits as `part_spacing_mm`.
+- PCB-SPACING: a part's body outline (its assembly drawing, a round body as its circle) keeps
+  0.25 mm off another part's on its side; two bodies that overlap or touch with every pad
+  clear of them now fail the gate. `parts_without_body` counts the parts it cannot judge.
+- Router: without a rules file a supply net at the house default width is no longer
+  laid narrower (into a narrow pad, at a halved fall-back width, or in a capacitor
+  chain). PCB-WIDTH fails such a segment and the route guard then rejected the whole
+  plan; the connection is now left open and the rest of the plan stands.
+- PCB-WIDTH, without a rules file: a supply net may neck down within 1 mm of a pad
+  too narrow for the default width (before, such a pin had no legal trace: PCB-PADENTRY
+  forbids the wide one). The router lays that neck and the full width beyond it.
+- PCB-DIFFPAIR fails a declared pair whose two lines touch or cross on one layer
+  (`pair_metric.py`); before, equal lengths let a crossed pair pass.
+- PCB-RETURNPATH, a remark gate on the filled copper (`return_path.py`): clearance
+  holes merged into a slot under a pair trace, a layer change without a legal
+  stitching via, open pour islands. Plain gaps stay PCB-REFPLANE's.
+- PCB-3DMODEL, a remark gate for now: every file a part's `<Model3D Type="File">`
+  names is a STEP file beside the board (`mcad_bridge.read_parts`). It appears only
+  when the board names a model file.
+- PCB-IR-DROP: the rules file's `ir` cases through the DC copper solver, each drop
+  against its `max_drop_v`; a case with a missing input leaves the gate NOT_RUN. It
+  appears only when the rules file has `ir` cases.
+- `makepcb --presentation-of ORIGINAL`: SCH-PRESENTATION (same circuit, symbols and
+  drawn wires) and SCH-PRESENTATION-REVIEW (frames and descriptions for a human)
+  on a presentation-only edit, run on the file the CAD saved and re-exported.
+- `--rule-deck PATH...` on the planning CLIs (router, cleanup): the author's rule
+  files hashed before planning and `<out>.evidence.json` written beside the plan
+  (`Plan.evidence`, `evidence.py`).
+- Coverage counts (`evaluated`, `required`) from PCB-STUB, PCB-FAB, PCB-VIAINPAD,
+  PCB-DIFFPAIR and PCB-REFPLANE, read by the evidence envelope. PCB-CLEARANCE,
+  PCB-FABLIMITS, PCB-VIAS, PCB-THERMAL and PCB-WIDTH report none yet, so an
+  envelope that requires them is refused.
+- MCP tools over the route action catalog: `observe_route`, `enumerate_actions`,
+  `simulate_action` (the policy's strict JSON choice, through the selector),
+  `verify_candidate`, `apply_verified`.
+- Opt-in, not default (docs/ROUTER.md): reference search, diagnosis of open
+  connections, global soft guide, scoped repair, incremental check, action catalog,
+  grid job and H/V/Z sweep backend with negotiation, polish operators; also the
+  control boards, bench runner, native readback and DRC, ECAD/MCAD bridge, DC copper
+  solver, SPICE screening and physics profiles as Python modules.
 
 ## 0.3.1
 

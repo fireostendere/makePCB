@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import sys
 from xml.etree import ElementTree as ET
 
@@ -11,6 +12,7 @@ import pytest
 from makepcb import apply, diptrace, router
 from makepcb.board_reader import read_board
 from makepcb.iteration import Plan, Snapshot
+from makepcb.route_guard import guarded_route
 from makepcb.synthetic import Pcb
 
 
@@ -24,31 +26,43 @@ def _board(net="SIG"):
     return pcb
 
 
-def test_power_fallback_cannot_publish_a_thin_supply(tmp_path, capsys):
+def test_a_supply_with_no_way_at_its_width_is_left_open_and_a_thin_one_is_refused(tmp_path):
     pcb = _board("VBUS")
-    # The full width cannot pass, so search tries a narrower policy. The
-    # resulting long neck is a real PCB-WIDTH violation, not a legal escape.
+    # The full width cannot pass. A net at the house default has no narrower try: PCB-WIDTH fails any
+    # narrower segment of it, so the router leaves it open and the rest of the plan stands.
     for i, (lo, hi) in enumerate([(0, 7.8), (8.2, 20)]):
         pcb.shapes.append(f'<Shape Id="{i}" Type="Rectangle" AllLayers="Y" Layer="Route Keepout">'
                           f'<Points><Point X="9" Y="{lo}"/><Point X="11" Y="{hi}"/></Points></Shape>')
     source = pcb.write(tmp_path)
-    out, dest = tmp_path / "proposal.json", tmp_path / "candidate.dipxml"
-    original = source.read_bytes()
-    assert router.main([str(source), "--out", str(out), "--candidate", str(dest),
-                        "--box", "0,0,20,20"]) != 0
-    output = capsys.readouterr()
-    assert "left in pieces: ['VBUS']" in output.out and "PCB-WIDTH" in output.err
+    out = tmp_path / "proposal.json"
+    router.main([str(source), "--out", str(out), "--candidate", str(tmp_path / "candidate.dipxml"),
+                 "--box", "0,0,20,20"])
     doc = json.loads(out.read_text())
-    review = doc["review"]
-    assert doc["edits"] == [] and review["rejected"]
-    assert review["attempted_left"] == []
-    assert review["attempted_copper"]["VBUS"]["widths_mm"] == [0.25]   # the signal width, not the supply's
-    assert review["attempted_copper"]["VBUS"]["supply_required_mm"] == 0.5
-    assert review["issues"][0]["gate"] == "PCB-WIDTH"
-    assert not dest.exists() and source.read_bytes() == original
-    with pytest.raises(ValueError, match="rejected"):
-        apply.apply_saved(source, out, dest, tmp_path / "state")
-    assert not dest.exists()
+    assert doc["edits"] == [] and not doc["review"]["rejected"] and doc["review"]["left"] == ["VBUS"]
+    # The guard itself still turns down a thin supply, whoever lays it.
+    board = read_board(source)
+    a, b = (p for p in board.pads if p.net == "VBUS")
+    edits = [{"op": "add", "net": "VBUS", "width": 0.25, "via": {"pad": 0.6, "drill": 0.3},
+              "points": [list(a.at), list(b.at)], "layers": [board.layer_name(min(a.layers))], "vias": []}]
+    before = Snapshot(board, None)
+    plan = guarded_route(before, Snapshot(router.apply(board, edits), None), edits, BOX, ["VBUS"], [], 0.25)
+    assert plan.rejected and plan.review["issues"][0]["gate"] == "PCB-WIDTH"
+    assert plan.review["attempted_copper"]["VBUS"]["supply_required_mm"] == 0.5
+
+
+def test_a_supply_takes_a_short_neck_into_a_narrow_pin_and_keeps_its_width_beyond(tmp_path):
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+    pcb.comp("U1", "Qfn", (10, 10), {1: "VBUS", 2: "X"}, silk=None)
+    board = read_board(pcb.write(tmp_path))
+    plan, _nets, left = router.plan_route(board, BOX, nets=["VBUS"])
+    assert not plan.rejected and left == []
+    widths = sorted({edit["width"] for edit in plan.edits})
+    assert widths == [0.25, 0.5]
+    pin = next(p for p in board.pads if (p.owner, p.number) == ("U1", "1"))
+    for edit in plan.edits:
+        if edit["width"] < 0.5:        # the neck stands on the pin and stays within the gate's 1 mm of it
+            assert all(math.dist(point, pin.at) <= 1.0 for point in edit["points"])
 
 
 def test_route_refills_other_nets_and_preserves_existing_pad_pairs(tmp_path):

@@ -35,7 +35,7 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
                         schematic=board_schematic().write(tmp_path))
     assert [g.id for g in results] == [
         "PCB-UNROUTED", "PCB-ANGLES", "PCB-WIDTH", "PCB-VIAS", "PCB-POUR", "PCB-STITCH",
-        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
+        "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-RETURNPATH", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
         "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-SPACING", "PCB-DECOUPLING", "PCB-NETLIST",
@@ -406,6 +406,26 @@ def test_a_narrow_supply_trace_fails_the_width_gate(tmp_path: Path) -> None:
     assert "house default" in result.findings[0].message
 
 
+def test_a_supply_may_neck_into_a_pin_too_narrow_for_its_width(tmp_path: Path) -> None:
+    """Owner 2026-12-20: without a rules file a supply net may be narrower only within 1 mm of a pad its 0.5 mm cannot
+    enter (U1.1 is 0.25 mm across); a longer neck, or one at a pad wide enough, still fails."""
+    def board(cut: float, tail: list[tuple[Any, ...]] = []) -> Path:
+        pcb = Pcb()
+        pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+        pcb.comp("U1", "Qfn", (10, 10), {1: "VBUS"}, silk=None)
+        pcb.trace("VBUS", [(5, 10.25), (cut, 10.25, 0, 0.5), (8.35, 10.25, 0, 0.25), *tail])
+        return pcb.write(tmp_path)
+
+    assert gate(board(7.45), "PCB-WIDTH").status == "PASS"
+    long = gate(board(6.5), "PCB-WIDTH")
+    assert long.status == "FAIL" and "1 segment(s), 1.8 mm" in long.findings[0].message
+    pcb = Pcb()
+    pcb.comp("R1", "Chip", (4, 10.25), {1: "A", 2: "VBUS"}, silk=None)
+    pcb.comp("R2", "Chip", (9, 10.25), {1: "VBUS", 2: "B"}, silk=None)
+    pcb.trace("VBUS", [(5, 10.25), (7.4, 10.25, 0, 0.5), (8, 10.25, 0, 0.25)])
+    assert gate(pcb.write(tmp_path), "PCB-WIDTH").status == "FAIL"        # R2.1 takes the full width
+
+
 def test_a_supply_net_in_a_narrow_net_class_fails_the_width_gate(tmp_path: Path) -> None:
     """Owner 2026-12-20, net classes left unused: DipTrace's router and DRC go by a net's class, so a supply net's class
     lays it as wide as its current needs. +5V's traces are 0.5 mm, its class (the base's pair class) 0.2 mm."""
@@ -646,6 +666,106 @@ def test_a_pad_keeps_off_another_parts_body(tmp_path: Path, x: float, gap: float
         assert found[0].measured == pytest.approx(gap, abs=1e-6) and "keeps 0.25 mm off" in found[0].message
 
 
+# A radial capacitor: two pins inside a round body 4 mm across, drawn as an obround on its assembly layer
+RADIAL = ('<Pattern PatternStyle="Radial"><Name>RADIAL</Name><Pads>'
+          '<Pad Id="1" Style="Pin" X="0" Y="-1" Angle="0" Side="Top"><Number>1</Number></Pad>'
+          '<Pad Id="2" Style="Pin" X="0" Y="1" Angle="0" Side="Top"><Number>2</Number></Pad></Pads>'
+          '<Shapes><Shape Id="1" Type="Obround" Layer="Top Assy" LineWidth="0.1"><Points>'
+          '<Point X="-2" Y="-2"/><Point X="2" Y="2"/></Points></Shape></Shapes></Pattern>')
+
+
+@pytest.mark.parametrize("pattern, at, gap", [
+    ("Socket", (46.0, 30), 0.0),            # the two outlines on one line: overlap
+    ("Socket", (46.2, 30), 0.1),
+    ("Socket", (46.5, 30), None),
+    ("Radial", (45.2, 32), 0.1),            # beside the socket: 0.1 mm from its outline to the circle
+    ("Radial", (45.15, 38.15), None),       # off its corner: the boxes 0.07 mm apart, the circle 0.92 mm
+])
+def test_a_body_keeps_off_another_parts_body(tmp_path: Path, pattern: str, at: tuple[float, float],
+                                             gap: float | None) -> None:
+    """Owner 2026-12-20: "keep the distance from the outlines, not from the lands". Two bodies keep 0.25 mm apart
+    with every pad clear of them; a round body is its circle. The socket's outline runs x 36.95..43.05."""
+    pcb = base_board()
+    pcb.comp("J6", "Socket", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("C9", pattern, at, {1: "+5V", 2: "SIG"}, silk=None)
+    path = pcb.write(tmp_path)
+    path.write_text(path.read_text().replace("</Patterns>", RADIAL + "</Patterns>", 1))
+    result = gate(path, "PCB-SPACING")
+    found = [f for f in result.findings if "body" in f.message]
+    if gap is None:
+        assert not found
+    else:
+        assert [f.objects for f in found] == [("C9", "J6")] and result.status == "FAIL" and result.blocks
+        assert found[0].measured == pytest.approx(gap, abs=1e-6)
+        assert ("C9's body overlaps J6's body" if gap == 0.0 else f"C9's body stands {gap:.2f} mm off J6's body") \
+            in found[0].message
+
+
+# An 0805 chip (body 2.0 x 1.25, its pads under it) and an SOIC-8 (body 3.9 x 4.9, its leads out past the long sides)
+CHIP0805 = ('<Pattern PatternStyle="C0805"><Name>C0805</Name><Pads>'
+            '<Pad Id="1" Style="Lead" X="-0.6" Y="0" Angle="1.5707963" Side="Top"><Number>1</Number></Pad>'
+            '<Pad Id="2" Style="Lead" X="0.6" Y="0" Angle="1.5707963" Side="Top"><Number>2</Number></Pad></Pads>'
+            '<Shapes><Shape Id="1" Type="Rectangle" Layer="Top Assy" LineWidth="0.1"><Points>'
+            '<Point X="-1" Y="-0.625"/><Point X="1" Y="0.625"/></Points></Shape></Shapes></Pattern>')
+SOIC8 = ('<Pattern PatternStyle="Soic"><Name>SOIC8</Name><Pads>'
+         + "".join(f'<Pad Id="{i + 1}" Style="Lead" X="{x}" Y="{y}" Angle="0" Side="Top"><Number>{i + 1}</Number></Pad>'
+                   for i, (x, y) in enumerate([(-2.7, y) for y in (-1.905, -0.635, 0.635, 1.905)]
+                                              + [(2.7, y) for y in (1.905, 0.635, -0.635, -1.905)]))
+         + '</Pads><Shapes><Shape Id="1" Type="Rectangle" Layer="Top Assy" LineWidth="0.1"><Points>'
+         '<Point X="-1.95" Y="-2.45"/><Point X="1.95" Y="2.45"/></Points></Shape></Shapes></Pattern>')
+
+
+@pytest.mark.parametrize("other, at, gap, limit", [
+    ("C0805", (42.3, 30), 0.2, None),            # chip-chip: JLCPCB 0.18
+    ("C0805", (42.2, 30), 0.1, 0.18),
+    ("Soic", (40, 33.475), 0.3, 0.4),            # SOIC above the chip, clear of its leads: JLCPCB 0.4
+    ("Socket", (44.3, 30), 0.2, 0.25),      # a through-hole socket has no row: the courtyard excess
+])
+def test_bodies_keep_the_fabs_minimum_for_their_packages(tmp_path: Path, other: str, at: tuple[float, float],
+                                                         gap: float, limit: float | None) -> None:
+    """Owner 2026-12-20: the spacing between part outlines goes by JLCPCB's published minimum per package pair; a pair
+    the table does not name keeps 0.25 mm."""
+    pcb = base_board()
+    pcb.comp("C9", "C0805", (40, 30), {1: "+5V", 2: "SIG"}, silk=None)
+    pcb.comp("U9", other, at, {1: "+5V", 2: "SIG"}, silk=None)
+    path = pcb.write(tmp_path)
+    path.write_text(path.read_text().replace("</Patterns>", CHIP0805 + SOIC8 + "</Patterns>", 1))
+    machine = tmp_path / "machine.json"
+    machine.write_text('{"assembly": "machine"}')
+    found = [f for f in gate(path, "PCB-SPACING", rules=machine).findings if "body" in f.message]
+    if limit is None:
+        assert not found
+    else:
+        assert len(found) == 1 and found[0].measured == pytest.approx(gap, abs=1e-6) and found[0].limit == limit
+        assert ("JLCPCB minimum for chip 0603/0805–" if limit != 0.25 else "courtyard excess") in found[0].message
+
+
+def test_package_classes_come_from_the_pads_and_the_outline() -> None:
+    from makepcb.board_reader import Pad
+    from makepcb.geom import Shape
+
+    def pads(*spots: tuple[float, float, float, float]) -> list[Pad]:
+        return [Pad("U1", str(i), None, frozenset({0}), Shape(((x - w / 2, y - h / 2), (x + w / 2, y + h / 2)), 0.0,
+                                                              filled=True), (x, y))
+                for i, (x, y, w, h) in enumerate(spots)]
+
+    quad = [(x, y, 0.25, 0.6) for x in (-0.25, 0.25) for y in (-1.65, 1.65)] + \
+           [(x, y, 0.6, 0.25) for x in (-1.65, 1.65) for y in (-0.25, 0.25)]
+    assert board_gates.package_class(pads((-0.5, 0, 0.5, 0.5), (0.5, 0, 0.5, 0.5)), (-0.55, -0.3, 0.55, 0.3)) \
+        == "chip 0201/0402"
+    assert board_gates.package_class(pads(*quad, (0, 0, 2, 2)), (-1.8, -1.8, 1.8, 1.8)) == "QFN"
+    assert board_gates.package_class(pads(*quad), (-1.0, -1.0, 1.0, 1.0)) == "QFP"
+    assert board_gates.package_class(pads(*[(x, y, 0.5, 0.5) for x in (-1, 0, 1) for y in (-1, 0, 1)]),
+                                     (-1.5, -1.5, 1.5, 1.5)) == "BGA"
+    assert board_gates.package_class(pads(*[(x, y, 1.4, 1.2) for x in (-1.1, 1.1) for y in (-0.8, 0.8)]),
+                                     (-1.6, -1.25, 1.6, 1.25)) is None       # four pads in a square: a crystal
+    assert board_gates.package_class(pads((-0.5, 0, 0.5, 0.5), (0.5, 0, 0.5, 0.5)), None) is None
+    table = board_gates.JLCPCB_LIMITS["part_spacing_mm"]
+    assert board_gates.part_gap(table, "QFN", "chip 1206") == 1.0 and board_gates.part_gap(table, "SOT", "QFP") == 1.0
+    assert board_gates.part_gap(table, "chip 1206", "chip 0201/0402") == 0.25
+    assert board_gates.part_gap(table, "BGA", None) is None
+
+
 def test_a_missing_plane_fails_the_pour_gate(tmp_path: Path) -> None:
     pcb = base_board()
     del pcb.pours[1]
@@ -826,7 +946,7 @@ def test_a_pair_on_different_layers_fails_the_pair_gate(tmp_path: Path) -> None:
     under = [(9, 17.5), (10, 17.5, 0, 0.25, "via"), (12, 17.5, 1, 0.25, "via"),
              (13, 17.5, 0, 0.25)]
     path = _pair(under).write(tmp_path)
-    assert failed(path) == {"PCB-DIFFPAIR"}
+    assert failed(path) == {"PCB-DIFFPAIR", "PCB-RETURNPATH"}   # a remark: its vias have no GND stitch beside them
     assert messages(gate(path, "PCB-DIFFPAIR")) == "layers differ: Top against Top+Bottom"
 
 
@@ -976,3 +1096,69 @@ def test_a_posted_refill_counts_when_the_saved_board_holds_the_poured_copper(
                             {"name": "run_drc", "status": "completed"}]
     evidence.write_text(json.dumps(data))
     assert gate(path, "PCB-NATIVE", native=folder).status == status
+
+
+def _model_gate(tmp_path: Path, positive: bool) -> list[GateResult]:
+    from makepcb.controls import cases
+
+    case = next(c for c in cases() if c.control == "physical-model" and c.positive is positive)
+    return [g for g in board_gates.run_board_gates(read_board(case.write(tmp_path))) if g.id == "PCB-3DMODEL"]
+
+
+def test_a_board_naming_no_model_file_has_no_model_gate(tmp_path: Path) -> None:
+    assert not [g for g in board_gates.run_board_gates(base_board().write(tmp_path)) if g.id == "PCB-3DMODEL"]
+
+
+def test_every_named_model_file_beside_the_board_passes(tmp_path: Path) -> None:
+    [result] = _model_gate(tmp_path, True)
+    assert result.status == "PASS" and (result.numbers["evaluated"], result.numbers["required"]) == (1, 1)
+
+
+def test_a_missing_model_file_is_named_with_its_parts(tmp_path: Path) -> None:
+    [result] = _model_gate(tmp_path, False)
+    assert result.status == "REMARK" and not result.blocks   # the owner decides whether it blocks
+    [finding] = result.findings
+    assert finding.objects[-1] == "chip.step" and len(finding.objects) == 3 and "not found" in finding.message
+    assert result.numbers["missing"] == 1
+
+
+IR = {"from": "J1.1", "to": "R1.1", "current_a": 1.0, "copper_um": {"Top": 35.0, "Bottom": 35.0},
+      "resistivity_ohm_m": 1.72e-8, "alpha_per_c": 0.00393, "reference_c": 20.0, "temperature_c": 20.0,
+      "cell_mm": 0.05, "max_drop_v": 1.0}
+
+
+def _ir(tmp_path: Path, pcb: Any, *cases: dict[str, Any]) -> list[GateResult]:
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"ir": list(cases)} if cases else {}))
+    return [g for g in board_gates.run_board_gates(pcb.write(tmp_path), rules=rules) if g.id == "PCB-IR-DROP"]
+
+
+def test_without_ir_cases_there_is_no_ir_gate(tmp_path: Path) -> None:
+    assert _ir(tmp_path, base_board()) == []
+
+
+def test_a_drop_within_its_limit_passes_with_its_numbers(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), IR)
+    [row] = result.numbers["ir"]
+    assert result.status == "PASS" and row["status"] == "SOLVED"
+    assert 0 < row["voltage_drop_v"] < 1.0 and row["resistance_ohm"] > 0 and row["evaluated"]["terminals"] == 2
+
+
+def test_a_drop_over_its_limit_fails(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {**IR, "max_drop_v": 1e-6})
+    assert result.status == "FAIL" and result.findings[0].measured > result.findings[0].limit == 1e-6
+
+
+def test_a_broken_path_fails_as_an_open_path(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(signal=False), {**IR, "from": "R1.2", "to": "R2.1"})
+    assert result.status == "FAIL" and messages(result).startswith("open path")
+
+
+def test_a_missing_input_leaves_the_case_not_judged(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {k: v for k, v in IR.items() if k != "resistivity_ohm_m"})
+    assert result.status == "NOT_RUN" and "resistivity_ohm_m" in result.note and not result.findings
+
+
+def test_an_ir_case_with_an_unknown_key_is_a_rules_finding(tmp_path: Path) -> None:
+    [result] = _ir(tmp_path, base_board(), {**IR, "copper_oz": 1})
+    assert result.status == "FAIL" and "unknown key copper_oz" in messages(result)

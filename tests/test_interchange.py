@@ -72,7 +72,8 @@ def test_mcp_client_checks_and_plans(tmp_path):
             assert {t.name for t in (await client.list_tools()).tools} == {
                 "check_design", "check_netlist", "check_routing", "inspect_impact",
                 "plan_cleanup", "plan_route", "plan_schematic",
-                "spice_evidence", "spice_run", "spice_scenarios"}
+                "spice_evidence", "spice_run", "spice_scenarios",
+                "observe_route", "enumerate_actions", "simulate_action", "verify_candidate", "apply_verified"}
             for name, args in [("check_design", {"path": str(path)}), ("check_netlist", {"design": DESIGN})]:
                 result = await client.call_tool(name, {**args, "offline": True})
                 assert not result.isError
@@ -104,7 +105,7 @@ def test_mcp_client_checks_and_plans(tmp_path):
             assert not result.isError
             bounded = json.loads(result.content[0].text)
             assert bounded["left"] == ["SIG"] and bounded["plan"]["edits"] == []
-            assert "expanded=6" in bounded["diagnostics"][-1]
+            assert any("expanded=6" in line for line in bounded["diagnostics"])
             assert board.read_bytes() == original
             result = await client.call_tool("inspect_impact", {
                 "before": str(board), "after": str(board), "parity": True})

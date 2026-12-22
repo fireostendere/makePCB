@@ -16,6 +16,7 @@ from typing import Any
 from .board_reader import Board, Fill, Pad, Segment, read_board
 from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
+from .mcad_bridge import read_parts
 from .geom import (
     Grid,
     Point,
@@ -630,8 +631,11 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
             continue
         narrowest[name] = min(board.segments[n - first].width for n in nodes)
         if match is None:  # a supply net by its name, current unknown
+            tight = [pad for pad in board.pads if pad.net == name and not pad.via
+                     and narrow_side(pad) < DEFAULT_SUPPLY_WIDTH_MM - 1e-9]
             short = [board.segments[n - first] for n in nodes
-                     if board.segments[n - first].width < DEFAULT_SUPPLY_WIDTH_MM - 1e-9]
+                     if board.segments[n - first].width < DEFAULT_SUPPLY_WIDTH_MM - 1e-9
+                     and not _supply_neck(board.segments[n - first], tight)]
             required[name] = DEFAULT_SUPPLY_WIDTH_MM
             if short:
                 seg = min(short, key=lambda s: (s.width, s.trace))
@@ -701,6 +705,28 @@ def width(layout: Layout, rules: Path | None) -> GateResult:
 SIGNAL_WIDTH_MM = 0.25   # every ordinary signal trace (owner, 2026-12-18, from a reviewer: "толщина дорожек сигнальных разная")
 FINE_PAD_MM = 0.4        # a pin narrower than this (fine pitch) may be met by a narrower neck
 NECK_MM = 1.0            # that far from such a pin of its net
+
+
+def narrow_side(pad: Pad) -> float:
+    """The widest trace that enters the pad through its narrow side (PCB-PADENTRY: no wider than the edge),
+    down to 0.01 mm: a pin's end, a round pad's diameter."""
+    shape = pad.shape
+    pts = shape.points
+    if shape.filled and len(pts) > 2:
+        ca, sa = math.cos(pad.angle), math.sin(pad.angle)
+        local = [(x * ca + y * sa, -x * sa + y * ca) for x, y in pts]
+        side = min(max(q[0] for q in local) - min(q[0] for q in local),
+                   max(q[1] for q in local) - min(q[1] for q in local))
+        return math.floor((side + 2 * shape.radius) * 100 + 1e-6) / 100
+    return math.floor(2 * shape.radius * 100 + 1e-6) / 100
+
+
+def _supply_neck(seg: Segment, pads: list[Pad]) -> bool:
+    """A supply net with no declared current may be narrower only as a short neck into a pin a trace of the default
+    width cannot enter (PCB-PADENTRY: no wider than the pad's edge): the whole segment within NECK_MM of such a pad
+    of its net (owner, 2026-12-20: «Делай»; before, such a pin had no legal trace without a rules file)."""
+    return any(all(distance(Shape((pt,), 0.0), pad.shape) <= NECK_MM + 1e-6 for pt in seg.shape.points)
+               for pad in pads)
 
 
 def _signal_widths(board: Board, names: list[str], ruled: dict[str, str | None], data: dict[str, Any],
@@ -1058,7 +1084,16 @@ def diffpair(layout: Layout) -> GateResult:
     bumps = _misplaced_bumps(board)
     for finding in bumps:
         gate.add(finding)
-    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps))
+    from .pair_metric import pair_metric  # pair_metric imports this module
+    crossings = 0
+    for pos, neg in dict.fromkeys((pos, neg) for pos, neg, _ in board.diff_pairs):
+        for at in pair_metric(board, pos, neg).crossings:
+            crossings += 1
+            gate.add(Finding("board", (pos, neg), "the two lines of the pair cross on one layer", at=at))
+    named = named_pairs({p.net for p in board.pads if p.net} | {s.net for s in board.segments})
+    gate.numbers.update(worst_path_skew_mm=worst, misplaced_bumps=len(bumps), crossings=crossings,
+                        evaluated=gate.numbers["pairs"],
+                        required=len({frozenset(p[:2]) for p in board.diff_pairs} | set(map(frozenset, named))))
     return gate.close()
 
 
@@ -1421,9 +1456,34 @@ def refplane(layout: Layout, rules: Path | None = None) -> GateResult:
                              measured=length, limit=width))
             gaps += length
     gate.numbers.update(pair_nets=len(nets), pour_fill=_fill_used(board),
+                        evaluated=len({net for net, _ in lanes}), required=len(nets),
                         outer_length_mm=round(over, 1),
                         over_gaps_mm=round(gaps, 2), centre_over_holes_mm=round(holes_mm, 2),
                         edge_over_clearance_holes_mm=round(edges, 2))
+    return gate.close()
+
+
+def return_path(layout: Layout) -> GateResult:
+    """return_path.py's findings other than plain gaps (PCB-REFPLANE's own), as remarks: its
+    stitching distance is a house value with no source."""
+    from .return_path import STITCH_MM, analyze  # return_path imports this module
+    board = layout.board
+    gate = GateResult("PCB-RETURNPATH", "pair return path on filled copper: slots, stitching vias, open islands",
+                      limits={"stitch_mm": STITCH_MM}, blocks=False)
+    pairs = bool(board.diff_pairs)
+    if not pairs and not any(p.poured and p.fill is not None for p in board.pours):
+        gate.status, gate.note = "NOT_RUN", "no declared differential pair and no filled pour"
+        return gate.close()
+    traces, islands = analyze(board)
+    for trace in traces:
+        for finding in trace.findings:
+            if "over a gap in the filled copper" not in finding.message:
+                gate.add(finding)
+    for finding in islands:
+        gate.add(finding)
+    unjudged = [f"{t.net} #{t.trace}: {t.note}" for t in traces if t.status == "NOT_RUN"]
+    gate.numbers.update(pair_traces=len(traces), traces_not_run=len(unjudged), open_islands=len(islands))
+    gate.note = "; ".join(unjudged)
     return gate.close()
 
 
@@ -1582,8 +1642,10 @@ def fab(board: Board) -> GateResult:
 
     min_drill, min_ring = strictest("MinDrill"), strictest("MinRing")
     short: Counter[str] = Counter()
+    judged = 0
     for seg in board.segments:
         limit = (board.sizes.get(seg.layer) or board.sizes.get(None) or {}).get("MinTrace")
+        judged += limit is not None
         if limit is not None and seg.width < limit - CLEARANCE_ROUNDING_MM:
             short["trace"] += 1
             gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
@@ -1592,6 +1654,7 @@ def fab(board: Board) -> GateResult:
     drills = [(at, size, owner) for at, size, owner in board.holes]
     drills += [(pad.at, pad.hole, pad.label) for pad in board.pads if pad.via and pad.drilled and pad.hole > 0]
     for at, size, owner in drills:
+        judged += min_drill is not None
         if min_drill is not None and size < min_drill - CLEARANCE_ROUNDING_MM:
             short["drill"] += 1
             gate.add(Finding("board", (owner,), "hole is smaller than the board's MinDrill",
@@ -1599,12 +1662,15 @@ def fab(board: Board) -> GateResult:
     ringed = [pad for pad in board.pads if pad.hole > 0]
     for pad in ringed:
         ring = _ring(pad)
+        judged += min_ring is not None
         if min_ring is not None and ring < min_ring - CLEARANCE_ROUNDING_MM:
             short["ring"] += 1
             gate.add(Finding("board", (pad.label,), "annular ring is below the board's MinRing",
                              at=pad.at, measured=ring, limit=min_ring))
     gate.limits.update(min_trace={str(k): v.get("MinTrace") for k, v in board.sizes.items()},
                        min_drill=min_drill, min_ring=min_ring)
+    holes = len(board.holes) + sum(p.via and p.drilled and p.hole > 0 for p in board.pads)
+    gate.numbers.update(evaluated=judged, required=len(board.segments) + holes + sum(p.hole > 0 for p in board.pads))
     gate.numbers.update(segments=len(board.segments), holes=len(drills), rings=len(ringed),
                         vias_without_style=sum(p.via and p.hole <= 0 for p in board.pads),
                         **dict(short))
@@ -1636,6 +1702,21 @@ JLCPCB_LIMITS: dict[str, Any] = {
     "copper_to_edge_mm": 0.20,
     # standard price: a via drill under 0.2 mm, or of 0.2-0.25 mm with a pad under 0.45 mm, costs extra
     "paid_via": {"drill_below_mm": 0.2, "small_drill_up_to_mm": 0.25, "pad_below_mm": 0.45},
+    # Minimum spacing between SMD parts by package (PCB-SPACING takes it between body outlines, owner 2026-12-20; the
+    # page does not say what it is measured between): "chip" in a row is a chip of any size; a pair not listed keeps
+    # BODY_GAP_MM.
+    "part_spacing_source": "jlcpcb.com/help/article/minimum-spacing-for-smd-components, read 2026-12-20",
+    "part_spacing_mm": [
+        ["chip 0201/0402", "chip 0201/0402", 0.15], ["chip 0201/0402", "chip 0603/0805", 0.18],
+        ["chip 0603/0805", "chip 0603/0805", 0.18], ["chip 0201/0402", "chip 1206", 0.25],
+        ["chip 0603/0805", "chip 1206", 0.25], ["chip 1206", "chip 1206", 0.35],
+        ["chip", "SOT", 0.2], ["chip", "SOP/SOIC", 0.4], ["chip", "QFP", 0.5], ["chip", "QFN", 1.0],
+        ["chip", "BGA", 1.0],
+        ["SOT", "SOT", 0.4], ["SOP/SOIC", "SOT", 0.4], ["SOP/SOIC", "SOP/SOIC", 0.5], ["SOP/SOIC", "BGA", 1.0],
+        ["SOT", "BGA", 1.0], ["QFN", "QFN", 1.0], ["QFN", "QFP", 1.0], ["QFN", "SOP/SOIC", 1.0], ["QFN", "SOT", 1.0],
+        ["QFP", "SOT", 1.0], ["QFP", "QFP", 1.25], ["QFP", "SOP/SOIC", 1.25], ["QFN", "BGA", 1.5], ["QFP", "BGA", 1.5],
+        ["BGA", "BGA", 2.0],
+    ],
 }
 
 
@@ -1795,7 +1876,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
                      "board edge than the fab allows", item.shape.centre(), gap, edge_min)
     gate.findings.extend(worst.found.values())
     by_rule = Counter(key[0] for key in worst.found)
-    gate.limits.update({k: v for k, v in spec.items() if k != "paid_via"},
+    gate.limits.update({k: v for k, v in spec.items() if k != "paid_via" and not k.startswith("part_spacing")},
                        layer_count="multilayer" if multi else "one or two layers")
     gate.numbers.update(vias_at_extra_cost=paid, **{f"under_{k}": n for k, n in sorted(by_rule.items())})
     return gate.close()
@@ -2140,7 +2221,9 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
     for p in pads:
         grid.add(p.shape.box)
     drilled = [v for v in board.pads if v.via and v.drilled]
+    looked = 0
     for v in drilled:
+        looked += 1
         for i in grid.near(v.shape.box, VIA_PAD_WEB_MM):
             p = pads[i]
             gap = distance(v.shape, p.shape)
@@ -2163,6 +2246,7 @@ def via_in_pad(board: Board, rules: Path | None) -> GateResult:
                 gate.add(Finding(where, (p.label, v.label), "via in a test point: the probe lands "
                                  "on its hole", v.at, 0.0, 0.0))
     gate.limits.update(web_mm=VIA_PAD_WEB_MM)
+    gate.numbers.update(evaluated=looked, required=sum(p.via and p.drilled for p in board.pads))
     gate.numbers.update(vias=len(drilled), soldered_pads=len(pads), thermal_pads_left_out=len(listed),
                         test_points=len(probes))
     return gate.close()
@@ -2305,7 +2389,8 @@ def stub(layout: Layout) -> GateResult:
             if not landed:
                 gate.add(Finding(board.layer_name(seg.layer), (seg.label,),
                                  "trace end on nothing of its net: a stub", end))
-    gate.numbers.update(trace_ends=ends, pour_fill=_fill_used(board))
+    gate.numbers.update(trace_ends=ends, pour_fill=_fill_used(board),
+                        evaluated=ends, required=2 * len({s.trace for s in board.segments}))
     return gate.close()
 
 
@@ -3760,11 +3845,75 @@ def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, floa
     return {ref: (side, box_of(pts)) for ref, (side, pts) in boxes.items()}
 
 
+def package_class(pads: list[Pad], body: tuple[float, float, float, float] | None) -> str | None:
+    """The part's row in a fab's spacing table, from its pads and the box of its body outline alone (footprint and part
+    names are free text): two SMD pads -> a chip by body length; pads in two facing rows -> SOT (up to 8 pads, body
+    up to 3.6 mm) or SOP/SOIC (pitch up to 1.3 mm); pads on four sides at a pitch up to 0.8 mm, any under the body
+    -> QFN when the pad centres lie inside the outline, QFP when outside; a full grid of equal square pads -> BGA.
+    None (not told) for a through-hole part, a part without an outline, four pads in a square (a crystal, an LED),
+    two rows with a pad under the body (a DFN, a module) and anything else."""
+    tol = 0.05
+    # shortcut: a part at an angle other than a multiple of 90 degrees is not classed; rotate into the part's frame if
+    # such boards come
+    if (body is None or len(pads) < 2 or any(p.through for p in pads)
+            or any(abs(math.remainder(p.angle, math.pi / 2)) > 1e-3 for p in pads)):
+        return None
+    w, h = body[2] - body[0], body[3] - body[1]
+    long, short = max(w, h), min(w, h)
+    if len(pads) == 2:
+        if short > 1.9:
+            return None
+        return ("chip 0201/0402" if long <= 1.3 else "chip 0603/0805" if long <= 2.4 else
+                "chip 1206" if long <= 3.6 else None)
+    xs, ys = [p.at[0] for p in pads], [p.at[1] for p in pads]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    on = lambda v, a, b: abs(v - a) < tol or abs(v - b) < tol  # noqa: E731
+
+    def pitch(lines: list[list[float]]) -> float:
+        """The least step between neighbouring pads along any of these lines of pad coordinates."""
+        return min((b - a for line in lines for a, b in zip(sorted(line), sorted(line)[1:])), default=math.inf)
+
+    cols, rows = all(on(x, x0, x1) for x in xs), all(on(y, y0, y1) for y in ys)
+    if cols != rows:   # two facing rows; both true is four pads in a square
+        if rows:
+            lines = [[p.at[0] for p in pads if abs(p.at[1] - y) < tol] for y in (y0, y1)]
+        else:
+            lines = [[p.at[1] for p in pads if abs(p.at[0] - x) < tol] for x in (x0, x1)]
+        if len(pads) <= 8 and long <= 3.6:
+            return "SOT"
+        return "SOP/SOIC" if pitch(lines) <= 1.3 else None
+    sizes = {(round(p.shape.box[2] - p.shape.box[0], 2), round(p.shape.box[3] - p.shape.box[1], 2)) for p in pads}
+    if (len(pads) >= 9 and len(sizes) == 1 and abs(next(iter(sizes))[0] - next(iter(sizes))[1]) < 0.01
+            and len({round(x, 2) for x in xs}) >= 3 and len({round(y, 2) for y in ys}) >= 3
+            and any(not on(p.at[0], x0, x1) and not on(p.at[1], y0, y1) for p in pads)):
+        return "BGA"
+    sides = [[p.at[1] for p in pads if abs(p.at[0] - x) < tol and not on(p.at[1], y0, y1)] for x in (x0, x1)] + \
+            [[p.at[0] for p in pads if abs(p.at[1] - y) < tol and not on(p.at[0], x0, x1)] for y in (y0, y1)]
+    if not all(sides) or pitch(sides) > 0.8:
+        return None
+    ring = [p for p in pads if on(p.at[0], x0, x1) or on(p.at[1], y0, y1)]
+    inside = [body[0] < p.at[0] < body[2] and body[1] < p.at[1] < body[3] for p in ring]
+    return "QFN" if all(inside) else "QFP" if not any(inside) else None
+
+
+def part_gap(table: list[list[Any]], a: str | None, b: str | None) -> float | None:
+    """The fab's least spacing between parts of these classes; None when its table does not name the pair."""
+    match = lambda row, c: row == c or (row == "chip" and c is not None and c.startswith("chip"))  # noqa: E731
+    return next((float(mm) for x, y, mm in table
+                 if (match(x, a) and match(y, b)) or (match(x, b) and match(y, a))), None)
+
+
 def spacing(board: Board, rules: Path | None = None) -> GateResult:
     """No part stands under another's body on its side (a pad of it inside the box of the other's assembly drawing;
     the owner, 2026-12-18: C46 and C50 under the USB-A sockets), and no pad comes within BODY_GAP_MM of another part's
-    body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body). For hand soldering (the default) the pads of two parts
-    keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
+    body outline (a round body as its circle; owner, 2026-12-20: C50 0.06 mm off J13's body), and no part's body
+    outline comes nearer another's on its side than the fab's least spacing for the two packages (its
+    "part_spacing_mm", classes by package_class; BODY_GAP_MM for a pair it does not name; owner, 2026-12-20: "норма
+    зазора между контурами - делай по минималке разрешенной jlc") (owner, 2026-12-20: "keep the distance from the
+    outlines, not from the lands"; a closed outline counts as the body's area, so a body inside another's outline
+    overlaps it). Bodies are the parts' assembly drawings: a part without one, and a board-level assembly drawing, are
+    not judged; a pair already reported by a pad is not reported again. For hand soldering (the default) the pads of
+    two parts keep HAND_GAP_MM apart, HAND_GAP_WIDE_MM beside a connector or a module. For machine assembly two parts whose
     courtyards overlap (each the box round the part's pads grown by COURTYARD_MM) are a remark, with the gap between
     their nearest pads: a decoupling capacitor is put against its pin on purpose."""
     data = _rules_data(rules) if rules is not None else {}
@@ -3801,6 +3950,30 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
                 gate.add(Finding(side, (other, ref), f"{pad.label} stands {max(gap, 0.0):.2f} mm off {ref}'s body: "
                                  f"a pad keeps {BODY_GAP_MM:g} mm off another part's body: move it away", pad.at,
                                  gap, BODY_GAP_MM))
+    reported = {frozenset(f.objects) for f in gate.findings}
+    # A closed outline is the body's area, so a body drawn inside another's outline overlaps it
+    areas = {ref: [Shape(s.points, s.radius, filled=True) if len(s.points) > 3 and s.points[0] == s.points[-1] else s
+                   for s in strokes] for ref, strokes in outlines.items() if ref in known}
+    boxes = bodies(board)
+    spec = data.get("fab", JLCPCB_LIMITS)
+    table = (spec.get("part_spacing_mm") or []) if isinstance(spec, dict) else []
+    fab = spec.get("name", "the fab") if isinstance(spec, dict) else ""
+    classes = {ref: package_class(parts.get(ref, []), boxes[ref][1]) for ref in areas}
+    named = sorted(areas)
+    for i, a in enumerate(named):
+        for c in named[i + 1:]:
+            table_mm = part_gap(table, classes[a], classes[c]) if classes[a] and classes[c] else None
+            need, why = ((table_mm, f"{fab} minimum for {classes[a]}–{classes[c]}") if table_mm is not None
+                         else (BODY_GAP_MM, "courtyard excess"))
+            if (boxes[a][0] != boxes[c][0] or frozenset((a, c)) in reported
+                    or box_gap(boxes[a][1], boxes[c][1]) >= need - CLEARANCE_ROUNDING_MM):
+                continue
+            gap, p, q = min(((distance(p, q), p, q) for p in areas[a] for q in areas[c]), key=lambda found: found[0])
+            if gap < need - CLEARANCE_ROUNDING_MM:
+                gate.add(Finding(boxes[a][0], (a, c), (f"{a}'s body overlaps {c}'s body" if gap <= 0.0 else
+                                                       f"{a}'s body stands {gap:.2f} mm off {c}'s body")
+                                 + f": bodies keep {need:g} mm apart ({why}): move them apart", nearest_point(p, q),
+                                 gap, need))
     grow = 0.0 if hand else COURTYARD_MM
     yards = {}
     for ref, pads in parts.items():
@@ -3827,7 +4000,7 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
                 gate.add(Finding(where, (a, c), f"courtyards overlap (a remark): pads {gap:.2f} mm apart",
                                  p.at, gap, 2 * COURTYARD_MM))
     gate.blocks = hand or any("body" in f.message or f.where == "rules" for f in gate.findings)
-    gate.numbers.update(parts=len(refs))
+    gate.numbers.update(parts=len(refs), parts_without_body=len(set(refs) - set(areas)))
     return gate.close()
 
 
@@ -4045,6 +4218,98 @@ def pair_fanout(layout: Layout) -> GateResult:
     return gate.close()
 
 
+# --------------------------------------------------------------------------- PCB-3DMODEL
+
+
+def model_files(board: Board) -> list[GateResult]:
+    """The files the parts' <Model3D Type="File"> name, found beside the board as mcad_bridge finds them.
+    No gate when no part names one: nothing judged is not a PASS. A remark for now: whether a missing
+    model file blocks is the owner's call (the reference board names a .stp it does not ship)."""
+    from .easyeda_pro import is_project   # here, not above: easyeda_pro may import the gates
+    if is_project(board.path):   # its 3D models are not read
+        return []
+    named: dict[str, list[str]] = defaultdict(list)
+    found: dict[str, bool] = {}
+    for ref, part in sorted(read_parts(board.path).items()):
+        if part.model is not None and part.model.file is not None:
+            named[part.model.file].append(ref)
+            found[part.model.file] = part.model.found
+    if not named:
+        return []
+    gate = GateResult("PCB-3DMODEL", "every 3D model file a part names is a STEP file beside the board",
+                      blocks=False)
+    for name, refs in sorted(named.items()):
+        if not found[name]:
+            gate.add(Finding("board", (*refs, name), f"3D model {name!r} of {', '.join(refs)} not found "
+                             "beside the board (a .step or .stp file)"))
+    gate.numbers.update(evaluated=len(named), required=len(named), missing=len(gate.findings))
+    return [gate.close()]
+
+
+# --------------------------------------------------------------------------- PCB-IR-DROP
+
+IR_SOLVE = ("current_a", "resistivity_ohm_m", "alpha_per_c", "reference_c", "temperature_c", "cell_mm", "plating_um")
+IR_LAYERED = ("copper_um", "layer_depth_mm")
+
+
+def ir_drop(board: Board, rules: Path | None) -> list[GateResult]:
+    """The rules file's "ir" cases through copper_solver.solve: the DC drop from one pad to another at the
+    stated current against max_drop_v. No gate without cases. A case the solver cannot judge (an input
+    missing) makes the gate NOT_RUN with the solver's note, unless another case already fails it."""
+    cases = _rules_data(rules).get("ir")
+    if not cases:
+        return []
+    gate = GateResult("PCB-IR-DROP", "DC drop between declared pads at their current within max_drop_v")
+    if not isinstance(cases, list) or not all(isinstance(case, dict) for case in cases):
+        gate.add(Finding("rules", ("ir",), '"ir" is a list of cases {"from": "J1.1", "to": "U2.1", ...}'))
+        return [gate.close()]
+    layers = {board.layer_name(k): k for k in board.layers}
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    for k, case in enumerate(cases):
+        wrong = [f"unknown key {key}" for key in case if key not in ("from", "to", "max_drop_v", *IR_SOLVE, *IR_LAYERED)]
+        wrong += [f"{key} is not a pad name" for key in ("from", "to") if not isinstance(case.get(key), str)]
+        wrong += [f"{key} is not a number" for key in ("max_drop_v", *IR_SOLVE) if key in case and not number(case[key])]
+        wrong += [f"{key} is not a map of the board's layer names to numbers" for key in IR_LAYERED if key in case
+                  and not (isinstance(case[key], dict) and all(n in layers and number(v) for n, v in case[key].items()))]
+        if wrong:
+            gate.add(Finding("rules", ("ir", f"#{k + 1}"), f"ir case #{k + 1}: " + "; ".join(wrong)))
+    if gate.findings:
+        return [gate.close()]
+    try:
+        import numpy  # noqa: F401  copper_solver imports it lazily
+    except ImportError:
+        gate.status, gate.note = "NOT_RUN", "numpy is not installed: copper_solver needs it"
+        return [gate.close()]
+    from .copper_solver import solve
+    rows, unjudged = [], []
+    for k, case in enumerate(cases):
+        ends = (case["from"], case["to"])
+        name = f"ir case #{k + 1} {ends[0]} to {ends[1]}"
+        if "max_drop_v" not in case:
+            unjudged.append(f"{name}: missing max_drop_v")
+            continue
+        nets = {p.net for p in board.pads if p.part and p.net and f"{p.owner}.{p.number}" in ends}
+        copper = {layers[n]: v for n, v in case.get("copper_um", {}).items()}
+        depth = {layers[n]: v for n, v in case["layer_depth_mm"].items()} if "layer_depth_mm" in case else None
+        solved = solve(refill_pours(board, nets), *ends, copper_um=copper, layer_depth_mm=depth,
+                       **{key: case.get(key) for key in IR_SOLVE})
+        rows.append({"from": ends[0], "to": ends[1], "status": solved.status, "note": solved.note,
+                     "voltage_drop_v": solved.voltage_drop_v, "resistance_ohm": solved.resistance_ohm,
+                     "max_drop_v": case["max_drop_v"], "evaluated": solved.evaluated, "required": solved.required})
+        if solved.status == "FAIL":
+            gate.add(Finding("board", ends, solved.note))
+        elif solved.status == "INCOMPLETE":
+            unjudged.append(f"{name}: {solved.note}")
+        elif solved.voltage_drop_v > case["max_drop_v"]:  # type: ignore[operator]
+            gate.add(Finding("board", ends, f"{solved.voltage_drop_v:.4g} V drop at {case['current_a']} A over "
+                             f"{case['max_drop_v']} V", measured=solved.voltage_drop_v, limit=case["max_drop_v"]))
+    gate.numbers.update(cases=len(cases), not_judged=len(unjudged), ir=rows)
+    gate.note = "; ".join(unjudged)
+    if unjudged and not gate.findings:
+        gate.status = "NOT_RUN"
+    return [gate.close()]
+
+
 def run_board_gates(
     path: Path | Board, native_folder: Path | None = None, rules: Path | None = None,
     schematic: Path | Schematic | None = None, refill: bool = False,
@@ -4061,10 +4326,12 @@ def run_board_gates(
     board.stats["pour_fill"] = why or "saved"
     layout = Layout(board)
     return [unrouted(layout, rules), angles(layout), width(layout, rules), vias(layout), pour(layout, stale, rules),
-            stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), clearance(layout),
+            stitch(layout), silk(layout), diffpair(layout), refplane(layout, rules), return_path(layout),
+            clearance(layout),
             fab(board), fab_limits(layout, rules),
             land_pattern(board, rules), via_in_pad(board, rules), thermal(board, rules),
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
             jogs(layout), refdes(board), pair_fanout(layout), spacing(board, rules), decoupling(board, rules),
+            *model_files(saved), *ir_drop(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

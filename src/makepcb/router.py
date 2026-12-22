@@ -21,19 +21,22 @@ a via where two segments' layers differ), which cleanup.apply also makes on the 
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import fnmatch
 import heapq
 import math
 import re
 import sys
+import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .board_gates import JLCPCB_LIMITS, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import JLCPCB_LIMITS, NECK_MM, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import narrow_side as _narrow_side
 from .board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
 from .cleanup import FabSpace, Run, _key, _meets, apply, clean_run, direction, drc_space, entries, links, turn
@@ -64,6 +67,7 @@ class Policy:
     lane_cost: float = 4.0         # net: no other net's via there, and a mm of another net's trace costs this much more
     layers: tuple[int, ...] | None = None                                    # None: every copper layer
     min_width: float = 0.0         # a wide net narrows into fine-pitch pins, but never below this (a supply trunk)
+    neck: float = 0.0              # mm along the route from a pad too narrow for the width that may still be narrower
     entry_turn: float = 2.0        # mm a right angle at a pad's entry point is worth: a trace leaves a pad straight on
                                    # or bent 45 degrees, and comes into one so (PCB-ANGLES fails the corner)
 
@@ -78,12 +82,17 @@ class Search:
     via_reach_mm: float = 1.5    # advisory escape check round fine-pitch pads; 0 disables it
     priority_nets: tuple[str, ...] = ()
     power_first: bool = False
+    seconds: float | None = None  # wall-clock limit for one route() call, checked between and inside searches
+    reference_window: bool = False  # a local A* path that bends, or none found, gets route_reference's exact search
+    global_guide: bool = False      # a coarse global route first; each net's search leans to its corridor
 
     def __post_init__(self) -> None:
         for name in ("margin_mm", "via_reach_mm"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.seconds is not None and (not math.isfinite(self.seconds) or self.seconds <= 0):
+            raise ValueError("seconds must be finite and positive")
         for name in ("local_budget", "unchanged_attempts"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
@@ -106,8 +115,11 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
                     base: Policy | None = None) -> dict[str, Policy]:
     """A policy for each supply net among `nets`, as wide as PCB-WIDTH asks: IPC-2221 for the net's current in the
     rules file ({"nets": {"<name or pattern>": <amperes>}}, the outer layer's width, the inner layers' when the
-    board has them: they need more), else the house default for a net that is a supply by its name. Such a net
-    still narrows into a pin too fine for that width (Policy.min_width 0), which the gate judges as a neck."""
+    board has them: they need more), else the house default for a net that is a supply by its name. A net with a
+    declared current still narrows into a pin too fine for that width (Policy.min_width 0), which the gate judges
+    as a neck by its heating. The house default has no current to judge a neck by, so PCB-WIDTH fails any narrower
+    segment and the route guard then turns down the whole plan: such a net is never laid narrower (min_width), but
+    for the short neck the gate lets it take into a pin its width cannot enter (Policy.neck)."""
     import fnmatch
 
     from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, _rules, ipc2221_width_mm, is_ground
@@ -130,7 +142,8 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
             continue
         width = math.ceil(need * 100 - 1e-6) / 100
         if width > base.width:
-            out[net] = _wide(base, width)
+            out[net] = _wide(base, width) if match is not None else dataclasses.replace(
+                _wide(base, width), min_width=width, neck=NECK_MM)
     return out
 
 
@@ -275,6 +288,7 @@ class Map:
         grow = {"via": value("via_hole_to_trace_mm", self.space) - self.space,
                 "pth": value("pth_hole_to_trace_mm", self.space) - self.space,
                 "npth": value("npth_hole_to_trace_mm", self.space) - self.space}
+        self.via_grow = max(0.0, grow["via"])
         pad_grow = max(0.0, value("pad_to_trace_mm", self.space) - self.space)
         everywhere = list(range(n))
         for p in board.pads:
@@ -312,6 +326,29 @@ class Map:
         for on, area in board.keepouts:
             for L in (everywhere if on is None else [self.li[x] for x in on if x in self.li]):
                 self._field(self.keep[L], area)
+
+    def copy(self) -> Map:
+        """A map to add copper to; the fields no copper changes (pads, keepouts) are shared."""
+        out = copy.copy(self)
+        out.d1, out.d2, out.n1, out.holes, out.ids = self.d1.copy(), self.d2.copy(), self.n1.copy(), \
+            self.holes.copy(), dict(self.ids)
+        return out
+
+    def add_edit(self, edit: dict[str, Any]) -> None:
+        """An "add" edit of _edit (layers by number) laid on the map as Map(cleanup.apply(board, [edit])) holds it:
+        its vias as drilled pads, then its segments. foreign() and holes come out the same whatever the order."""
+        k = self.nid(edit["net"])
+        for at in edit["vias"]:
+            at = tuple(at)
+            for L in range(len(self.layers)):
+                self._add(Shape((at,), edit["via"]["pad"] / 2), k, L)
+            for L in range(len(self.layers)):
+                self._add(Shape((at,), edit["via"]["drill"] / 2 + self.via_grow), k, L)
+            self._field(self.holes, Shape((at,), edit["via"]["drill"] / 2))
+        pts = [tuple(p) for p in edit["points"]]
+        for (a, b), layer in zip(zip(pts, pts[1:]), edit["layers"]):
+            if layer in self.li:
+                self._add(Shape((a, b) if a != b else (a,), edit["width"] / 2.0), k, self.li[layer])
 
     def nid(self, net: str | None) -> int:
         if net is None:
@@ -446,19 +483,35 @@ def pair_copper(board: Board) -> list[tuple[Shape, int | None, frozenset[str]]]:
     return out
 
 
+VIA_GAP = 8          # cells: no layer change within the last 8 cells of a path, two vias that close crowd their drills
+
+
+def moves(m: Map, policy: Policy) -> np.ndarray:
+    """The cost of each move (layer index, direction in DIRS): its length, longer across the layer's preferred
+    direction, times the layer's cost."""
+    cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
+    return np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
+        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
+                                0.5 if dj and di else
+                                float((di != 0) == (policy.layer_dir[L] == "h"))))
+        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+
+
 def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, int, int]], goal: np.ndarray,
           policy: Policy, allowed: list[int], penalty: np.ndarray | None = None,
           vpenalty: np.ndarray | None = None, budget: int = 4_000_000,
           start_dir: dict[tuple[int, int, int], int] | None = None,
           goal_dir: dict[tuple[int, int, int], int] | None = None,
           lean: float = 1.0, *, window: tuple[int, int, int, int] | None = None,
-          stats: Counter[str] | None = None) -> list[tuple[int, int, int]] | None:
+          stats: Counter[str] | None = None, deadline: float | None = None) -> list[tuple[int, int, int]] | None:
     """Cells (layer index, i, j) from a start to a goal cell: 0/45/90 moves, turns of at most 90 degrees, vias.
     When the budget runs out the search is made once more leaning to the goal (the distance left counts 1.2 times:
     a long way over a free board is found, at most a fifth longer than the best), before it gives up.
     `start_dir`, `goal_dir`: the direction into the pad whose entry point a start or goal cell is; the first move
     out of it and the last move into it turn no more than a right angle from the pad's stub, and a right angle
-    costs `policy.entry_turn`."""
+    costs `policy.entry_turn`. Gives up with None, counted in `stats` by why: "budget" (the expansion cap, twice),
+    "deadline" (time.monotonic() past `deadline`, looked at every 4096 expansions) or "no-path" (every state it keeps
+    expanded: astar keeps one heading per cell, so this is no proof that no legal path exists)."""
     start_dir, goal_dir = start_dir or {}, goal_dir or {}
     entry_step = policy.entry_turn / m.res
     i0, i1, j0, j1 = window or (0, m.ny - 1, 0, m.nx - 1)
@@ -468,23 +521,26 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
         return None
     sample = gi[:: max(1, len(gi) // 64)][:, 1:].astype(float)
     r2 = math.sqrt(2) - 1
-    cost_of = np.array([policy.layer_cost.get(L, 1.0) for L in m.layers])
-    # the length of each move on each layer: longer across the layer's preferred direction
-    move = np.array([[(1.41421356 if dj and di else 1.0) * cost_of[k] * (
-        1.0 + policy.off_dir * (0.0 if policy.layer_dir.get(L) not in ("h", "v") else
-                                0.5 if dj and di else
-                                float((di != 0) == (policy.layer_dir[L] == "h"))))
-        for dj, di in DIRS] for k, L in enumerate(m.layers)])
+    move = moves(m, policy).tolist()
+    # cells read through memoryviews: plain Python bools and floats, the same values as numpy's scalars, faster
+    free_, goal_, vfree_ = memoryview(free), memoryview(goal), memoryview(vfree)
+    pen_ = None if penalty is None else memoryview(penalty)
+    vpen_ = None if vpenalty is None else memoryview(vpenalty)
     turn_step = policy.turn_cost / m.res
 
-    hcache: dict[tuple[int, int], float] = {}
+    # the octile distance to the nearest sampled goal cell, worked out for a whole tile of cells on first use:
+    # the same float operations as cell by cell, at a fraction of the calls
+    tiles: dict[tuple[int, int], list[list[float]]] = {}
+    si, sj = sample[:, 0], sample[:, 1]
 
     def h(i: int, j: int) -> float:
-        v = hcache.get((i, j))
-        if v is None:
-            d = np.abs(sample - (i, j))
-            v = hcache[(i, j)] = lean * float(np.min(d.max(axis=1) + r2 * d.min(axis=1)))
-        return v
+        tile = tiles.get((i >> 4, j >> 4))
+        if tile is None:
+            di = np.abs(si - np.arange(i & ~15, (i & ~15) + 16)[:, None, None])
+            dj = np.abs(sj - np.arange(j & ~15, (j & ~15) + 16)[None, :, None])
+            tile = tiles[(i >> 4, j >> 4)] = (
+                lean * (np.maximum(di, dj) + r2 * np.minimum(di, dj)).min(axis=2)).tolist()
+        return tile[i & 15][j & 15]
 
     # a cell is one state per layer: it keeps the direction of the best way found to it, and the turn rules
     # judge the next move against that way (nine times fewer states than one per incoming direction)
@@ -504,7 +560,7 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             continue
         L, i, j = s
         d0 = heading[s]
-        if goal[L, i, j] and came[s] is not None:
+        if goal_[L, i, j] and came[s] is not None:
             out = []
             while s is not None:
                 out.append(s)
@@ -513,29 +569,35 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
                 stats["expanded"] += n
             return out[::-1]
         n += 1
+        if deadline is not None and not n & 4095 and time.monotonic() > deadline:
+            if stats is not None:
+                stats["expanded"] += n
+                stats["deadline"] = stats.get("deadline", 0) + 1
+            return None
         if n > budget:
             if stats is not None:
                 stats["expanded"] += budget
                 stats["budget"] += 1
             return None if lean > 1.0 else astar(m, free, vfree, starts, goal, policy, allowed, penalty, vpenalty,
-                                                 budget, start_dir, goal_dir, 1.2, window=window, stats=stats)
+                                                 budget, start_dir, goal_dir, 1.2, window=window, stats=stats,
+                                                 deadline=deadline)
         for d, (dj, di) in enumerate(DIRS):
             t = 0 if d0 == 8 else min((d - d0) % 8, (d0 - d) % 8)
             if t > 2:
                 continue
             ii, jj = i + di, j + dj
-            if not (i0 <= ii <= i1 and j0 <= jj <= j1) or not (free[L, ii, jj] or goal[L, ii, jj]):
+            if not (i0 <= ii <= i1 and j0 <= jj <= j1) or not (free_[L, ii, jj] or goal_[L, ii, jj]):
                 continue
-            step = move[L, d] + turn_step * t
-            if penalty is not None:
-                step += penalty[L, ii, jj]
+            step = move[L][d] + turn_step * t
+            if pen_ is not None:
+                step += pen_[L, ii, jj]
             nxt = (L, ii, jj)
             if d0 == 8 and s in start_dir:          # out of a pad: against the way out of it
                 te = min((d - start_dir[s] - 4) % 8, (start_dir[s] + 4 - d) % 8)
                 if te > 2:
                     continue
                 step += entry_step * (te == 2)
-            if nxt in goal_dir and goal[L, ii, jj]:  # into a pad: against the way into it
+            if nxt in goal_dir and goal_[L, ii, jj]:  # into a pad: against the way into it
                 te = min((d - goal_dir[nxt]) % 8, (goal_dir[nxt] - d) % 8)
                 if te > 2:
                     continue
@@ -544,17 +606,18 @@ def astar(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list[tuple[int, i
             if ng < g.get(nxt, math.inf) - 1e-9:
                 g[nxt], came[nxt], heading[nxt] = ng, s, d
                 heapq.heappush(q, (ng + h(ii, jj), ng, nxt))
-        if vfree[i, j] and not _via_behind(came, s, 8):
+        if vfree_[i, j] and not _via_behind(came, s, VIA_GAP):
             for L2 in allowed:
-                if L2 == L or not free[L2, i, j]:
+                if L2 == L or not free_[L2, i, j]:
                     continue
                 nxt = (L2, i, j)
-                ng = gs + via_step + (vpenalty[i, j] if vpenalty is not None else 0.0)
+                ng = gs + via_step + (vpen_[i, j] if vpen_ is not None else 0.0)
                 if ng < g.get(nxt, math.inf) - 1e-9:
                     g[nxt], came[nxt], heading[nxt] = ng, s, 8
                     heapq.heappush(q, (ng + h(i, j), ng, nxt))
     if stats is not None:
         stats["expanded"] += n
+        stats["no-path"] = stats.get("no-path", 0) + 1     # callers may pass a plain dict
     return None
 
 
@@ -617,10 +680,18 @@ def _local_window(m: Map, starts: list[tuple[int, int, int]], goal: np.ndarray,
 
 def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.ndarray,
             pol: Policy, allowed: list[int], penalty: np.ndarray | None, vpenalty: np.ndarray | None,
-            budget: int, start_dir: dict, goal_dir: dict, search: Search, stats: Counter[str]) -> list | None:
+            budget: int, start_dir: dict, goal_dir: dict, search: Search, stats: Counter[str], *,
+            deadline: float | None = None) -> list | None:
+    """Cells of a way from a start to the goal, the local window first. A search that gives up counts why once in
+    `stats`: "fail-unreachable" (no way even admitting every turn and via: proved, in the window searched),
+    "fail-no-path" (astar exhausted), "fail-cap" (its expansion budget), "fail-deadline" (wall time)."""
+    if deadline is not None and time.monotonic() > deadline:
+        stats["fail-deadline"] += 1
+        return None
     window = _local_window(m, starts, goal, search.margin_mm)
     if window is None:
         stats["no-goal"] += 1
+        stats["fail-unreachable"] += 1
         return None
     whole = window == (0, m.ny - 1, 0, m.nx - 1)
     if not whole or not search.escalate:
@@ -629,21 +700,112 @@ def _search(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.
         sl = np.s_[i0:i1 + 1, j0:j1 + 1]
         local_starts = [(L, i - i0, j - j0) for L, i, j in starts]
         if _reachable(free[:, *sl], local_starts, goal[:, *sl], vfree[sl], allowed):
+            seen = stats["deadline"], stats["no-path"]
+            spent = stats["expanded"]
             cells = astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty,
-                          min(budget, search.local_budget), start_dir, goal_dir, window=window, stats=stats)
+                          min(budget, search.local_budget), start_dir, goal_dir, window=window, stats=stats,
+                          deadline=deadline)
+            if search.reference_window and (cells is None or _bends(cells)) and stats["deadline"] == seen[0]:
+                cells = _exact(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir, goal_dir,
+                               window, cells, stats["expanded"] - spent, stats)
             if cells is not None:
                 return cells
+            why = _gave_up(stats, seen)
         else:
             stats["local-cut"] += 1
-        if not search.escalate:
+            why = "unreachable"
+        if not search.escalate or why == "deadline":
+            stats["fail-" + why] += 1
             return None
     # A closed pocket at either end, or an unbroken barrier, needs a copper change, not more A* time.
     if not _reachable(free, starts, goal, vfree, allowed):
         stats["disconnected"] += 1
+        stats["fail-unreachable"] += 1
         return None
     stats["full"] += 1
-    return astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, budget,
-                 start_dir, goal_dir, stats=stats)
+    seen = stats["deadline"], stats["no-path"]
+    cells = astar(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, budget,
+                  start_dir, goal_dir, stats=stats, deadline=deadline)
+    if cells is None:
+        stats["fail-" + _gave_up(stats, seen)] += 1
+    return cells
+
+
+REF_STATES = 4      # Search.reference_window: exact states per state astar expanded in the window
+
+
+def _bends(cells: list[tuple[int, int, int]]) -> bool:
+    """A change of direction between two moves on one layer."""
+    last = None
+    for a, b in zip(cells, cells[1:]):
+        step = (a[0] == b[0]) and (b[1] - a[1], b[2] - a[2])
+        if step and last and step != last:
+            return True
+        last = step
+    return False
+
+
+def _exact(m: Map, free: np.ndarray, vfree: np.ndarray, starts: list, goal: np.ndarray, pol: Policy,
+           allowed: list[int], penalty: np.ndarray | None, vpenalty: np.ndarray | None, start_dir: dict,
+           goal_dir: dict, window: tuple[int, int, int, int], cells: list | None, spent: int,
+           stats: Counter[str]) -> list | None:
+    """route_reference's exact search in astar's window, capped at REF_STATES times astar's expansions: its path
+    when it is cheaper than astar's (which keeps one heading per cell) or astar found none; a cap keeps astar's."""
+    from . import route_reference
+    stats["ref-tried"] += 1
+    r = route_reference.search(m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir, goal_dir,
+                               window=window, cap=REF_STATES * max(spent, 1000))
+    stats["ref-expanded"] += r.expanded
+    if r.reason != "ok":
+        stats["ref-" + r.reason] += 1
+        return cells
+    if cells is None:
+        stats["ref-found"] += 1
+        return r.cells
+    own = route_reference.path_cost(cells, m, free, vfree, starts, goal, pol, allowed, penalty, vpenalty, start_dir,
+                                    goal_dir, window)
+    if own is None or r.cost < own - 1e-6:
+        stats["ref-better"] += 1
+        return r.cells
+    return cells
+
+
+def _corridors(blank: Map, board: Board, nets: list[str], box: tuple[float, float, float, float], base: Policy,
+               skip: set[str]) -> tuple[Any, dict[str, list[int]]]:
+    """Search.global_guide: route_global's coarse plan over the board as it came, for the nets' pads in the box
+    chained nearest first; and each net's connections in it."""
+    from .route_global import global_route
+    fd = blank.d1 if blank.keep is None else np.minimum(blank.d1, blank.keep + blank.space)
+    free = fd >= base.width / 2 + blank.space + MARGIN
+    free[[blank.li[x] for x in board.plane_layers if x in blank.li]] = False
+    conns: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    of: dict[str, list[int]] = {}
+    for net in dict.fromkeys(nets):
+        if net in skip:
+            continue
+        at = sorted({blank.ij(*p.at) for p in board.pads if p.net == net and not p.via
+                     and box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]})
+        joined, rest = at[:1], at[1:]
+        while rest:
+            a, b = min(((a, b) for a in joined for b in rest), key=lambda ab: math.dist(*ab))
+            of.setdefault(net, []).append(len(conns))
+            conns.append((a, b))
+            joined.append(b)
+            rest.remove(b)
+    pitch = max(1, math.ceil((base.width + blank.space) / blank.res))
+    return global_route(free, conns, pitch=pitch), of
+
+
+def _stage(stats: Counter[str], key: str, since: float) -> float:
+    """Add the seconds since `since` to stats[key]; return now."""
+    now = time.perf_counter()
+    stats[key] += now - since
+    return now
+
+
+def _gave_up(stats: Counter[str], seen: tuple[int, int]) -> str:
+    """Why the astar call since `seen` (the deadline and no-path counts before it) returned None."""
+    return "deadline" if stats["deadline"] > seen[0] else "no-path" if stats["no-path"] > seen[1] else "cap"
 
 
 def _via_behind(came: dict, s: tuple[int, int, int], n: int) -> bool:
@@ -667,6 +829,44 @@ class Route:
     vias: list[tuple[float, float]] = dataclasses.field(default_factory=list)  # every via, a tap at an end too
     via_pad: float = 0.0       # the via the route was laid with (a wide net's is wider); 0: the policy's of the caller
     via_drill: float = 0.0
+
+
+def _necked(r: Route, tight: list[Pad], reach: float, wide: float) -> list[Route]:
+    """The route as a trunk `wide` with a neck of its own width at each end that stands on one of these pads: no
+    longer than `reach` along the route, and on the pad's layer only (a via ends the neck)."""
+    lens = [math.dist(a, b) for a, b in zip(r.points, r.points[1:])]
+    total = sum(lens)
+
+    def neck(at: Point, layers: list[int], along: list[float]) -> float:
+        if not any(math.dist(at, pad.at) < 1e-3 for pad in tight):
+            return 0.0
+        same = 0.0
+        for layer, length in zip(layers, along):
+            if layer != layers[0]:
+                break
+            same += length
+        return min(reach, same)
+
+    a, b = neck(r.points[0], r.layers, lens), neck(r.points[-1], r.layers[::-1], lens[::-1])
+    b = min(b, total - a)
+
+    def piece(lo: float, hi: float, width: float, vias: list[Point]) -> list[Route]:
+        pts: list[Point] = []
+        lays: list[int] = []
+        done = 0.0
+        for (p, q), layer, length in zip(zip(r.points, r.points[1:]), r.layers, lens):
+            ends = [p if d <= done + 1e-9 else q if d >= done + length - 1e-9 else
+                    (round(p[0] + (q[0] - p[0]) * (d - done) / length, 4),
+                     round(p[1] + (q[1] - p[1]) * (d - done) / length, 4))
+                    for d in (max(lo, done), min(hi, done + length))]
+            if min(hi, done + length) - max(lo, done) > 1e-6:
+                pts += ends if not pts else ends[1:]
+                lays.append(layer)
+            done += length
+        return [Route(r.net, width, pts, lays, vias, r.via_pad, r.via_drill)] if lays else []
+
+    trunk = piece(a, total - b, wide, r.vias)
+    return (piece(0.0, a, r.width, [] if trunk else r.vias) + trunk + piece(total - b, total, r.width, []))
 
 
 def _terminal_cells(m: Map, board: Board, nodes: list[int], pad_of: dict[int, Pad], width: float,
@@ -713,20 +913,6 @@ def _terminal_cells(m: Map, board: Board, nodes: list[int], pad_of: dict[int, Pa
                 if 0 <= i < m.ny and 0 <= j < m.nx and (width <= seg.width + 1e-6 or ok(m.li[seg.layer], i, j)):
                     cells.append((m.li[seg.layer], i, j))
     return cells, pad_at
-
-
-def _narrow_side(pad: Pad) -> float:
-    """The widest trace that enters the pad through its narrow side (PCB-PADENTRY: no wider than the edge),
-    down to 0.01 mm: a pin's end, a round pad's diameter."""
-    shape = pad.shape
-    pts = shape.points
-    if shape.filled and len(pts) > 2:
-        ca, sa = math.cos(pad.angle), math.sin(pad.angle)
-        local = [(x * ca + y * sa, -x * sa + y * ca) for x, y in pts]
-        side = min(max(q[0] for q in local) - min(q[0] for q in local),
-                   max(q[1] for q in local) - min(q[1] for q in local))
-        return math.floor((side + 2 * shape.radius) * 100 + 1e-6) / 100
-    return math.floor(2 * shape.radius * 100 + 1e-6) / 100
 
 
 def _pour_goal(m: Map, filled: Board, net: str, tree: list, goal: np.ndarray, free: np.ndarray) -> None:
@@ -1319,6 +1505,103 @@ def _check_limits(budget: int, max_tries: int) -> None:
         raise ValueError("max_tries must be a positive integer")
 
 
+def _lanes(board: Board, box: tuple[float, float, float, float], spec: dict[str, Any],
+           base: Policy) -> list[tuple[str, int, tuple[int, int, int, int], np.ndarray]]:
+    """Policy.lane: the way out of each pin of a part of 4 pads or more, as (net, layer index, cell window, distance
+    to the lane there)."""
+    lanes: list[tuple[str, int, tuple[int, int, int, int], np.ndarray]] = []
+    if base.lane <= 0:
+        return lanes
+    m0 = Map(board, box, spec)
+    owners: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if not p.via and p.owner:
+            owners[p.owner].append(p)
+    for ps in owners.values():
+        if len(ps) < 4:
+            continue
+        cx, cy = sum(p.at[0] for p in ps) / len(ps), sum(p.at[1] for p in ps) / len(ps)
+        for p in ps:
+            if not p.net or p.layers is None or len(p.layers) != 1 or not (
+                    box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]):
+                continue
+            bx0, by0, bx1, by1 = p.shape.box
+            w, h = bx1 - bx0, by1 - by0
+            dx, dy = p.at[0] - cx, p.at[1] - cy
+            if abs(w - h) < 0.05:          # a square pad: out is away from the part's middle
+                along_x = abs(dx) >= abs(dy)
+            else:                          # a pin: out is along its length
+                along_x = w > h
+            ux, uy = ((1.0 if dx >= 0 else -1.0), 0.0) if along_x else (0.0, (1.0 if dy >= 0 else -1.0))
+            half, side = (w / 2, h / 2) if along_x else (h / 2, w / 2)
+            a0 = (p.at[0] + ux * half, p.at[1] + uy * half)
+            a1 = (a0[0] + ux * base.lane, a0[1] + uy * base.lane)
+            shape = Shape((a0, a1), min(side, 0.15))
+            L = next(iter(p.layers))
+            if L not in m0.li:
+                continue
+            win = m0._window(shape.box, 0.6)
+            if win[0] <= win[1] and win[2] <= win[3]:
+                lanes.append((p.net, m0.li[L], win, m0._dist(shape, *win)))
+    return lanes
+
+
+def _masks(m: Map, hard: Map, board: Board, net: str, pol: Policy, allowed: list[int], base: Policy, *,
+           guard: PairGuard | None = None, guards: dict | None = None, lanes: list = (), thermal: list = (),
+           guide: Any = None) -> tuple:
+    """The cells a trace of the net at pol's width may take (free) and its via (vfree), and what they are made of:
+    (need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region). `hard`: the map whose holes every via clears
+    and on which the pair guard is laid (route(): the board with only the priority routes); `guards` caches that
+    guard by width and via. `lanes`: _lanes(); `thermal`: thermal pads; `guide`: the net's route guide, whose
+    corridors are `region`."""
+    need = pol.width / 2 + m.space + MARGIN
+    fd = m.foreign(net)
+    if guard is not None:          # widths ride on the guard: the cell is a trace's centre; the pairs never move
+        guards = {} if guards is None else guards
+        key = (pol.width, pol.via_pad)
+        if key not in guards:
+            hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
+                                        guard.via + pol.via_pad / 2, guard.relax), hard.space)
+            guards[key] = (hard.blocked.copy(), dict(hard.vblocks))
+        m.blocked, m.vblocks = guards[key]
+        m.vblock = m.vblock_for(net)
+    mask = np.zeros_like(fd, dtype=bool)
+    for L in allowed:
+        mask[L] = True
+    if guard is not None:
+        mask &= ~m.blocked
+    vneed = pol.via_pad / 2 + m.space + MARGIN
+    # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
+    drill_gap = pol.via_drill / 2 + m.hole_hole + MARGIN
+    via_mask = (hard.holes >= drill_gap) & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
+    if guard is not None:
+        via_mask &= ~m.vblock
+    lane_pen = None
+    if lanes:
+        lane_pen = np.zeros(fd.shape, np.float32)
+        for n2, L2, (i0, i1, j0, j1), d in lanes:
+            if n2 != net:
+                via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+                np.maximum(lane_pen[L2, i0:i1 + 1, j0:j1 + 1], base.lane_cost * (d < pol.width / 2 + m.space),
+                           out=lane_pen[L2, i0:i1 + 1, j0:j1 + 1])
+    for t in thermal:                  # under a thermal pad every layer is its net's (PCB-THERMAL)
+        if t.net != net:
+            i0, i1, j0, j1 = m._window(t.shape.box, max(pol.width, pol.via_pad) / 2 + m.space + 0.05)
+            if i0 <= i1 and j0 <= j1:
+                d = m._dist(t.shape, i0, i1, j0, j1)
+                under = d < pol.width / 2 + m.space
+                mask[:, i0:i1 + 1, j0:j1 + 1] &= ~under
+                via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
+    region = None
+    if guide is not None:
+        xs = np.round(m.x0 + m.res * np.arange(m.nx), 4)
+        ys = np.round(m.y0 + m.res * np.arange(m.ny), 4)
+        region = guide.mask(xs, ys, m.layers, mask, via_mask)
+    free = (fd >= need) & mask
+    vfree = np.all(fd >= vneed, axis=0) & (m.holes >= drill_gap) & via_mask
+    return need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region
+
+
 def route(board: Board, nets: list[str], box: tuple[float, float, float, float], *, rules: Path | None = None,
           policy: Policy | None = None, policies: dict[str, Policy] | None = None, rounds: int | None = None,
           present: float = 30.0, history: float = 15.0, budget: int = 400_000,
@@ -1341,6 +1624,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     it one walled-in decoupling capacitor leaves a supply net of thirty pads with no route at all."""
     search = search or Search()
     _check_limits(budget, max_tries)
+    deadline = None if search.seconds is None else time.monotonic() + search.seconds
     if rounds is None:
         rounds = max(60, 4 * len(nets))
     data = _rules_data(rules) if rules is not None else {}
@@ -1412,7 +1696,8 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             return None
         state = tuple(sorted((name, shape) for name, shape in copper.items() if name != n))
         original = policies.get(n, base)
-        level = tries[n] // 2 if n in auto else 0
+        falls = n in auto and original.min_width < original.width    # a net held to its width has no narrower try
+        level = tries[n] // 2 if falls else 0
         while True:
             # Preserve the existing automatic supply fallback. If an identical failed width is
             # suppressed, try the next real width, not the same search with a different counter.
@@ -1420,7 +1705,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             key = (n, pol.width, pol.via_pad, pol.via_drill, state)
             if failed[key] < search.unchanged_attempts:
                 return key, pol
-            if n not in auto or pol.width <= base.width:
+            if not falls or pol.width <= base.width:
                 return None
             level += 1
 
@@ -1442,45 +1727,31 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     hard_key: tuple = ()
     guards: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
     # the way out of each pin: pins of a fine-pitch row are fanned out together, no via of one in front of the next
-    lanes: list[tuple[str, int, tuple[int, int, int, int], np.ndarray]] = []
-    if base.lane > 0:
-        m0 = Map(board, box, spec)
-        owners: dict[str, list[Pad]] = defaultdict(list)
-        for p in board.pads:
-            if not p.via and p.owner:
-                owners[p.owner].append(p)
-        for ps in owners.values():
-            if len(ps) < 4:
-                continue
-            cx, cy = sum(p.at[0] for p in ps) / len(ps), sum(p.at[1] for p in ps) / len(ps)
-            for p in ps:
-                if not p.net or p.layers is None or len(p.layers) != 1 or not (
-                        box[0] <= p.at[0] <= box[2] and box[1] <= p.at[1] <= box[3]):
-                    continue
-                bx0, by0, bx1, by1 = p.shape.box
-                w, h = bx1 - bx0, by1 - by0
-                dx, dy = p.at[0] - cx, p.at[1] - cy
-                if abs(w - h) < 0.05:          # a square pad: out is away from the part's middle
-                    along_x = abs(dx) >= abs(dy)
-                else:                          # a pin: out is along its length
-                    along_x = w > h
-                ux, uy = ((1.0 if dx >= 0 else -1.0), 0.0) if along_x else (0.0, (1.0 if dy >= 0 else -1.0))
-                half, side = (w / 2, h / 2) if along_x else (h / 2, w / 2)
-                a0 = (p.at[0] + ux * half, p.at[1] + uy * half)
-                a1 = (a0[0] + ux * base.lane, a0[1] + uy * base.lane)
-                shape = Shape((a0, a1), min(side, 0.15))
-                L = next(iter(p.layers))
-                if L not in m0.li:
-                    continue
-                win = m0._window(shape.box, 0.6)
-                if win[0] <= win[1] and win[2] <= win[3]:
-                    lanes.append((p.net, m0.li[L], win, m0._dist(shape, *win)))
+    lanes = _lanes(board, box, spec, base)
+    # the map of the board as it came, rasterised once: each net's map is a copy with this run's other routes added
+    blank = Map(board, box, spec) if board.layers else None
+
+    coarse, coarse_of = (_corridors(blank, board, nets, box, base, set(guides))
+                     if search.global_guide and blank is not None else (None, {}))
+
+    def board_map(edits: list[dict[str, Any]], after: Board) -> Map:
+        if blank is None:
+            return Map(after, box, spec)
+        out = blank.copy()
+        for e in edits:
+            out.add_edit(e)
+        return out
+
     settled = None
     while it < rounds:
+        if deadline is not None and time.monotonic() > deadline:
+            if log is not None:
+                log(f"deadline: {search.seconds:g} s spent, {len(set(queue))} net(s) waiting")
+            break
         if not queue:
             # routes laid later cut the pours earlier nets joined through: poured again, a net that fell apart
             # goes back in the queue
-            apart = _in_pieces(board, routed, nets, box, base, policies, spec)
+            apart = _in_pieces(board, routed, nets, box, base, policies, spec, blank)
             queue.extend(n for n in dict.fromkeys(apart) if trial(n) is not None)
             gone = set(apart) - set(queue)
             if not queue:
@@ -1505,9 +1776,11 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         it += 1
         stats: Counter[str] = Counter(expanded=0)
         # the board with every route of this run but this net's: the map it routes on
+        clock = time.perf_counter()
         others = [r for n2, rs in routed.items() if n2 != net for r in rs]
-        current = apply(board, [_edit(r, (policies or {}).get(r.net, base)) for r in others]) if others else board
-        m = Map(current, box, spec)
+        laid_edits = [_edit(r, (policies or {}).get(r.net, base)) for r in others]
+        current = apply(board, laid_edits) if others else board
+        m = board_map(laid_edits, current)
         if hist is None:
             hist = np.zeros((len(m.layers), m.ny, m.nx), np.float32)
         # Ordinary signals may negotiate across one another, but not through priority copper.
@@ -1515,11 +1788,16 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         reserved = tuple(sorted((n, copper[n]) for n in priority if n in copper)) if net not in priority else ()
         if hard is None or reserved != hard_key:
             fixed = [_edit(r, policies.get(n, base)) for n, _ in reserved for r in routed[n]]
-            hard = Map(apply(board, fixed) if fixed else board, box, spec)
+            # with no priority copper the protected map is the blank one itself: route() only reads it (guard() sets
+            # its own masks beside the distances), so no copy of the whole board is held for it
+            hard = blank if blank is not None and not fixed else \
+                board_map(fixed, apply(board, fixed) if fixed and blank is None else board)
             hard_key = reserved
+        clock = _stage(stats, "t-map", clock)
         filled = refill(current, {net})   # only this net's pours: its pieces and plane goals need no other
         layout = Layout(filled)
         pieces = _pieces(layout, True)
+        clock = _stage(stats, "t-refill", clock)
         nodes_of: dict[int, list[int]] = defaultdict(list)
         pad_of = {}
         for node, piece in enumerate(pieces[:len(current.pads)]):
@@ -1547,53 +1825,18 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
             if log is not None:
                 log(f"{it:4d} {net:16s} skip: fewer than two terminal groups on allowed layers")
             continue
-        need = pol.width / 2 + m.space + MARGIN
-        fd = m.foreign(net)
-        if guard is not None:          # widths ride on the guard: the cell is a trace's centre; the pairs never move
-            key = (pol.width, pol.via_pad)
-            if key not in guards:
-                hard.guard(board, PairGuard(guard.edge + pol.width / 2, guard.under + pol.width / 2,
-                                            guard.via + pol.via_pad / 2, guard.relax), hard.space)
-                guards[key] = (hard.blocked.copy(), dict(hard.vblocks))
-            m.blocked, m.vblocks = guards[key]
-            m.vblock = m.vblock_for(net)
-        mask = np.zeros_like(fd, dtype=bool)
-        for L in allowed:
-            mask[L] = True
-        if guard is not None:
-            mask &= ~m.blocked
-        vneed = pol.via_pad / 2 + m.space + MARGIN
-        # a via is drilled through: it must clear the copper of every layer, not only the layers this net may use
-        drill_gap = pol.via_drill / 2 + m.hole_hole + MARGIN
-        via_mask = (hard.holes >= drill_gap) & (m.pads >= pol.via_pad / 2 + m.via_pad_gap + MARGIN)
-        if guard is not None:
-            via_mask &= ~m.vblock
-        lane_pen = None
-        if lanes:
-            lane_pen = np.zeros(fd.shape, np.float32)
-            for n2, L2, (i0, i1, j0, j1), d in lanes:
-                if n2 != net:
-                    via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
-                    np.maximum(lane_pen[L2, i0:i1 + 1, j0:j1 + 1], base.lane_cost * (d < pol.width / 2 + m.space),
-                               out=lane_pen[L2, i0:i1 + 1, j0:j1 + 1])
-        if thermal:                    # under a thermal pad every layer is its net's (PCB-THERMAL)
-            for t in thermal:
-                if t.net != net:
-                    i0, i1, j0, j1 = m._window(t.shape.box, max(pol.width, pol.via_pad) / 2 + m.space + 0.05)
-                    if i0 <= i1 and j0 <= j1:
-                        d = m._dist(t.shape, i0, i1, j0, j1)
-                        under = d < pol.width / 2 + m.space
-                        mask[:, i0:i1 + 1, j0:j1 + 1] &= ~under
-                        via_mask[i0:i1 + 1, j0:j1 + 1] &= ~(d < pol.via_pad / 2 + m.space)
         guide = guides.get(net)
-        region = None
+        clock = time.perf_counter()
+        need, vneed, fd, mask, via_mask, free, vfree, lane_pen, region = _masks(
+            m, hard, board, net, pol, allowed, base, guard=guard, guards=guards, lanes=lanes, thermal=thermal,
+            guide=guide)
+        _stage(stats, "t-masks", clock)
         if guide is not None:
-            xs = np.round(m.x0 + m.res * np.arange(m.nx), 4)
-            ys = np.round(m.y0 + m.res * np.arange(m.ny), 4)
-            region = guide.mask(xs, ys, m.layers, mask, via_mask)
             stats["guided"] += 1
-        free = (fd >= need) & mask
-        vfree = np.all(fd >= vneed, axis=0) & (m.holes >= drill_gap) & via_mask
+        lean_to = None
+        if net in coarse_of:
+            from .route_global import corridor, fine_route
+            lean_to = corridor(coarse, coarse_of[net], fd.shape)
 
         def _free_for(w: float, negotiate: bool) -> np.ndarray:
             """Cells free for a narrower trace of the net (the via rules stay those of the net's via)."""
@@ -1654,10 +1897,31 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                          if base.width <= x < pol.width]
                 # (no 0.2 mm fall-back for the whole way: an ordinary signal runs at the board's one signal width,
                 # PCB-WIDTH, and the route guard turns down the whole plan for one net laid narrower; 2026-12-18)
-                for w in sorted({x for x in (pol.width, *((max(sides), min(sides)) if sides else ()),
-                                             min(pol.width, base.width))
-                                 if x >= pol.min_width}, reverse=True):
+                widths = [(x, False) for x in sorted({x for x in (pol.width, *((max(sides), min(sides)) if sides else ()),
+                                                                  min(pol.width, base.width))
+                                                      if x >= pol.min_width}, reverse=True)]
+                # a net held to its width may still take a short neck into a pin that width cannot enter
+                tight = [pad_of[n] for n in (*g, *tree_nodes) if n in pad_of and not pad_of[n].via
+                         and _narrow_side(pad_of[n]) < pol.width - 1e-9] if pol.neck else []
+                reach = pol.neck - 2 * m.res
+                zone = None
+                if tight and reach > 0:
+                    necks = {max(base.width, _narrow_side(pad)) for pad in tight}
+                    widths += [(x, True) for x in sorted({max(necks), min(necks)}, reverse=True) if x < pol.width]
+                    zone = np.zeros(f.shape, bool)
+                    k = int(reach / m.res)
+                    for pad in tight:
+                        i, j = m.ij(*pad.at)
+                        i0, j0 = max(0, i - k), max(0, j - k)
+                        ii, jj = np.ogrid[i0:min(m.ny, i + k + 1), j0:min(m.nx, j + k + 1)]
+                        disk = (ii - i) ** 2 + (jj - j) ** 2 <= k * k
+                        for L in range(f.shape[0]) if pad.layers is None else [m.li[x] for x in pad.layers if x in m.li]:
+                            zone[L, i0:i0 + disk.shape[0], j0:j0 + disk.shape[1]] |= disk
+                necked = False
+                for w, necked in widths:
                     fw = f if w == pol.width else _free_for(w, negotiate)
+                    if necked:             # the net's own width everywhere but beside those pins
+                        fw = f | (fw & zone)
                     start_dir: dict[tuple[int, int, int], int] = {}
                     start, start_pads = _terminal_cells(m, current, g, pad_of, w, names, fw, start_dir)
                     if region is not None:
@@ -1686,8 +1950,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     # a trace wider than some trace of the net laid so far may end only where it is clear itself
                     if w > min([r.width for r in done] + [sw for *_, sw in own_widths], default=math.inf) + 1e-6:
                         gw = gw & fw
-                    cells = _search(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
-                                    budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats)
+                    clock = time.perf_counter()
+                    if lean_to is not None:
+                        cells, _fell_back = fine_route(
+                            m, fw, vf, start, gw, pol, allowed, lean_to, budget * 5 if negotiate else budget,
+                            penalty=penalty, vpenalty=vpenalty, start_dir=start_dir, goal_dir=goal_dir, search=search,
+                            stats=stats, deadline=deadline)
+                    else:
+                        cells = _search(m, fw, vf, start, gw, pol, allowed, penalty, vpenalty,
+                                        budget * 5 if negotiate else budget, start_dir, goal_dir, search, stats,
+                                        deadline=deadline)
+                    _stage(stats, "t-negotiate" if negotiate else "t-search", clock)
                     if cells is not None and w > base.width + 1e-6 and not all(
                             space.segment_ok(Shape((m.xy(*c[1:]), pads_[c].at), w / 2), m.layers[c[0]], net)
                             for c, pads_ in ((cells[0], start_pads), (cells[-1], tree_pads)) if c in pads_):
@@ -1726,7 +1999,23 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     else:
                         stuck.append("route_guides: no ordered path within corridors and via windows")
                         return False, done
-                done.append(r)
+                parts = [r]
+                if necked:
+                    # the cleanup may have cut a corner only the neck's width clears (a guide has made its choice already)
+                    for candidate in (r, raw) if guide is None else (r,):
+                        parts = _necked(candidate, tight, reach, pol.width)
+                        if all(space.segment_ok(Shape((a, b), x.width / 2), layer, net) for x in parts
+                               if x.width > w + 1e-9
+                               for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers)):
+                            r = candidate
+                            break
+                    else:
+                        stuck.append("no room at the net's width past the neck at " + ", ".join(
+                            f"{p.owner}.{p.number}" for p in tight[:3]))
+                        if partial and not negotiate:
+                            continue
+                        return False, done
+                done += parts
                 # the piece is the tree's now: a later route may end on its pads and traces, not only on this route
                 # (it ran on across the piece's pad to the route's centre line, copper beside copper)
                 tree_nodes += g
@@ -1735,15 +2024,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
                     goal[c] = True
                 tree_pads.update(more_pads)
                 own_segs += [(a, b, layer) for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers)]
-                laid += [(Shape((a, b), w / 2), layer) for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers)]
+                laid += [(Shape((a, b), x.width / 2), layer) for x in parts
+                         for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers)]
                 laid += [(Shape((v,), pol.via_pad / 2), None) for v in r.vias]
                 for v in r.vias:       # this net's vias laid so far: later routes end on their centres
                     space.add_via(v, pol.via_drill, net)
                     own_pads.append(Pad("via", "", net, None, Shape((v,), pol.via_pad / 2), v,
                                         hole=pol.via_drill, via=True))
-                m.add_route(net, r.points, r.layers, w, pol.via_pad, pol.via_drill, r.vias)  # its drills
-                for (a, b), layer in zip(zip(r.points, r.points[1:]), r.layers):
-                    space.add(layer, Shape((a, b), w / 2), net, "trace")
+                for x in parts:
+                    m.add_route(net, x.points, x.layers, x.width, pol.via_pad, pol.via_drill, x.vias)  # its drills
+                    for (a, b), layer in zip(zip(x.points, x.points[1:]), x.layers):
+                        space.add(layer, Shape((a, b), x.width / 2), net, "trace")
                 # the tree grows by the route as the cleanup laid it: its grid cells may lie 1 mm from that copper
                 for (pa, pb), layer in zip(zip(r.points, r.points[1:]), r.layers):
                     steps = max(1, int(math.dist(pa, pb) / m.res))
@@ -1785,7 +2076,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         tries[net] += 1
         routed[net] = new_routes if ok else kept
         gone.discard(net)
-        detail = ", ".join(f"{k}={v}" for k, v in stats.items())
+        detail = ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items())
         if not ok:
             copper.pop(net, None)
             failed[state_key] += 1
@@ -1821,12 +2112,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
         if log is not None:
             log(f"{it:4d} {net:16s} ok {len(new_routes)} route(s)" + (f", across {', '.join(took)}" if took else "")
                 + (f", {detail}" if detail else "") + f", queue {len(queue)}")
-    left = sorted(set(_in_pieces(board, routed, nets, box, base, policies, spec) if settled is None else settled))
+    left = sorted(set(_in_pieces(board, routed, nets, box, base, policies, spec, blank) if settled is None
+                      else settled))
     if undone() > best[0]:
         # the run ended with more undone than at its best state: that one is kept, if it is the better one with its
         # pours poured too (a state counts a net done that its pours, cut since, leave in pieces)
         was = defaultdict(list, best[2])
-        was_left = sorted(set(_in_pieces(board, was, nets, box, base, policies, spec)))
+        was_left = sorted(set(_in_pieces(board, was, nets, box, base, policies, spec, blank)))
         if sum(weight[n] for n in was_left) < sum(weight[n] for n in left):
             if log is not None:
                 log(f"ended with {undone()} connection(s) undone: the state of round {best[1]} is kept")
@@ -1834,10 +2126,13 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     routes = [r for rs in routed.values() for r in rs]
     if trunks:
         routes = [t for t in (_trim(t, routes) for t in trunks) if t is not None] + routes
-        if left and search.escalate:   # the trunks may be in the way: without them, and the better of the two
+        rest = None if deadline is None else deadline - time.monotonic()
+        # the trunks may be in the way: without them, and the better of the two (in the time left)
+        if left and search.escalate and (rest is None or rest > 0):
             again = route(plain, nets, box, rules=rules, policy=policy, policies=None if auto else policies,
                           rounds=rounds, present=present, history=history, budget=budget, log=log,
-                          max_tries=max_tries, patience=patience, short_first=short_first, pairs=False, search=search)
+                          max_tries=max_tries, patience=patience, short_first=short_first, pairs=False,
+                          search=search if rest is None else dataclasses.replace(search, seconds=rest))
             if sum(weight[n] for n in again[1]) < sum(weight[n] for n in left):
                 return again
     if frozen:
@@ -2101,11 +2396,13 @@ def rip(board: Board, box: tuple[float, float, float, float], *, frozen: Board |
 
 
 def _in_pieces(board: Board, routed: dict[str, list[Route]], nets: list[str], box: tuple[float, float, float, float],
-               base: Policy, policies: dict[str, Policy] | None, spec: dict[str, Any]) -> list[str]:
-    """Nets that are still in pieces inside the window with every route of the run laid and the pours poured."""
+               base: Policy, policies: dict[str, Policy] | None, spec: dict[str, Any],
+               grid: Map | None = None) -> list[str]:
+    """Nets that are still in pieces inside the window with every route of the run laid and the pours poured.
+    `grid`: any map of this box and board stack (only its cells are used), not to rasterise one again."""
     pols = policies or {}
     current = apply(board, [_edit(r, pols.get(r.net, base)) for rs in routed.values() for r in rs])
-    m = Map(current, box, spec)
+    m = grid or Map(current, box, spec)
     pieces = _pieces(Layout(refill(current, set(nets))), True)
     found = []
     for net in nets:
@@ -2228,12 +2525,13 @@ def _decoupling_chains(board: Board, nets: list[str], rules: Path | None, policy
         caps = sorted(caps, key=lambda c: -min(distance(c.shape, q.shape) for q in pins))
         nearest = min(pins, key=lambda q: distance(q.shape, caps[-1].shape))
         wanted = list(zip([*caps], [*caps[1:], nearest])) + [(q, None) for q in pins if q is not nearest]
-        want = supply_policies(board, [net], rules, policy).get(net, policy).width
+        held = supply_policies(board, [net], rules, policy).get(net, policy)
+        want = held.width
         laid: list[tuple[float, list[Point], Point]] = []
         for a, b in wanted:
             best = None
             for width in sorted({want, 0.5, 0.4, 0.3, policy.width}, reverse=True):
-                if width > want + 1e-9:
+                if width > want + 1e-9 or width < held.min_width - 1e-9:     # a net held to its width: no neck
                     continue
                 for e1, _d in entries(a, width):
                     if b is not None:
@@ -2332,7 +2630,9 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     from .route_guard import guarded_route
 
     _check_limits(budget, max_tries)
+    clock = time.perf_counter()
     before = Snapshot(board, rules)
+    guard_s = time.perf_counter() - clock
     if width is None:
         spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
         fab_min = _fab_value(spec, "trace_mm", len(board.layers) > 2) if isinstance(spec, dict) else None
@@ -2353,11 +2653,15 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     policy = Policy(width=width)
     spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
     chains, work = _decoupling_chains(board, nets, rules, policy, spec if isinstance(spec, dict) else {})
+    clock = time.perf_counter()
     routes, left = route(work, nets, box, rules=rules, policy=policy, search=search, budget=budget,
                          max_tries=max_tries, log=log)
+    route_s, clock = time.perf_counter() - clock, time.perf_counter()
     edits = [_edit(r, policy, board) for r in routes] + chains
     after = Snapshot(apply(board, edits), rules) if edits else before
     plan = guarded_route(before, after, edits, box, nets, left, width)
+    if log is not None:
+        log(f"timing: route {route_s:.3f} s, guard {guard_s + time.perf_counter() - clock:.3f} s")
     if plan.rejected:
         # Never claim a connection made only by the rejected attempt.
         spec = _rules_data(rules).get("fab", JLCPCB_LIMITS)
@@ -2388,6 +2692,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-only", action="store_true", help="leave detours outside local windows open")
     parser.add_argument("--budget", type=int, default=400_000, help="A* expansions per pass (5x for negotiation)")
     parser.add_argument("--via-reach", type=float, default=Search.via_reach_mm, help="via preflight mm; 0 disables")
+    parser.add_argument("--seconds", type=float, help="wall-clock limit for the routing search (default none)")
     parser.add_argument("--verbose", action="store_true", help="log preflight and search stages to stderr")
     args = parser.parse_args(argv)
     try:
@@ -2396,7 +2701,7 @@ def main(argv: list[str] | None = None) -> int:
         search = Search(margin_mm=args.local_margin, local_budget=args.local_budget, escalate=not args.local_only,
                         unchanged_attempts=args.unchanged_attempts, via_reach_mm=args.via_reach,
                         priority_nets=tuple(args.priority_nets.split(",")) if args.priority_nets else (),
-                        power_first=args.power_first)
+                        power_first=args.power_first, seconds=args.seconds)
 
         def report(line: str) -> None:
             if args.verbose or " preflight " in line:
