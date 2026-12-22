@@ -89,13 +89,97 @@ def point_in_polygon(p: Point, polygon: Sequence[Point]) -> bool:
     return inside
 
 
-def polygon_area(polygon: Sequence[Point]) -> float:
-    return abs(
-        sum(
-            x0 * y1 - x1 * y0
-            for (x0, y0), (x1, y1) in zip(polygon, [*polygon[1:], polygon[0]], strict=True)
-        )
+def signed_area(polygon: Sequence[Point]) -> float:
+    """Above 0 where the points go round counter-clockwise."""
+    return sum(
+        x0 * y1 - x1 * y0
+        for (x0, y0), (x1, y1) in zip(polygon, [*polygon[1:], polygon[0]], strict=True)
     ) / 2.0
+
+
+def polygon_area(polygon: Sequence[Point]) -> float:
+    return abs(signed_area(polygon))
+
+
+def stroke(a: Point, b: Point, r: float) -> tuple[Point, ...]:
+    """The area a round pen of radius r covers from a to b."""
+    turn = math.atan2(b[1] - a[1], b[0] - a[0])
+    ends = ((at, start + math.pi * i / 12) for at, start in ((b, turn - math.pi / 2), (a, turn + math.pi / 2)) for i in range(13))
+    return tuple((x + r * math.cos(t), y + r * math.sin(t)) for (x, y), t in ends)
+
+
+def keyholed(ring: Sequence[Point], holes: Iterable[Sequence[Point]]) -> list[Point]:
+    """One ring for an area with holes: a cut without width leads from the outline into each hole."""
+    ring = list(ring) if signed_area(ring) > 0 else list(ring)[::-1]
+    for hole in sorted(holes, key=lambda h: -max(x for x, _ in h)):
+        hole = list(hole)[::-1] if signed_area(hole) > 0 else list(hole)
+        i = max(range(len(hole)), key=lambda k: hole[k][0])
+        x, y = hole[i]
+        hits = [((a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), y), k) for k, (a, b) in
+                enumerate(zip(ring, [*ring[1:], ring[0]], strict=True)) if (a[1] > y) != (b[1] > y)]
+        hits = [(p, k) for p, k in hits if p[0] >= x - 1e-9]
+        if not hits:
+            raise ValueError("a hole that is not inside its outline")
+        at, k = min(hits)
+        ring[k + 1:k + 1] = [at, *hole[i:], *hole[:i + 1], at]
+    return ring
+
+
+def merged(shapes: Sequence[Sequence[Sequence[Point]]]) -> list[list[Point]]:
+    """The outlines of the area some shapes cover together: counter-clockwise around it, clockwise around holes.
+    A shape is its rings; what lies in an odd number of them belongs to it."""
+    spot = lambda p: (round(p[0], 6), round(p[1], 6))  # noqa: E731
+    lines = {(min(a, b), max(a, b)) for shape in shapes for ring in shape
+             for a, b in zip(map(spot, ring), map(spot, [*ring[1:], ring[0]]), strict=True) if a != b}
+    pieces: set[tuple[Point, Point]] = set()
+    ordered = sorted(lines)
+    cuts: dict[tuple[Point, Point], set[Point]] = {line: {*line} for line in ordered}
+    for i, (a, b) in enumerate(ordered):
+        for c, d in ordered[i + 1:]:
+            if c[0] > b[0] + 1e-6:
+                break
+            if min(c[1], d[1]) > max(a[1], b[1]) + 1e-6 or max(c[1], d[1]) < min(a[1], b[1]) - 1e-6:
+                continue
+            for p, (q, r) in ((a, (c, d)), (b, (c, d)), (c, (a, b)), (d, (a, b))):
+                if point_segment_distance(p, q, r) < 1.5e-6:
+                    cuts[q, r].add(p)
+            den = (b[0] - a[0]) * (d[1] - c[1]) - (b[1] - a[1]) * (d[0] - c[0])
+            if abs(den) > 1e-15:
+                t = ((c[0] - a[0]) * (d[1] - c[1]) - (c[1] - a[1]) * (d[0] - c[0])) / den
+                u = ((c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])) / den
+                if 0 <= t <= 1 and 0 <= u <= 1:
+                    p = spot((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+                    cuts[a, b].add(p)
+                    cuts[c, d].add(p)
+    for (a, b), on in cuts.items():
+        row = sorted(on, key=lambda p: math.dist(a, p))
+        pieces |= {(min(p, q), max(p, q)) for p, q in zip(row, row[1:]) if p != q}
+
+    def covered(p: Point) -> bool:
+        return any(sum(point_in_polygon(p, ring) for ring in shape) % 2 for shape in shapes)
+
+    onward: dict[Point, list[Point]] = {}
+    for a, b in pieces:
+        step = 4e-6 / math.dist(a, b)
+        middle, side = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), ((a[1] - b[1]) * step, (b[0] - a[0]) * step)
+        left, right = (covered((middle[0] + s * side[0], middle[1] + s * side[1])) for s in (1, -1))
+        if left != right:
+            onward.setdefault(a if left else b, []).append(b if left else a)
+    rings: list[list[Point]] = []
+    while onward:
+        ring = [next(iter(onward))]
+        while ring[-1] in onward and (len(ring) == 1 or ring[-1] != ring[0]):
+            here = ring[-1]
+            back = math.atan2(ring[-2][1] - here[1], ring[-2][0] - here[0]) if len(ring) > 1 else 0.0
+            # where rings meet in one point each goes its own way: the sharpest turn to the right of where it came from
+            to = max(onward[here], key=lambda q: (math.atan2(q[1] - here[1], q[0] - here[0]) - back) % (2 * math.pi))
+            onward[here].remove(to)
+            if not onward[here]:
+                del onward[here]
+            ring.append(to)
+        if len(ring) > 3:
+            rings.append(ring[:-1])
+    return rings
 
 
 @dataclass(frozen=True)

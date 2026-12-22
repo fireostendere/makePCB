@@ -233,8 +233,9 @@ makepcb-kicad-easyeda board.kicad_pcb --out project.eprj2 --editor "C:\path\to\e
 
 It needs KiCad (its `kicad-cli` gives the netlist), EasyEDA Pro 4 and Node.js: the drawing is done by the KiCad importer
 inside EasyEDA, which `node` runs from the editor's files. Used from EasyEDA's own menu that importer joins every net that
-has a `PWR_FLAG`, splits a hierarchy into separate schematics and loses keep-outs inside footprints. The command gives it
-copies without those traps, names every wire as KiCad names its net, sets KiCad's clearances, widths, via sizes, net
+has a `PWR_FLAG`, splits a hierarchy into separate schematics, loses keep-outs inside footprints, takes footprints of one
+name for the same and joins wires that only touch. The command gives it copies without those traps, draws anew from KiCad's
+file every kind of object that still came out otherwise, names every wire as KiCad names its net, sets KiCad's clearances, widths, via sizes, net
 classes with their own clearances, differential pairs and pour order, and keeps the file only if the pins agree with
 KiCad's netlist and the pads, tracks, vias with their layers, copper shapes, pours, keep-outs, holes, cut-outs and outline
 with the board. Drawing (silk, symbols' figures, texts) is carried over and not compared. Each use of a sheet becomes a
@@ -242,10 +243,12 @@ page of its own. The KiCad files are not written.
 
 The rules of a `.kicad_dru` go over when their condition names a kind of copper, a net class or a net; a rule that allows
 less under any other condition becomes the common one for its kinds of copper, and a stricter one is listed in
-`not_carried`. A board of KiCad 5 or 6 is renewed in a temporary copy; a schematic of KiCad 5 (`.sch`) has to be saved in a
-newer KiCad first. For an `.eprj2` the editor pours and checks as above, and `OPEN_ONLY_HERE` lists the nets its own pour
-leaves open: EasyEDA lays no spokes between neighbouring pads of a net, as KiCad does. Its DRC knows neither KiCad's
-allowance for a part's own pads at a board edge drawn in that part, nor pads joined inside a part.
+`not_carried`. A project of KiCad 5 or 6 is renewed in a temporary copy; the sheets of KiCad 5 (`.sch`) need the
+`<project>-cache.lib` KiCad kept beside them, which holds their symbols. For an `.eprj2` the editor pours and checks as
+above. EasyEDA lays no spokes between neighbouring pads of a net, as KiCad does: where its pour leaves a pad open and
+KiCad's is copper, a short track is laid over KiCad's copper and the pour is made again. `OPEN_ONLY_HERE` lists the nets
+that stay open even so. Its DRC knows neither KiCad's allowance for a part's own pads at a board edge drawn in that part,
+nor pads joined inside a part.
 
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
 of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens

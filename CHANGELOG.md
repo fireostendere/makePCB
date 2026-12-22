@@ -12,7 +12,12 @@
   `PWR_FLAG` no longer joins nets, a hierarchy stays one schematic and keep-outs inside footprints are kept; the result is
   compared with the board and with KiCad's netlist before it is kept. Net classes keep their own clearances, differential
   pairs and the rules of a `.kicad_dru` go over as EasyEDA's rules, blind vias keep their layers, copper that joins pads
-  inside a footprint becomes bridging copper, and boards of KiCad 5 and 6 are taken.
+  inside a footprint becomes bridging copper. What the importer draws otherwise than KiCad (pads, tracks, copper shapes,
+  pours, keep-outs, holes, outline) is drawn anew from KiCad's file. Projects of KiCad 5 with their `-cache.lib`, projects
+  with several top sheets, and boards with doubled designators or different footprints of one name are taken too. With
+  `--editor` a pad that only EasyEDA's pour leaves open gets a short track over KiCad's copper.
+- KiCad boards: a custom pad is read as the true outline of its figures, a zone with its holes, a circle written as an arc
+  whole, and a round pad by its first size; a hole with a mask opening and no copper is only a hole.
 - `makepcb-diptrace-easyeda`: a part of several sections and a part that only the board has no longer count as a "Netlist
   Error" in EasyEDA's DRC; what it still reports is a difference between the sheets and the board, listed in
   `source_sheets_and_board_differ`. A pour's distance to the board's edge stands in the table's row for the edge; it stood

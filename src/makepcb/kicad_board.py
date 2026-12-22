@@ -11,7 +11,7 @@ from typing import Any
 
 from .board_reader import Board, Pad, Pour, Segment, rounded_rectangle
 from .easyeda_pro import _arc, _rings
-from .geom import Point, Shape, polygon_area, transform
+from .geom import Point, Shape, keyholed, merged, polygon_area, signed_area, stroke, transform
 from .native_readback import parse
 
 MIL = 0.0254
@@ -44,6 +44,16 @@ def _through(a: Point, m: Point, b: Point) -> float:
     return math.copysign(2 * (math.pi - math.acos(max(-1.0, min(1.0, seen)))), twice)
 
 
+def _bow(a: Point, m: Point, b: Point) -> list[Point]:
+    """The chords of the arc from a through m to b, a whole circle where it ends as it began."""
+    if math.dist(a, b) > 1e-6 or math.dist(a, m) < 1e-6:
+        return _arc(a, b, _through(a, m, b))
+    (x, y), r = ((a[0] + m[0]) / 2, (a[1] + m[1]) / 2), math.dist(a, m) / 2
+    start = math.atan2(a[1] - y, a[0] - x)
+    return [(x + r * math.cos(start + 2 * math.pi * i / CIRCLE), y + r * math.sin(start + 2 * math.pi * i / CIRCLE))
+            for i in range(CIRCLE + 1)]
+
+
 def _points(node: list[Any]) -> list[Point]:
     """The points of a (pts ...), its arcs as chords."""
     found: list[Point] = []
@@ -52,7 +62,7 @@ def _points(node: list[Any]) -> list[Point]:
             found.append(_at(item[1:]))
         elif item[0] == "arc":
             a, m, b = (_at(_one(item, k)) for k in ("start", "mid", "end"))
-            found += _arc(a, b, _through(a, m, b))
+            found += _bow(a, m, b)
     return found
 
 
@@ -71,7 +81,7 @@ def drawn(node: list[Any]) -> tuple[list[Point], bool]:
                 for i in range(CIRCLE)], True
     if kind == "arc":
         a, m, b = (_at(_one(node, k)) for k in ("start", "mid", "end"))
-        return _arc(a, b, _through(a, m, b)), False
+        return _bow(a, m, b), False
     if kind == "poly":
         return _points(node), True
     if kind == "curve":
@@ -86,7 +96,9 @@ def _land(pad: list[Any], what: str) -> tuple[list[Point], float]:
     """A pad's copper about its own centre, unturned: points and the radius they are swept with."""
     shape = pad[3]
     w, h = (float(v) for v in _one(pad, "size"))
-    if shape in ("circle", "oval"):
+    if shape == "circle":
+        return [(0.0, 0.0)], w / 2  # KiCad reads the first size alone
+    if shape == "oval":
         r, dx, dy = min(w, h) / 2, max(w - h, 0) / 2, max(h - w, 0) / 2
         return [(-dx, -dy), (dx, dy)] if dx or dy else [(0.0, 0.0)], r
     if shape == "rect":
@@ -107,17 +119,19 @@ def _land(pad: list[Any], what: str) -> tuple[list[Point], float]:
         dy, dx = (float(v) / 2 for v in _one(pad, "rect_delta") or (0, 0))
         return [(-w / 2 - dx, -h / 2 + dy), (w / 2 + dx, -h / 2 - dy), (w / 2 - dx, h / 2 + dy), (-w / 2 + dx, h / 2 - dy)], 0.0
     if shape == "custom":
-        # its place and extent are compared: the corners of the box around the anchor and every primitive
         anchor = (_one(_one_list(pad, "options"), "anchor") or ["rect"])[0]
-        spots = [(-w / 2, -h / 2), (w / 2, h / 2)] if anchor == "rect" else \
-            [(-w / 2, -w / 2), (w / 2, w / 2)]
+        shapes = [[rounded_rectangle(w, h, 0.0) if anchor == "rect" else
+                   [(w / 2 * math.cos(math.pi * i / 24), w / 2 * math.sin(math.pi * i / 24)) for i in range(48)]]]
         for figure in _one(pad, "primitives"):
-            points, _ = drawn(figure)
+            points, closed = drawn(figure)
             pen = float((_one(figure, "width") or [0])[0]) / 2
             pen = pen if pen > 0.005 else 0.0  # what converters of libraries leave: a pen of 0.01 mm
-            spots += [(x + s * pen, y + t * pen) for x, y in points for s, t in ((-1, -1), (1, 1))]
-        xs, ys = zip(*spots, strict=True)
-        return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))], 0.0
+            solid = closed and (str((_one(figure, "fill") or ["yes" if figure[0] == "gr_poly" or not pen else "no"])[0]) in ("yes", "solid"))
+            shapes += [[points]] if solid else []
+            shapes += [[stroke(a, b, pen)] for a, b in zip(points, points[1:] + points[:1] * closed)] if pen else []
+        rings = sorted(merged(shapes), key=signed_area)
+        # shortcut: a pad of several islands keeps the largest, write the others as copper when a real one has them
+        return keyholed(rings[-1], [r for r in rings if signed_area(r) < -1e-6]), 0.0
     raise ValueError(f"{what}: a {shape} pad")
 
 
@@ -155,6 +169,8 @@ def read_board(path: Path) -> Board:
     footprints: dict[str, tuple[str, bool]] = {}
     odd: Counter[str] = Counter()
     footprint_copper: list[tuple[str, int, Shape]] = []  # part, copper layer, area
+    custom: set[tuple[str, str]] = set()
+    fills: list[tuple[str, int, tuple[Point, ...]]] = []  # poured copper: net, layer, outline
 
     def figure(node: list[Any], place: Any, owner: str) -> None:
         layers = layers_of(node)
@@ -171,7 +187,8 @@ def read_board(path: Path) -> Board:
         stroke = _one_list(node, "stroke")
         width = float((_one(stroke, "width") or _one(node, "width") or [0])[0])
         solid = closed and str((_one(node, "fill") or ["no"])[0]) in ("yes", "solid")
-        shape = Shape(tuple(points if solid or not closed else points + points[:1]), width / 2, filled=solid)
+        # what converters of drawings leave around an area is no pen
+        shape = Shape(tuple(points if solid or not closed else points + points[:1]), 0.0 if solid and width <= 0.01 else width / 2, filled=solid)
         if owner != "copper shape":
             footprint_copper.extend((owner, layer, shape) for layer in (range(len(copper)) if layers is None else layers))
             return
@@ -179,8 +196,11 @@ def read_board(path: Path) -> Board:
 
     def zone(node: list[Any]) -> None:
         layers, ban = layers_of(node), _one_list(node, "keepout")
-        for polygon in _all(node, "polygon"):
-            ring = _points(polygon)
+        for piece in _all(node, "filled_polygon"):
+            on = layers_of(piece) if _one(piece, "layer") else layers
+            fills.extend((net_of(node), layer, tuple(_points(piece))) for layer in on or ())
+        rings = [r for r in map(_points, _all(node, "polygon")) if len(r) > 2]
+        for ring in [keyholed(rings[0], rings[1:]) if len(rings) > 1 else rings[0]] if rings else ():  # the others are holes
             if ban:
                 if _one(ban, "tracks") == ["not_allowed"] and layers != frozenset():
                     keepouts.append((layers, Shape(tuple(ring), filled=True)))
@@ -221,9 +241,15 @@ def read_board(path: Path) -> Board:
             if bore:
                 holes.append((spot, bore, refdes))
             land, radius = _land(pad, what)
-            if pad[2] == "np_thru_hole" and max(_one(pad, "size")) <= max(sizes) + 1e-6:
+            if pad[3] == "custom":
+                custom.add((refdes, str(pad[1])))
+            if not bore:  # a pad without a hole is where its copper is
+                spot, shift = transform((shift[0], -shift[1]), at=spot, angle=angle), [0.0, 0.0]
+            if pad[2] == "np_thru_hole" and max(_one(pad, "size")) <= max(sizes) + 1e-4:
                 continue  # a hole without copper
             if layers == frozenset():
+                if pad[2] == "np_thru_hole":
+                    continue  # its size is the opening in the mask
                 if not bore:
                     odd["pads without copper (paste or mask only)"] += 1
                     continue
@@ -264,7 +290,7 @@ def read_board(path: Path) -> Board:
     return Board(path=path, source_sha256=hashlib.sha256(data).hexdigest(), outline=outline, layers=list(range(len(copper))),
                  layer_names=dict(enumerate(copper)), pads=pads, segments=segments, turns=[], pours=pours, texts=[], strokes=[],
                  holes=holes, ratlines=0, ratline_ends=[], clearances={}, silk_clearance=None, class_clearance=None,
-                 stats={"odd": odd, "source": "KiCad", "footprint_copper": footprint_copper,
+                 stats={"odd": odd, "source": "KiCad", "footprint_copper": footprint_copper, "custom": custom, "fills": fills,
                                         "cutouts": rings,
                                         "bottom_components": sum(under for _, under in footprints.values()),
                                         "arc_segments_as_chords": sum(s.arc for s in segments), "outline_arcs_as_chords": 0,

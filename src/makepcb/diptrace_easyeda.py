@@ -1118,13 +1118,16 @@ def fit_rule(rule: str, context: dict[str, Any], b: Board, safe: float, pour: fl
                     row[j] = _m(edge)
     elif rule == "TRACK":
         widths = [s.width for s in b.segments] + [2 * p.shape.radius for p in b.pads if p.copper and _edges(p.shape)]
-        context["track"]["content"][0].update(stroMin=_m(min(widths, default=.127)))
+        row = context["track"]["content"][0]
+        row.update(stroMin=_m(min(widths, default=.127)), stroMax=max(row["stroMax"], _m(max(widths, default=0.0))))
     elif rule == "RADIUS":
         vias = [p for p in b.pads if p.via]
         if vias:
             (land, hole), _ = Counter((v.shape.radius, v.hole / 2) for v in vias).most_common(1)[0]
             context.update(minRadius=_m(min(v.shape.radius for v in vias)), defRadius=_m(land),
-                           minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole))
+                           minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole),
+                           maxRadius=max(context["maxRadius"], _m(max(v.shape.radius for v in vias))),
+                           maxInner=max(context["maxInner"], _m(max(v.hole / 2 for v in vias))))
 
 
 def _capsule(x0: float, y0: float, x1: float, y1: float) -> list[Any]:
@@ -1193,11 +1196,13 @@ def _objects(board: Board) -> dict[str, list[Any]]:
     return {
         "pads": [((p.owner, p.number, p.net or "", _side(p.layers, order)), (*p.at, *p.shape.box, p.hole))
                  for p in board.pads if p.part],
-        "tracks": [((net, order.index(layer)), (*min(a, b), *max(a, b), width)) for net, layer, a, b, width in strokes],
+        # the box and which of its diagonals the track is, whichever end comes first
+        "tracks": [((net, order.index(layer)), (*box_of((a, b)), width, math.copysign(
+            min(abs(b[0] - a[0]), abs(b[1] - a[1])), (b[0] - a[0]) * (b[1] - a[1])))) for net, layer, a, b, width in strokes],
         "arcs": list(arcs.items()),
         "vias": [((p.net or "", None if p.layers is None or len(p.layers) == len(order) else _side(p.layers, order)),
                   (*p.at, p.hole, p.shape.radius)) for p in vias.values()],
-        "copper shapes": [((p.net or "", k), p.shape.box) for p in board.pads if p.copper and p.shape.filled
+        "copper shapes": [((p.net or "", k), box_of(p.shape.points)) for p in board.pads if p.copper and p.shape.filled
                           for k in (_side(p.layers, order) or range(len(order)))],
         "pours": [((p.net or "", order.index(p.layer)), box_of(p.outline)) for p in board.pours],
         "keep-outs": [((None if layers is None else k,), area.box) for layers, area in board.keepouts
@@ -1213,7 +1218,7 @@ def _edges(shape: Shape) -> list[tuple[Point, Point]]:
     if shape.radius <= 1e-9:
         return []
     points = shape.points + shape.points[:1] if shape.filled else shape.points
-    return list(pairwise(points)) or [(points[0], points[0])]
+    return [(a, b) for a, b in pairwise(points) if a != b] or [(points[0], points[0])]
 
 
 def _pins(schematic: Schematic) -> dict[tuple[str, str], str | None]:

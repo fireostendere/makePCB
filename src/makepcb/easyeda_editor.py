@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from . import easyeda_pro
 
 PIECE = 900_000  # letters of base64 in one call
 
@@ -102,6 +105,18 @@ def _errors(tree: list[dict[str, Any]] | None, path: str = "") -> Counter[str]:
     return found
 
 
+def _open_pads(tree: list[dict[str, Any]] | None) -> list[tuple[str, str, tuple[float, float]]]:
+    """The pads the editor's DRC calls unconnected: part, number, place in mm. The editor counts in 10 mil here."""
+    found = []
+    for node in tree or []:
+        found += _open_pads(node.get("list"))
+        spot = ((node.get("explanation") or {}).get("errData") or {}).get("position")
+        named = re.fullmatch(r"\(.*\): (.+)_([^_]*)", str((node.get("obj1") or {}).get("suffix"))) if spot else None
+        if named and node.get("errorType") == "Connection Error":
+            found.append((named[1], named[2], (spot["x"] * 0.254, spot["y"] * 0.254)))
+    return found
+
+
 POUR = """for (const p of await eda.pcb_PrimitivePour.getAll()) if (p.getState_Layer() == %d) await p.rebuildCopperRegion();
 return 1"""
 CLASSES = """const have = new Set((await eda.pcb_Drc.getAllNetClasses()).map(c => c.name)), wanted = %s;
@@ -110,6 +125,18 @@ for (const [name, nets] of Object.entries(wanted))
 const rules = await eda.pcb_Drc.getNetRules();
 for (const c of rules) if (c.type == 'netClass' && c.name in wanted) { c.Track = c.name; for (const n of c.sub) n.Track = c.name }
 return await eda.pcb_Drc.overwriteNetRules(rules) ? null : 'their track rules'"""
+
+
+def _bare_pours(project: Path) -> tuple[list[str], int]:
+    """The pours the saved project holds no copper for, by net and layer, and how many pours it has."""
+    bare, n = [], 0
+    for _, records in easyeda_pro.load(project).records.values():
+        filled = {json.loads(ident)[1] for (kind, ident), (_, fields) in records.items() if kind == "POURED" and fields["pourFill"]}
+        for (kind, ident), (_, fields) in records.items():
+            if kind == "POUR":
+                n += 1
+                bare += [] if ident in filled else [f"{fields['netName']} on layer {fields['layerId']}"]
+    return sorted(bare), n
 
 
 def finish(editor: str, archive: Path, title: str, classes: dict[str, list[str]],
@@ -132,23 +159,30 @@ def finish(editor: str, archive: Path, title: str, classes: dict[str, list[str]]
         made = sorted(work.rglob("*.eprj2"))
         if len(made) != 1:
             raise ValueError(f"EasyEDA made {len(made)} projects out of the import")
-        with Session(editor, work, made[0]) as s:
-            board = s.first("dmt_Pcb.getAllPcbsInfo")
-            s.open(board)
-            if classes and (wrong := s.js(f"{CLASSES % json.dumps(classes, ensure_ascii=False)}")):
-                raise ValueError(f"EasyEDA did not take the net class {wrong}")
-            # layer by layer: poured in one go, the DRC of the same session calls joined copper broken
-            # and twice: a pour that lies inside one not yet poured gets no spokes to its through-hole pads
-            layers = s.js("return [...new Set((await eda.pcb_PrimitivePour.getAll()).map(p => p.getState_Layer()))]")
-            for layer in layers * 2:
-                s.js(POUR % layer, 300)
-                s.js("return (await eda.pcb_Drc.check(true, false, true)).length", 300)
-            if not s.js(f"return await eda.pcb_Document.save({json.dumps(board)})", 120):
-                raise ValueError("EasyEDA did not save the board")
-            time.sleep(2)
+        before = None
+        for _ in range(3):  # a busy machine: the board may not be there yet when the pour is asked for, and nothing says so
+            with Session(editor, work, made[0]) as s:
+                board = s.first("dmt_Pcb.getAllPcbsInfo")
+                s.open(board)
+                if classes and (wrong := s.js(f"{CLASSES % json.dumps(classes, ensure_ascii=False)}")):
+                    raise ValueError(f"EasyEDA did not take the net class {wrong}")
+                # layer by layer: poured in one go, the DRC of the same session calls joined copper broken
+                # and twice: a pour that lies inside one not yet poured gets no spokes to its through-hole pads
+                layers = s.js("return [...new Set((await eda.pcb_PrimitivePour.getAll()).map(p => p.getState_Layer()))]")
+                for layer in layers * 2:
+                    s.js(POUR % layer, 300)
+                    s.js("return (await eda.pcb_Drc.check(true, false, true)).length", 300)
+                if not s.js(f"return await eda.pcb_Document.save({json.dumps(board)})", 120):
+                    raise ValueError("EasyEDA did not save the board")
+                time.sleep(2)
+            bare, pours = _bare_pours(made[0])
+            if not bare or bare == before and len(bare) < pours:  # some have no room for copper
+                break
+            before = bare
         with Session(editor, work, made[0]) as s:  # as a user opens it
             s.open(board)
-            errors = _errors(s.js("return await eda.pcb_Drc.check(true, false, true)", 300))
+            tree = s.js("return await eda.pcb_Drc.check(true, false, true)", 300)
+            errors = _errors(tree)
             page = s.first("dmt_Schematic.getAllSchematicPagesInfo")
             s.open(page)
             time.sleep(3)
@@ -162,7 +196,9 @@ def finish(editor: str, archive: Path, title: str, classes: dict[str, list[str]]
                              + "; ".join(f"{k}: {a!r}, {b!r}" for k, a, b in odd[:8]))
         final = archive.with_name(f".{secrets.token_hex(6)}.eprj2")
         shutil.copyfile(made[0], final)
-        return final, {"netlist_pins": len(found), "drc_errors": sum(errors.values()), "drc": dict(errors.most_common(12)),
+        return final, {"open_pads": _open_pads(tree), "netlist_pins": len(found), "drc_errors": sum(errors.values()),
+                       "drc": dict(errors.most_common(12)),
+                       "pours_without_copper": bare,
                        "open_nets": sorted({k.split(": ")[1] for k in errors if k.startswith("Connection Error: ")})}
     finally:
         shutil.rmtree(work, ignore_errors=True)
