@@ -147,7 +147,7 @@ def reachable(free: np.ndarray, starts: list, goal: np.ndarray, vfree: np.ndarra
     return bool(found)
 
 
-def plan(d1: np.ndarray, d2: np.ndarray, n1: np.ndarray, shut: np.ndarray, only: np.ndarray, tight: np.ndarray, vshut: np.ndarray, move: np.ndarray, turn: float,
+def plan(d1: np.ndarray, d2: np.ndarray, n1: np.ndarray, shut: np.ndarray, meek: np.ndarray, only: np.ndarray, tight: np.ndarray, vshut: np.ndarray, move: np.ndarray, turn: float,
          via: float, space: float, thin: float, res: float, ids: list[int], vias: list[float],
          first: list[int], piece: list[int], cells: np.ndarray, take: list[float], half: list[float], necks: list[float], reach: list[float], mate: list[int], sink: list[bool], sizes: list[int], pitch: float, lanes: list[np.ndarray] | None, lane_mm: float, rounds: int, seconds: float, around: float = 8.0, pres: float = 0.3,
          grow: float = 1.5, most: float = 60.0, remember: float = 1.0, again: int = 10) -> tuple[list[np.ndarray], list[np.ndarray], list[int], list[int], int] | None:
@@ -159,7 +159,7 @@ def plan(d1: np.ndarray, d2: np.ndarray, n1: np.ndarray, shut: np.ndarray, only:
         return None
     layers, ny, nx = d1.shape
     whole, real = ctypes.c_int64, ctypes.c_double
-    grids = [np.ascontiguousarray(a, t) for a, t in ((d1, np.float32), (d2, np.float32), (n1, np.int32), (shut, np.uint8), (only, np.int32), (tight, np.int32),
+    grids = [np.ascontiguousarray(a, t) for a, t in ((d1, np.float32), (d2, np.float32), (n1, np.int32), (shut, np.uint8), (meek, np.uint8), (only, np.int32), (tight, np.int32),
                                                      (vshut, np.uint8), (move, np.float64))]
     up, down = (lambda a, r=r, e=e: np.maximum(1, r(np.asarray(a, np.float64) / SIZE_MM + e)).astype(np.int32) for r, e in ((np.ceil, -1e-6), (np.floor, 1e-6)))
     wide, narrow, drill, plain = up(half), down(necks), up(vias), up([thin])

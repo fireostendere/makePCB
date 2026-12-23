@@ -38,8 +38,8 @@ def test_the_base_board_passes_every_gate(tmp_path: Path) -> None:
         "PCB-SILK", "PCB-DIFFPAIR", "PCB-REFPLANE", "PCB-RETURNPATH", "PCB-CLEARANCE", "PCB-FAB", "PCB-FABLIMITS",
         "PCB-LANDPATTERN", "PCB-VIAINPAD",
         "PCB-THERMAL", "PCB-STUB", "PCB-APPENDIX", "PCB-PADENTRY", "PCB-SLIVER", "PCB-PIN1",
-        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-SPACING", "PCB-DECOUPLING", "PCB-NETLIST",
-        "PCB-NATIVE"]
+        "PCB-POUREDGE", "PCB-VIAJOINT", "PCB-JOGS", "PCB-REFDES", "PCB-PAIRFANOUT", "PCB-SPACING", "PCB-DECOUPLING",
+        "PCB-NOISE", "PCB-PROTECTION", "PCB-NETLIST", "PCB-NATIVE"]
     assert {g.id: g.status for g in results if g.status != "PASS"} == {}
 
 
@@ -664,6 +664,47 @@ def test_a_pad_keeps_off_another_parts_body(tmp_path: Path, x: float, gap: float
     else:
         assert [f.objects for f in found] == [("R5", "J6")] and result.status == "FAIL"
         assert found[0].measured == pytest.approx(gap, abs=1e-6) and "keeps 0.25 mm off" in found[0].message
+
+
+def buck(signal_y: float, held: str = "", *, layer: int = 0) -> Pcb:
+    """U1 switches SW into L1 (pads at x 12 and 14, y 10) and a signal passes at `signal_y`; `held`: a capacitor SW - GND."""
+    pcb = Pcb((30.0, 24.0))
+    pcb.comp("U1", "Row3", (10, 10), {1: "+5V", 2: "SW", 3: "GND"})
+    pcb.comp("L1", "Chip", (13, 10), {1: "SW", 2: "OUT"}, value="4.7uH")
+    pcb.comp("C1", "Chip", (18, 6), {1: "OUT", 2: "GND"}, value="22uF / 25V")
+    pcb.comp("R1", "Chip", (3, 16), {1: "A", 2: "EN"})
+    pcb.comp("R2", "Chip", (24, 16), {1: "EN", 2: "B"})
+    if held:
+        pcb.comp("C2", "Chip", (18, 9), {1: "SW", 2: "GND"}, value=held)
+    pcb.trace("SW", [(10, 10), (12, 10, 0, 0.5)])
+    pcb.trace("EN", [(4, 16), (4, signal_y, 0, 0.2), (23, signal_y, layer, 0.2), (23, 16, 0, 0.2)])
+    return pcb
+
+
+def test_a_signal_keeps_off_a_converters_switching_node(tmp_path: Path) -> None:
+    """The fixture's run-m42k: an enable line laid between the pads of a buck converter's inductor."""
+    result = gate(buck(11).write(tmp_path), "PCB-NOISE")
+    assert result.status == "FAIL" and [f.objects for f in result.findings] == [("EN", "SW")]
+    assert gate(buck(14).write(tmp_path), "PCB-NOISE").status == "PASS"
+    assert gate(buck(11, layer=1).write(tmp_path), "PCB-NOISE").status == "PASS"              # on the other side of the board
+    filtered = gate(buck(11, "100nF").write(tmp_path), "PCB-NOISE")                             # a filter's inductor switches nothing
+    assert filtered.status == "PASS" and filtered.numbers["switching_nets"] == 0
+
+
+@pytest.mark.parametrize("net, through, status", [("+5V", False, "FAIL"), ("+5V", True, "PASS"), ("DATA", False, "REMARK")])
+def test_a_protection_part_stands_on_the_way_from_the_connector(tmp_path: Path, net: str, through: bool, status: str) -> None:
+    """The fixture's D11: a TVS at the end of a branch of its own (on a supply a fault, on a data line a remark)."""
+    pcb = Pcb((30.0, 24.0))
+    pcb.comp("J1", "Chip", (3, 10), {1: "GND", 2: net})             # contact at (4, 10)
+    pcb.comp("D1", "Chip", (11, 15), {1: net, 2: "GND"}, value="SMBJ5.0A")   # pad at (10, 15)
+    pcb.comp("U1", "Row3", (20, 10), {1: "A", 2: net, 3: "GND"})
+    pcb.trace(net, [(4, 10), (10, 15, 0, 0.5), (20, 10, 0, 0.5)] if through else [(4, 10), (10, 10, 0, 0.5), (20, 10, 0, 0.5)])
+    if not through:
+        pcb.trace(net, [(10, 10), (10, 15, 0, 0.5)])
+    result = gate(pcb.write(tmp_path), "PCB-PROTECTION")
+    assert result.status == status and result.numbers["pads_judged"] == 1
+    if not through:
+        assert [f.objects[0] for f in result.findings] == ["D1"] and result.findings[0].measured == pytest.approx(5.0, abs=0.01)
 
 
 # A radial capacitor: two pins inside a round body 4 mm across, drawn as an obround on its assembly layer

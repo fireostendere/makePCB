@@ -8,15 +8,15 @@ from makepcb.board_gates import Layout, silk
 from makepcb.board_gates import refdes as gate
 from makepcb.board_reader import read_board
 from makepcb.cleanup import board_ink
-from makepcb.geom import distance
+from makepcb.geom import distance, rectangle
 from makepcb.synthetic import Pcb
 
 
-def rows(tmp_path, pitch=3.0, n=5):
+def rows(tmp_path, pitch=3.0, n=5, pattern="Chip"):
     """A column of chips so near each other that a name fits between two of them only."""
     pcb = Pcb()
     for k in range(n):
-        pcb.comp(f"R{k + 1}", "Chip", (10, 4 + pitch * k), {1: "A", 2: "B"}, silk=None)
+        pcb.comp(f"R{k + 1}", pattern, (10, 4 + pitch * k), {1: "A", 2: "B"}, silk=None)
     path = pcb.write(tmp_path)
     tree = ET.parse(path)
     settings = tree.getroot().find("Board/Settings")
@@ -45,6 +45,19 @@ def test_every_name_gets_a_place_of_its_own(tmp_path, capsys):
     for ref, text in texts.items():
         near = {r: min(distance(text, s) for s in shapes) for r, shapes in pads.items()}
         assert min(near, key=near.get) == ref
+
+
+def test_a_name_stands_off_its_own_body(tmp_path):
+    """The owner, 2026-12-23: on run-m42k names lay under the parts they name; the gate saw pads only."""
+    out = tmp_path / "named.dipxml"
+    assert refdes.main([str(rows(tmp_path, n=1, pattern="Socket")), str(out)]) == 0      # room enough inside its body, off its pins
+    board = read_board(out)
+    assert not gate(board).findings
+    name = next(t for t in board.texts if t.owner == "R1" and t.layer == "Top Silk")
+    inside = dataclasses.replace(name, shape=rectangle((9.0, 6.5, 11.0, 7.5)))           # the body: x 7..13, y 2.5..10, and half its line
+    grazing = dataclasses.replace(name, shape=rectangle((9.0, 10.0, 11.0, 11.0)))       # only the empty margin of the text's box
+    faults = [[f.message for f in gate(dataclasses.replace(board, texts=[t])).findings] for t in (inside, grazing)]
+    assert faults == [["RefDes is under its own body"], []]
 
 
 def test_the_places_of_crowded_names_are_kept_free_of_vias(tmp_path):

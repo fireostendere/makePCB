@@ -126,9 +126,10 @@ def place(board: Board, points: float, only: set[str] | None = None, few: int | 
                 x, y = x[clear], y[clear]
                 own = np.min([_gap(box(), b) for b in around[ref]], axis=0) if len(x) else x
                 good, next_ = own <= REACH, np.full(len(x), np.inf)
-                for r in others:
+                for r in (ref, *others):              # under a body, its own too, nobody reads it
                     if r in body:
-                        good &= _gap(box(), body[r]) > 0.0
+                        good &= _gap(box(), body[r]) > SILK_GAP
+                for r in others:
                     next_ = np.minimum(next_, np.min([_gap(box(), b) for b in around[r]], axis=0))
                 good &= next_ > own + LEAST_MARGIN
                 x, y, own, next_ = x[good], y[good], own[good], next_[good]

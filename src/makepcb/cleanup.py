@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import native
-from .board_gates import JLCPCB_LIMITS, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data
+from .board_gates import JLCPCB_LIMITS, NOISE_MM, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data, switching
 from .board_reader import Board, Pad, Segment, Turn, read_board
 from .geom import Grid, Point, Shape, box_gap, box_union, distance, point_segment_distance
 from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
@@ -165,6 +165,7 @@ class FabSpace:
         self.via_pad = value("via_to_pad_mm", 0.1)
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
         self.fast: Any = None          # the index in C, once the board is in the lists
+        self.loud: set[str] = set()
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
         layers = self.layers = list(board.layers) or sorted({s.layer for s in board.segments})
         # copper and holes only near the window, when one is given (a route never leaves it)
@@ -190,6 +191,9 @@ class FabSpace:
         for at, r, _k, _n in self.holes:
             self.hole_grid.add((at[0] - r, at[1] - r, at[0] + r, at[1] + r))
         self.edges = list(Shape(board.outline, filled=True).edges()) if len(board.outline) > 2 else []
+        node = switching(board)
+        # signals keep NOISE_MM off a converter's switching copper (PCB-NOISE), off what is laid of it since too
+        self.loud, self.meek, self.noisy = set(node.nets), node.meek, [(on, shape) for on, shape in node.copper if near(shape.box)]
         self.keepouts = [(on, area) for on, area in board.keepouts if near(area.box)]   # no copper of any net inside
         self.ink = [s for s in board_ink(board) if near(s.box)]       # no via under the board's own silk
         self.ink_grid = Grid(1.0)
@@ -214,6 +218,8 @@ class FabSpace:
 
     def add(self, layer: int, shape: Shape, net: str | None, kind: str) -> None:
         self.items[layer].append((shape, net, kind))
+        if net in self.loud:
+            self.noisy.append((layer, shape))
         self.grid[layer].add(shape.box)
         if self.fast is not None:
             self.numbers[layer, len(self.items[layer]) - 1] = self.fast.add(self.at[layer], shape.points, shape.radius, shape.filled, net, kind)
@@ -230,6 +236,7 @@ class FabSpace:
         if layer < 0:
             self.holes[k] = (GONE.points[0], 0.0, "via", None)
         else:
+            self.noisy = [found for found in self.noisy if found[1] is not self.items[layer][k][0]]
             self.items[layer][k] = (GONE, None, "trace")
         if self.fast is not None:
             self.fast.drop(self.numbers.pop((layer, k)))
@@ -239,9 +246,11 @@ class FabSpace:
         hole-to-hole gap, and the pad the solder mask web (0.1 mm) to every pad of any net; it stands off the board's silk text."""
         if self.ink and any(distance(Shape((at,), pad / 2), self.ink[j]) < INK_MM for j in self.ink_grid.near((at[0], at[1], at[0], at[1]), pad / 2 + INK_MM)):
             return False
+        spot = Shape((at,), pad / 2)
+        if self._noise(spot, None, net):
+            return False
         if self.fast is not None:
             return self.fast.via_ok(at, pad, drill, net)
-        spot = Shape((at,), pad / 2)
         if not all(self.segment_ok(spot, layer, net) for layer in self.layers):
             return False
         for j in self.hole_grid.near(spot.box, 0.5):
@@ -255,7 +264,13 @@ class FabSpace:
                     return False
         return True
 
+    def _noise(self, seg: Shape, layer: int | None, net: str) -> bool:
+        return bool(self.noisy) and net in self.meek and any((on is None or layer is None or on == layer) and distance(seg, shape) < NOISE_MM + MARGIN
+                                                             for on, shape in self.noisy)
+
     def segment_ok(self, seg: Shape, layer: int, net: str) -> bool:
+        if self._noise(seg, layer, net):
+            return False
         if self.fast is not None and layer in self.at:
             return self.fast.segment_ok(seg.points, seg.radius, seg.filled, self.at[layer], net)
         items, a, b, reach = self.items[layer], seg.points[0], seg.points[-1], seg.radius + max(self.space, self.pad_trace) + 2 * MARGIN

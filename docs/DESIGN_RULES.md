@@ -139,8 +139,16 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
   capacitor - ground is short. A 10 uF input capacitor 4.4 mm from its power switch on a 0.2 mm
   trace does nothing at the switch (owner, 2026-12-16). Sources: RAG `pcb-layout`, `adc-dac`.
   PCB-DECOUPLING.
-- **Every RefDes is on the silk of its side**, readable and clear of pads; a RefDes kept only on the
-  assembly layer prints over the pads. PCB-REFDES.
+- **No signal beside a converter's switching node**: on the node's layer every signal keeps 2 mm off its
+  pads, traces and poured copper; only ground, the supplies and the converter's own parts stand there.
+  The router keeps to it by itself. PCB-NOISE.
+- **A protection part stands on the way from the connector to the load**, not at the end of a branch: on
+  a supply no more than 1 mm of copper off that way, for every contact of the connector (a USB-C socket
+  has two pairs of VBUS contacts: they join before the TVS or on its pad). On data lines a remark.
+  PCB-PROTECTION.
+- **Every RefDes is on the silk of its side**, readable and clear of pads and of bodies, its own
+  part's too: a fitted part covers it. A RefDes kept only on the assembly layer prints over the pads.
+  PCB-REFDES.
 - **Stitching vias and traces stand wholly inside their pour or wholly outside it; nothing bites the
   pour's edge or a keep-out.** A via of the pour's net keeps its ring 0.05 mm inside the poured copper
   or stands clear of it; a trace of that net does not run along the pour's edge half out of it; no

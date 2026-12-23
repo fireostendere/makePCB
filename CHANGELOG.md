@@ -11,12 +11,18 @@
   current; pins of one net in a row share one bar, fine pins a bar with a finger each.
   `width_mm` beside a net's `amps` asks for more width than the current needs. A supply
   with no way at full width narrows in steps and is widened again wherever there is room.
+- PCB-NOISE: no signal within 2 mm of a converter's switching node on its layer. The router, its plan
+  and the steps after it keep signals off the node by themselves.
+- PCB-PROTECTION: a TVS or ESD part stands on the way from the connector to the load, no more than 1 mm
+  of copper off it; on supplies a failure, on data lines a remark.
+- PCB-DECOUPLING: a TVS between the connector and the supply capacitor is no load passed by.
 - Router: nets are ranked by the parts they join, and a pull-up, an LED line or a plain signal
   makes room for a supply before the supply narrows. A supply keeps one width from pad to pad,
   with a neck only at a pin that takes no wider.
 - `makepcb-spice verify-route` judges each narrow run by its own voltage drop. Runs with wide
   copper between them were added up before and called too hot.
-- New: `makepcb-refdes` places all part names on the top silk at once.
+- New: `makepcb-refdes` places all part names on the top silk at once. No name
+  stands on a body, its own part's too, and PCB-REFDES fails a name whose letters a part covers.
 - New: `makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.epro2` converts a
   DipTrace board and its schematic into one EasyEDA Pro project. The project is read back and
   compared with both sources before it is kept; what cannot be carried over stops it, what is

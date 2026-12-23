@@ -210,7 +210,7 @@ def _board_project(tmp_path: Path, board_source: Path | None = None) -> Path:
 def test_board_stage_passes_a_board_that_passes_every_gate(tmp_path, capsys) -> None:
     assert quality_gate.main([str(_board_project(tmp_path))]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS    PCB-") == 30 and "board gates passed" in out
+    assert out.count("PASS    PCB-") == 32 and "board gates passed" in out
     assert "Pending: gate 1 (Electrical checks)" in out
 
 
@@ -227,7 +227,7 @@ def test_board_stage_reports_every_gate_of_the_reference_board(tmp_path, capsys)
         "PCB-VIAINPAD": "FAIL", "PCB-THERMAL": "PASS", "PCB-STUB": "PASS", "PCB-APPENDIX": "FAIL",
         "PCB-PADENTRY": "FAIL", "PCB-SLIVER": "PASS", "PCB-PIN1": "REMARK", "PCB-POUREDGE": "PASS",
         "PCB-VIAJOINT": "FAIL", "PCB-JOGS": "FAIL", "PCB-REFDES": "FAIL", "PCB-PAIRFANOUT": "PASS",
-        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL",
+        "PCB-SPACING": "FAIL", "PCB-DECOUPLING": "FAIL", "PCB-NOISE": "PASS", "PCB-PROTECTION": "PASS",
         "PCB-3DMODEL": "REMARK",  # its USB socket's .stp is not beside the board
         "PCB-NETLIST": "PASS", "PCB-NATIVE": "FAIL",
     }

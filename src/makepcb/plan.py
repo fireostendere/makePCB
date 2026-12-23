@@ -231,13 +231,19 @@ def plan(board: Board, nets: list[str], box: tuple[float, float, float, float], 
     d1, d2 = (d[here] - hair if m.keep is None else np.minimum(d[here] - hair, m.keep[here] + m.space).astype(np.float32) for d in (m.d1, m.d2))
     shut = np.zeros((len(use), m.ny, m.nx), bool) if m.keep is None else m.keep[here] < base.width / 2 + MARGIN
     grid = np.array([(L * m.ny + min(max(i, 0), m.ny - 1)) * m.nx + min(max(j, 0), m.nx - 1) for L, i, j in cells], np.int32)
+    meek = np.zeros(max(ids) + 1, np.uint8)            # beside a switching node the cells are shut to the signals that have no pad there
+    if m.hush is not None:
+        loud = m.hush[here] < base.via_pad / 2 + m.space + MARGIN
+        shut = shut | loud.astype(np.uint8) * 2
+        for k, net in enumerate(names):
+            meek[ids[k]] = net in m.meek and not loud.reshape(-1)[grid[piece[firsts[k]]:piece[firsts[k + 1]]]].any()
     lanes = None
     if after is not None:
         lanes = []
         for name in names:
             rows = [(at[layer], *m.ij(*after.grid.xy(i, j))) for w in after.ways.get(name, []) for layer, i, j in w.cells if layer in at]
             lanes.append(np.array([(L * m.ny + min(max(i, 0), m.ny - 1)) * m.nx + min(max(j, 0), m.nx - 1) for L, i, j in rows], np.int32))
-    got = native.plan(d1, d2, m.n1[here], shut, only, tight, vshut, moves(m, base)[here], base.turn_cost / res, base.via_cost / res,
+    got = native.plan(d1, d2, m.n1[here], shut, meek, only, tight, vshut, moves(m, base)[here], base.turn_cost / res, base.via_cost / res,
                       m.space + MARGIN - slack, base.width / 2, res, ids, vias, firsts, piece, grid, take, half, necks, reach, [names.index(mates[n]) if mates.get(n) in names else -1 for n in names], [n in alias for n in names],
                       [sizes.index((policies.get(alias.get(n, n), base).via_pad, policies.get(alias.get(n, n), base).via_drill)) for n in names], base.width + m.space + 2 * MARGIN, lanes, LANE_MM,
                       rounds, seconds, **prices)

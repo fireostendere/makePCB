@@ -3770,7 +3770,7 @@ def _reaches(copper: list[Pad | Segment], start: Pad, goal: Pad, avoid: Pad | No
 
 def _fed_through(board: Board, copper: list[Pad | Segment], cap: Pad, pin: Pad) -> bool:
     """Does every path of the net's copper from the pin to another part's pad (not the pin's own part's, not a
-    capacitor's) pass the capacitor's pad? Two traces that meet inside that pad meet through it. True when the pin
+    capacitor's or a protection part's) pass the capacitor's pad? Two traces that meet inside that pad meet through it. True when the pin
     reaches no such pad at all. Reviewer, 2026-12-18: "а чо он не кладет конденсаторы прям на дорожки?"."""
     def layers(item: Pad | Segment) -> set[int] | None:
         return {item.layer} if isinstance(item, Segment) else (None if item.layers is None else set(item.layers))
@@ -3784,7 +3784,8 @@ def _fed_through(board: Board, copper: list[Pad | Segment], cap: Pad, pin: Pad) 
             return False
         return distance(a.shape, b.shape) <= 0.0
 
-    target = lambda q: isinstance(q, Pad) and not q.via and q.owner not in (pin.owner, cap.owner, "copper shape") \
+    guards = {ref for ref, value in board.parts if PROTECTION_PARTS.search(value)}      # a TVS stands before the capacitor (PCB-PROTECTION)
+    target = lambda q: isinstance(q, Pad) and not q.via and q.owner not in (pin.owner, cap.owner, "copper shape", *guards) \
         and not re.fullmatch(r"C\d+", q.owner)  # noqa: E731
     items = [q for q in copper if q is not cap]
     seen, edge = {id(pin)}, [pin]
@@ -3797,6 +3798,232 @@ def _fed_through(board: Board, copper: list[Pad | Segment], cap: Pad, pin: Pad) 
                 seen.add(id(q))
                 edge.append(q)
     return True
+
+
+# --------------------------------------------------------------------------- PCB-NOISE, PCB-PROTECTION
+
+
+NOISE_MM = 2.0             # house: another net's trace or via to a converter's switching copper on its layer
+BULK_CAP = re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)?)\s*[uµμ]", re.I)       # a capacitor of microfarads: what it joins to ground is a rail
+RAIL_UF = 0.47
+PROTECTION_STUB_MM = 1.0   # house: copper between a protection part's pad and the way the current takes past it
+PROTECTION_REACH_MM = 20.0  # house: farther along the copper from every connector a protection part guards a rail, not a connector
+
+
+def _supply_name(net: str) -> bool:
+    return bool(SUPPLY_NAME.match(net.rsplit("/", 1)[-1]))
+
+
+@dataclass
+class Switching:
+    """The switching nodes of the board's converters, and whose traces keep off them."""
+    nets: dict[str, set[str]]                              # switched net -> the converters on it
+    copper: list[tuple[int | None, Shape]]                 # their pads (None: every layer), traces and poured copper
+    room: dict[str, float]                                 # net that keeps off -> how far, mm
+
+    @property
+    def meek(self) -> set[str]:
+        """The nets the router keeps NOISE_MM off. shortcut: one with a pad nearer than that is not held, the gate judges it; hold it as
+        far as its pad when boards show traces that come nearer."""
+        return {n for n, far in self.room.items() if far >= NOISE_MM}
+
+
+def switching(board: Board, supplies: Iterable[str] = ()) -> Switching:
+    """A switching node joins an inductor (RefDes L, two nets) and an IC or a transistor; the inductor's other end is a rail: a supply by
+    name or by the rules file, or a net with a capacitor of 0.47 uF or more to ground. A net with a capacitor
+    straight to ground (a filter, an RF match) is none. Its copper swings by the whole input voltage in nanoseconds: every net keeps NOISE_MM off it, but ground, the rails, and
+    the converter's own nets (on one of its pins, or behind a two-pin part on the node: a snubber). A net one of whose own pads stands
+    nearer keeps as far as that pad: the rest is the placement's."""
+    named = set(supplies)
+    parts: dict[str, list[Pad]] = defaultdict(list)
+    on: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if p.net and p.owner and p.part:
+            parts[p.owner].append(p)
+            on[p.net].append(p)
+    values = dict(board.parts)
+    bulk: set[str] = set()
+    held: set[str] = set()                             # a capacitor straight to ground: a filter's or a supply's end, never the switched one
+    for ref, ps in parts.items():
+        nets = {p.net for p in ps}
+        if not re.match(r"C\d", ref) or len(nets) != 2 or not any(is_ground(n) for n in nets):
+            continue
+        held |= nets
+        found = BULK_CAP.search(values.get(ref, ""))
+        if found and float(found[1].replace(",", ".")) >= RAIL_UF:
+            bulk |= nets
+    rail = lambda n: is_ground(n) or n in bulk or n in named or _supply_name(n)  # noqa: E731
+    nodes: dict[str, set[str]] = {}
+    for ref, ps in parts.items():
+        ends = {p.net for p in ps}
+        if not re.match(r"L\d", ref) or len(ends) != 2:
+            continue
+        for net in ends:
+            other = next(n for n in ends if n != net)
+            by = {p.owner for p in on[net] if len(parts[p.owner]) >= 3 and re.match(r"(U|IC|Q|T|VR|PS)\d", p.owner)}
+            if net not in held and not is_ground(net) and not _supply_name(net) and rail(other) and not is_ground(other) and by:
+                nodes.setdefault(net, set()).update(by)
+    if not nodes:
+        return Switching({}, [], {})
+    own = {p.net for by in nodes.values() for ref in by for p in parts[ref]}
+    own |= {p.net for n in nodes for q in on[n] if len(parts[q.owner]) == 2 for p in parts[q.owner]}
+    copper: list[tuple[int | None, Shape]] = [(k, p.shape) for n in nodes for p in on[n] for k in ([None] if p.layers is None else sorted(p.layers))]
+    copper += [(s.layer, s.shape) for s in board.segments if s.net in nodes]
+    for n in nodes.keys() - {s.net for s in board.segments}:           # not laid yet: the straight way between its pads
+        copper += [(k, Shape((p.at, q.at))) for i, p in enumerate(on[n]) for q in on[n][i + 1:] for k in sorted((p.layers or set()) & (q.layers or set()))]
+    for pour in board.pours:
+        if pour.net in nodes:
+            rings = [ring for ring, _ in pour.fill.outlines if ring[0] == ring[-1]] if pour.fill is not None else [pour.outline]
+            copper += [(pour.layer, Shape(tuple(ring), filled=True)) for ring in rings if len(ring) > 2]
+    room = {}
+    for net, ps in on.items():
+        if net not in own and net not in nodes and not rail(net):
+            near = min((distance(p.shape, c) for p in ps for k, c in copper if (k is None or p.on(k)) and box_gap(p.shape.box, c.box) < NOISE_MM), default=math.inf)
+            room[net] = min(NOISE_MM, near)
+    return Switching(nodes, copper, room)
+
+
+def noise(board: Board, rules: Path | None = None) -> GateResult:
+    """No signal beside a converter's switching node: see `switching`. A reviewer, 2026-12-23, on the enable of a USB switch laid between
+    the pads of a buck converter's inductor, 0.2 mm off the switching one: "вот это - очень шумящий домен, а там сигнальная дорожка идет;
+    его лучше окружить только питанием". The same layer only: an inner plane shields the others."""
+    gate = GateResult("PCB-NOISE", "no signal beside a converter's switching node", limits={"distance_mm": NOISE_MM})
+    data = _rules_data(rules)
+    node = switching(board, [n for n in {p.net for p in board.pads if p.net} if any(fnmatch.fnmatchcase(n, w) for w in data.get("nets") or {})])
+    grid = Grid(2.0)
+    for _k, shape in node.copper:
+        grid.add(shape.box)
+    worst: dict[tuple[str, int], tuple[float, Point, str]] = {}
+    items = [(s.net, s.layer, s.shape, s.label) for s in board.segments]
+    items += [(p.net, k, p.shape, "via") for p in board.pads if p.via and p.drilled for k in (board.layers if p.layers is None else sorted(p.layers))]
+    for net, layer, shape, label in items if node.copper else ():
+        for j in grid.near(shape.box, node.room[net]) if net in node.room else ():
+            k, copper = node.copper[j]
+            gap = distance(shape, copper) if k is None or k == layer else math.inf
+            if gap < node.room[net] - CLEARANCE_ROUNDING_MM and gap < worst.get((net, layer), (math.inf,))[0]:
+                worst[net, layer] = gap, nearest_point(shape, copper), label
+    for (net, layer), (gap, at, label) in worst.items():
+        gate.add(Finding(board.layer_name(layer), (net, *sorted(node.nets)), f"{label} runs {gap:.2f} mm off the switching node "
+                         f"{', '.join(sorted(node.nets))}: lead it round, or below a ground plane; only ground and the supplies stand there",
+                         at, gap, node.room[net]))
+    gate.numbers.update(switching_nets=len(node.nets), nets_judged=len(node.room))
+    return gate.close()
+
+
+def protection(board: Board, rules: Path | None = None) -> GateResult:
+    """A protection part (PROTECTION_PARTS by its value) stands on the way from the connector to what it protects: on every contact's
+    shortest copper to the nearest part of three pads or more, its pad no more than PROTECTION_STUB_MM of copper off that way. A surge takes
+    the way past a stub: its inductance adds to the clamp's voltage. A part guards the connector nearest to it by copper, within
+    PROTECTION_REACH_MM (farther off it is not judged); of several on one
+    line the nearest to each contact's way counts. On a supply a finding fails; on other lines it is a remark (owner,
+    2026-12-20: on a prototype the ESD parts are not worth the trouble). A net with a pour is not judged: a plane has no way of its own."""
+    gate = GateResult("PCB-PROTECTION", "protection parts stand on the way from the connector, not on a stub",
+                      limits={"stub_mm": PROTECTION_STUB_MM})
+    named = list((_rules_data(rules).get("nets") or {}).keys())
+    parts: dict[str, list[Pad]] = defaultdict(list)
+    on: dict[str, list[Pad]] = defaultdict(list)
+    for p in board.pads:
+        if p.net and p.owner and p.part:
+            parts[p.owner].append(p)
+            on[p.net].append(p)
+    guards = {ref for ref, value in board.parts if PROTECTION_PARTS.search(value)}
+    lines = {ref: {p.net for p in parts[ref] if not is_ground(p.net)} for ref in guards}
+    is_supply = lambda n: _supply_name(n) or any(fnmatch.fnmatchcase(n, w) for w in named)  # noqa: E731
+    plug = lambda p: bool(re.match(r"(J|P|CN|CON|X|USB)\d", p.owner))  # noqa: E731
+    poured = {pour.net for pour in board.pours}
+    judged = 0
+    blocks = False
+    for net in sorted(set().union(*lines.values()) - poured):
+        supply = is_supply(net)
+        # an array's supply pin is its reference, not a line it protects
+        diodes = [p for p in on[net] if p.owner in guards and (not supply or lines[p.owner] == {net})]
+        loads = [p for p in on[net] if len(parts[p.owner]) >= 3 and p.owner not in guards and not plug(p)]
+        if not diodes or not loads or not any(plug(p) for p in on[net]):
+            continue
+        graph = _copper_graph(board, net, on[net])
+        far = {id(d): _lengths(graph, id(d))[0] for d in diodes}
+        mine: dict[str, list[Pad]] = defaultdict(list)          # connector -> the diodes that guard it: it is the nearest by copper
+        for d in diodes:
+            contact = min((p for p in on[net] if plug(p)), key=lambda p: far[id(d)].get(id(p), math.inf))
+            if far[id(d)].get(id(contact), math.inf) <= PROTECTION_REACH_MM:
+                mine[contact.owner].append(d)
+        for owner, own in mine.items():
+            judged += len(own)
+            worst: tuple[float, Pad, Pad, Pad] | None = None
+            for c in (p for p in on[net] if p.owner == owner):
+                reach, back = _lengths(graph, id(c))
+                load = min(loads, key=lambda p: reach.get(id(p), math.inf))
+                if id(load) not in reach:
+                    continue
+                way: list[Any] = [id(load)]
+                while way[-1] in back:
+                    way.append(back[way[-1]])
+                off, d = min(((min(far[id(d)].get(q, math.inf) for q in way), d) for d in own), key=lambda found: found[0])
+                if off < math.inf and (worst is None or off > worst[0]):
+                    worst = off, d, c, load
+            if worst is not None and worst[0] > PROTECTION_STUB_MM:
+                off, d, c, load = worst
+                blocks |= supply
+                gate.add(Finding(board.layer_name(next(iter(d.layers))) if d.layers else "board", (d.owner, net, c.label),
+                                 f"{off:.2f} mm of copper off the way {c.label} -> {load.label}: lead the line from the connector into "
+                                 f"{d.label} and on from there" + ("" if supply else " (a remark)"), d.at, off, PROTECTION_STUB_MM))
+    gate.blocks = blocks
+    gate.numbers.update(pads_judged=judged)
+    return gate.close()
+
+
+def _copper_graph(board: Board, net: str, pads: list[Pad]) -> dict[Any, list[tuple[Any, float]]]:
+    """The net's copper as a graph: a node for every place (rounded, by layer) where traces end or meet, one for each pad and via; an edge is
+    as long as the trace between, and nothing inside a pad."""
+    node = lambda p, k: (round(p[0], 2), round(p[1], 2), k)  # noqa: E731
+    graph: dict[Any, list[tuple[Any, float]]] = defaultdict(list)
+
+    def link(a: Any, b: Any, length: float) -> None:
+        graph[a].append((b, length))
+        graph[b].append((a, length))
+
+    places: dict[int, set[Point]] = defaultdict(set)
+    traces = [s for s in board.segments if s.net == net]
+    vias = [p for p in board.pads if p.via and p.drilled and p.net == net]
+    layers = sorted({s.layer for s in traces})
+    for s in traces:
+        places[s.layer] |= {s.a, s.b}
+    for p in (*vias, *pads):
+        for k in layers:
+            if p.on(k):
+                places[k].add(p.at)
+    for s in traces:
+        long = s.length
+        stops = []
+        for q in places[s.layer]:
+            t = 0.0 if long < 1e-9 else max(0.0, min(1.0, ((q[0] - s.a[0]) * (s.b[0] - s.a[0]) + (q[1] - s.a[1]) * (s.b[1] - s.a[1])) / long ** 2))
+            if math.dist(q, (s.a[0] + t * (s.b[0] - s.a[0]), s.a[1] + t * (s.b[1] - s.a[1]))) <= s.width / 2:
+                stops.append((t, q))
+        stops.sort()
+        for (t, p), (u, q) in zip(stops, stops[1:]):
+            link(node(p, s.layer), node(q, s.layer), (u - t) * long)
+    for p in (*vias, *pads):
+        for k in layers:
+            if p.on(k):
+                for q in places[k]:
+                    if distance(Shape((q,)), p.shape) <= 1e-6:
+                        link(id(p), node(q, k), 0.0)
+    return graph
+
+
+def _lengths(graph: dict[Any, list[tuple[Any, float]]], start: Any) -> tuple[dict[Any, float], dict[Any, Any]]:
+    """Copper length from the start to every node it reaches, and the node before each on the shortest way."""
+    far, back, heap, count = {start: 0.0}, {}, [(0.0, 0, start)], 0
+    while heap:
+        run, _, at = heapq.heappop(heap)
+        if run > far[at]:
+            continue
+        for other, length in graph.get(at, ()):
+            if run + length < far.get(other, math.inf) - 1e-9:
+                far[other], back[other] = run + length, at
+                count += 1
+                heapq.heappush(heap, (run + length, count, other))
+    return far, back
 
 
 COURTYARD_MM = 0.25      # IPC-7351's courtyard excess round a land pattern, nominal density (as placement.COURTYARD)
@@ -3832,6 +4059,12 @@ def body_strokes(board: Board) -> dict[str, list[Shape]]:
         if side.endswith(" Assy"):
             strokes[label.split(" ")[0]].append(shape)
     return strokes
+
+
+def body_areas(board: Board) -> dict[str, list[Shape]]:
+    """RefDes -> the outlines of its body; a closed one is the body's area, so what is drawn inside it overlaps it."""
+    return {ref: [Shape(s.points, s.radius, filled=True) if len(s.points) > 3 and s.points[0] == s.points[-1] else s
+                  for s in strokes] for ref, strokes in body_strokes(board).items()}
 
 
 def bodies(board: Board) -> dict[str, tuple[str, tuple[float, float, float, float]]]:
@@ -3951,9 +4184,7 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
                                  f"a pad keeps {BODY_GAP_MM:g} mm off another part's body: move it away", pad.at,
                                  gap, BODY_GAP_MM))
     reported = {frozenset(f.objects) for f in gate.findings}
-    # A closed outline is the body's area, so a body drawn inside another's outline overlaps it
-    areas = {ref: [Shape(s.points, s.radius, filled=True) if len(s.points) > 3 and s.points[0] == s.points[-1] else s
-                   for s in strokes] for ref, strokes in outlines.items() if ref in known}
+    areas = {ref: shapes for ref, shapes in body_areas(board).items() if ref in known}
     boxes = bodies(board)
     spec = data.get("fab", JLCPCB_LIMITS)
     table = (spec.get("part_spacing_mm") or []) if isinstance(spec, dict) else []
@@ -4004,18 +4235,37 @@ def spacing(board: Board, rules: Path | None = None) -> GateResult:
     return gate.close()
 
 
+NAME_MARGIN_MM = 0.06       # a text's box stands this far round its letters (text.py)
+
+
+def _letters(box: Shape) -> Shape:
+    """The letters of a one-line text, without the empty margin of its box."""
+    if len(box.points) != 4:
+        return box
+    (ax, ay), (bx, by), _c, (dx, dy) = box.points
+    w, h = math.dist((ax, ay), (bx, by)), math.dist((ax, ay), (dx, dy))
+    if min(w, h) <= 2 * NAME_MARGIN_MM:
+        return box
+    ux, uy, vx, vy = (bx - ax) / w, (by - ay) / w, (dx - ax) / h, (dy - ay) / h
+    m = NAME_MARGIN_MM
+    return Shape(tuple((ax + ux * p + vx * q, ay + uy * p + vy * q) for p, q in ((m, m), (w - m, m), (w - m, h - m), (m, h - m))), filled=True)
+
+
 def refdes(board: Board) -> GateResult:
     """Every part with pads shows its RefDes on the silk of its side (not only on the assembly
     layer, whose text prints over the pads in a review PDF), placed in the file, readable (as
     PCB-SILK: high enough, not upside down, not mirrored on the top side) and clear of every pad
-    and hole, on the board."""
+    and hole, on the board, and its letters on no part's body, its own too: a fitted part covers
+    them (the owner's word on run-m42k, 2026-12-23). A body is the part's assembly drawing: a part
+    without one covers nothing here."""
     gate = GateResult("PCB-REFDES", "every part's RefDes is on the silk of its side, readable and "
-                      "clear of pads", limits={"min_height_mm": SILK_MIN_HEIGHT_MM})
+                      "clear of pads and bodies", limits={"min_height_mm": SILK_MIN_HEIGHT_MM})
     margin = board.silk_clearance or 0.0
     pads_of: dict[str, list[Pad]] = defaultdict(list)
     for pad in board.pads:
         if pad.part:
             pads_of[pad.owner].append(pad)
+    sides, areas = bodies(board), body_areas(board)
     shown = 0
     for ref, (_footprint, bottom) in sorted(board.footprints.items()):
         if not pads_of.get(ref):
@@ -4049,6 +4299,11 @@ def refdes(board: Board) -> GateResult:
                         if distance(text.shape, Shape((at,), size / 2.0)) <= margin})
         if hit:
             faults.append("on " + ", ".join(hit[:3]) + (" ..." if len(hit) > 3 else ""))
+        ink = _letters(text.shape)
+        under = [r for r, (face, box) in sorted(sides.items()) if r in board.footprints and side.startswith(face)
+                 and box_gap(ink.box, box) <= 0.0 and any(distance(ink, a) <= 0.0 for a in areas[r])]
+        if under:
+            faults.append("under " + ", ".join("its own body" if r == ref else f"{r}'s body" for r in under[:3]))
         if len(board.outline) > 2 and not _on_board(text.shape, board.outline):
             faults.append("not inside the board outline")
         if faults:
@@ -4333,5 +4588,5 @@ def run_board_gates(
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
             jogs(layout), refdes(board), pair_fanout(layout), spacing(board, rules), decoupling(board, rules),
-            *model_files(saved), *ir_drop(board, rules),
+            noise(board, rules), protection(board, rules), *model_files(saved), *ir_drop(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

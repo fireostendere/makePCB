@@ -36,7 +36,8 @@ from typing import Any
 import numpy as np
 
 from . import native
-from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, JLCPCB_LIMITS, NECK_MM, neck_rise_c, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data
+from .board_gates import (DEFAULT_SUPPLY_WIDTH_MM, JLCPCB_LIMITS, NECK_MM, NOISE_MM, neck_rise_c, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data,
+                          switching)
 from .board_gates import narrow_side as _narrow_side
 from .board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
@@ -443,6 +444,13 @@ class Map:
             for L in (everywhere if on is None else [self.li[x] for x in on if x in self.li]):
                 self._field(self.keep[L], area)
 
+        # to a signal a converter's switching copper is so much nearer that the gap it keeps is NOISE_MM (PCB-NOISE)
+        node = switching(board)
+        self.loud, self.meek, self.hush = set(node.nets), node.meek, np.full((n, self.ny, self.nx), np.inf, np.float32) if node.copper else None
+        for on, shape in node.copper:
+            for L in (everywhere if on is None else [self.li[on]] if on in self.li else []):
+                self._noise(shape, L)
+
         self.ink = np.full((self.ny, self.nx), np.inf, np.float32) if (ink := board_ink(board)) else None      # to the board's own silk: no via there
         for shape in ink:
             self._field(self.ink, shape)
@@ -452,6 +460,7 @@ class Map:
         out = copy.copy(self)
         out.d1, out.d2, out.n1, out.holes, out.ids = self.d1.copy(), self.d2.copy(), self.n1.copy(), \
             self.holes.copy(), dict(self.ids)
+        out.hush = None if self.hush is None else self.hush.copy()
         return out
 
     def add_edit(self, edit: dict[str, Any]) -> None:
@@ -469,6 +478,8 @@ class Map:
         for (a, b), layer in zip(zip(pts, pts[1:]), edit["layers"]):
             if layer in self.li:
                 self._add(Shape((a, b) if a != b else (a,), edit["width"] / 2.0), k, self.li[layer])
+                if edit["net"] in self.loud:
+                    self._noise(Shape((a, b) if a != b else (a,), edit["width"] / 2.0), self.li[layer])
 
     def nid(self, net: str | None) -> int:
         if net is None:
@@ -508,6 +519,15 @@ class Map:
             if self.log is not None:
                 self.log.append((view, view.copy()))
             np.minimum(view, self._dist(shape, i0, i1, j0, j1), out=view)
+
+    def _noise(self, shape: Shape, L: int) -> None:
+        """Switching copper on the layer, for the signals."""
+        i0, i1, j0, j1 = self._window(shape.box, NOISE_MM + self.reach)
+        if i0 <= i1 and j0 <= j1:
+            view = self.hush[L, i0:i1 + 1, j0:j1 + 1]
+            if self.log is not None:
+                self.log.append((view, view.copy()))
+            np.minimum(view, np.maximum(self._dist(shape, i0, i1, j0, j1) - NOISE_MM + self.space, 0.0), out=view)
 
     def _add(self, shape: Shape, k: int, L: int) -> None:
         i0, i1, j0, j1 = self._window(shape.box, self.reach)
@@ -591,6 +611,8 @@ class Map:
     def foreign(self, net: str) -> np.ndarray:
         k = self.ids.get(net, -999999)
         d = np.where(self.n1 == k, self.d2, self.d1)
+        if self.hush is not None and net in self.meek:
+            d = np.minimum(d, self.hush)
         # a keepout asks no gap beyond itself: `space` more makes "clear of other copper" mean "wholly outside it"
         return d if self.keep is None else np.minimum(d, self.keep + self.space)
 
@@ -1959,6 +1981,7 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     priority = set(search.priority_nets)
     if search.power_first:
         priority.update(auto or supply_policies(board, nets, rules, base))
+    priority.update(switching(board).nets.keys() & set(nets))         # short and straight: the signals keep off the way it takes
     from .ranks import ranks
     weights = ranks(board, nets, [n for pair in _pairs(board, nets) for n in pair[:2]], auto) if auto else {}
     queue = deque(sorted(dict.fromkeys(nets), key=lambda n: (n not in priority, span(n) if short_first else -span(n))))

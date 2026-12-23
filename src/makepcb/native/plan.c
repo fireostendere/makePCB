@@ -59,7 +59,7 @@ static const int DJ[8] = {1, 1, 0, -1, -1, -1, 0, 1}, DI[8] = {0, 1, 1, 1, 0, -1
 typedef struct {
     int64_t ny, nx, nl, plane, all;
     const double *sizes; int nsizes;             /* half the widths copper comes in: traces, necks, vias */
-    const float *d1, *d2; const int32_t *n1; const uint8_t *shut; const int32_t *only, *tight;
+    const float *d1, *d2; const int32_t *n1; const uint8_t *shut, *meek; const int32_t *only, *tight;
     const double *move; double turn, via, space, res;                /* space: with the margin */
     uint16_t *occ; float *hist; uint32_t *mark, *zone, *tree, *seen, *side, *lane; uint32_t token, zones;
     uint8_t *carry;                              /* for a cell of the tree: the size of the joint it was laid for */
@@ -84,7 +84,7 @@ static const Disc *disc_of(Plan *p, double mm) {
 
 /* half the width the net may have at the cell: `half`, its neck's beside its own pads, or 0: no room */
 static inline double room(const Plan *p, int32_t net, int64_t c, double half, double neck, uint32_t zone) {
-    if (p->shut[c] || (p->only[c % p->plane] >= 0 && p->only[c % p->plane] != net)) return 0;
+    if (p->shut[c] & (p->meek[net] ? 3 : 1) || (p->only[c % p->plane] >= 0 && p->only[c % p->plane] != net)) return 0;
     double fd = p->n1[c] == net ? p->d2[c] : p->d1[c];
     if (fd >= half + p->space && p->tight[c] != net) return half;
     if (p->n1[c] == net && p->d1[c] <= 0) return neck;                 /* on its own copper */
@@ -198,7 +198,7 @@ static int way(Plan *p, int32_t net, int sink, const uint8_t *vshut, const int32
             for (int64_t l = 0; l < p->nl && clear; ++l) {
                 int64_t c = l * p->plane + flat;
                 double fd = p->n1[c] == net ? p->d2[c] : p->d1[c];
-                if (fd < via_half + p->space || (p->only[flat] >= 0 && p->only[flat] != net)) clear = 0;
+                if (fd < via_half + p->space || (p->meek[net] && p->shut[c] & 2) || (p->only[flat] >= 0 && p->only[flat] != net)) clear = 0;
                 else { int n = crowd(p, c, via_, 0); if (n > most) most = n; past += p->hist[c]; }
             }
             if (clear && sink) {
@@ -211,7 +211,7 @@ static int way(Plan *p, int32_t net, int sink, const uint8_t *vshut, const int32
             }
             else if (clear) for (int64_t l = 0; l < p->nl; ++l) {
                 int64_t c = l * p->plane + flat;
-                if (l == L || p->shut[c] || (lane && p->lane[c] != lane)) continue;
+                if (l == L || p->shut[c] & 1 || (lane && p->lane[c] != lane)) continue;
                 float ng = top.g + (float)(p->via + (p->pres * most + past) * 8.0), e;
                 if (p->seen[c] != seen || ng < p->g[c] - 1e-4f) {
                     p->seen[c] = seen; p->g[c] = ng; p->came[c] = (int32_t)s; p->heading[c] = 8; p->narrow[c] = 0;
@@ -251,6 +251,7 @@ static int hits(Plan *p, int net, const List *way, int half, int neck, int via, 
 }
 
 /* Copper comes in `nsizes` sizes, `sizes` half the width of each; neck, via_half and half give a size's number.
+   shut: 1 for a cell no net may take, 2 for one the nets marked in `meek` (by net id) may not: a trace or a via's ring.
    Nets k: pieces first[k] .. first[k+1]-1, the first one the tree; a piece q: cells piece[q] .. piece[q+1]-1 of `cells` (layer * ny * nx +
    i * nx + j), half[q] the size of its joint, which may narrow to neck[q] within neck_mm[q] of those
    cells of the net that take no trace as wide: take[x] is half the widest one for a cell; neck_mm[q] 0: anywhere. vshut: for each kind of
@@ -260,14 +261,14 @@ static int hits(Plan *p, int net, const List *way, int half, int neck, int via, 
    nets are laid again (0: never). Out: ways: per piece its cells (THIN set where it runs at the neck's width), ends at way_end[q]; rooms:
    per net the cells copper of size `kept` would stand in its room at, ends at room_end[k]; state[k]: 0 laid clear of all, 1 still in
    another's room, 2 a piece has no way. Returns the rounds made, -1 when out of memory. */
-int64_t makepcb_plan(int64_t ny, int64_t nx, int64_t nl, const float *d1, const float *d2, const int32_t *n1, const uint8_t *shut,
+int64_t makepcb_plan(int64_t ny, int64_t nx, int64_t nl, const float *d1, const float *d2, const int32_t *n1, const uint8_t *shut, const uint8_t *meek,
                      const int32_t *only, const int32_t *tight, const uint8_t *vshut, const double *move, double turn, double via, double space, const double *sizes, int64_t nsizes, double res,
                      int64_t nets, const int32_t *id, const int32_t *via_half, const int64_t *first,
                      const int64_t *piece, const int32_t *cells, const double *take, const int32_t *half, const int32_t *neck, const double *neck_mm, const int32_t *mate, const int32_t *sink, const int32_t *drill, double pitch, const int64_t *lane_end, const int32_t *lanes, double lane_mm, int64_t rounds, double seconds, double around, double pres, double grow, double most,
                      double remember, int64_t again, int64_t kept, int32_t **ways, int64_t *way_end, int32_t **rooms, int64_t *room_end, int32_t *state,
                      int32_t *trail, int64_t *expanded) {
     const int64_t plane = ny * nx, all = plane * nl;
-    Plan p = {.ny = ny, .nx = nx, .nl = nl, .plane = plane, .d1 = d1, .d2 = d2, .n1 = n1, .shut = shut, .only = only, .tight = tight, .move = move,
+    Plan p = {.ny = ny, .nx = nx, .nl = nl, .plane = plane, .d1 = d1, .d2 = d2, .n1 = n1, .shut = shut, .meek = meek, .only = only, .tight = tight, .move = move,
               .turn = turn, .via = via, .space = space, .res = res, .all = all, .sizes = sizes, .nsizes = (int)nsizes, .pres = pres};
     int64_t done = -1, pieces = first[nets];
     List *path = calloc(pieces, sizeof(List)), *own = calloc(nets * nsizes, sizeof(List)), spots = {0};

@@ -140,7 +140,7 @@ def test_the_editor_database_reads_the_same(tmp_path, epro):
 
 def test_every_board_gate_runs_on_it(epro):
     gates = run_gates(epro)
-    assert len(gates) == 30 and {g.id for g in gates} >= {"PCB-UNROUTED", "PCB-CLEARANCE", "PCB-NETLIST"}
+    assert len(gates) == 32 and {g.id for g in gates} >= {"PCB-UNROUTED", "PCB-CLEARANCE", "PCB-NETLIST"}
     assert all(g.status in ("PASS", "FAIL", "REMARK", "NOT_RUN") for g in gates)
     unrouted = next(g for g in gates if g.id == "PCB-UNROUTED")
     assert unrouted.status == "FAIL" and any("GND" in f.objects for f in unrouted.findings)  # GND is not routed here
@@ -235,7 +235,7 @@ def test_nets_are_worked_out_from_where_pins_and_wires_lie(project):
 
 def test_a_project_is_checked_whole_the_board_against_its_own_sheets(project):
     gates = {g.id: g for g in run_gates(project)}
-    assert len(gates) == 44  # 14 for the sheets, 30 for the board
+    assert len(gates) == 46  # 14 for the sheets, 32 for the board
     netlist = gates["PCB-NETLIST"]
     assert netlist.status == "PASS", [f.message for f in netlist.findings]
     assert netlist.numbers["schematic_nets"] == netlist.numbers["board_nets"] == 2

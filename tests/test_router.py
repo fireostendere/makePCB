@@ -7,7 +7,7 @@ from pathlib import Path
 from makepcb.board_gates import run_board_gates
 from makepcb.board_reader import read_board
 from makepcb.cleanup import apply
-from makepcb.router import Policy, _edit, route
+from makepcb.router import Policy, Search, _edit, route
 from makepcb.synthetic import Pcb
 
 
@@ -331,3 +331,18 @@ def test_a_bend_inside_a_vias_pad_slides_out_so_the_trace_goes_straight_into_the
     assert new is not None and [(round(x, 3), round(y, 3)) for x, y in new] == [via, (8.3, 13.15), (8.3, 13.55)]
     assert _straight_in(space, [via, (8.3, 12.8), (9.0, 12.8)], 0, 0.15, "SIG", 0.235) is None     # no bend in the pad
 
+
+def test_a_signal_is_laid_round_a_converters_switching_node(tmp_path: Path) -> None:
+    """Its straight way passes 1 mm above the inductor's switched pad: the router goes round without being told, with a plan and without."""
+    pcb = Pcb((30.0, 24.0))
+    pcb.comp("U1", "Row3", (10, 10), {1: "+5V", 2: "SW", 3: "GND"}, silk=None)
+    pcb.comp("L1", "Chip", (13, 10), {1: "SW", 2: "+3V3"}, silk=None)
+    pcb.comp("R1", "Chip", (3, 11.2), {1: "A", 2: "EN"}, silk=None)
+    pcb.comp("R2", "Chip", (24, 11.2), {1: "EN", 2: "B"}, silk=None)
+    pcb.trace("SW", [(10, 10), (12, 10, 0, 0.5)])
+    board = read_board(pcb.write(tmp_path))
+    pol = Policy(width=0.2, via_pad=0.6, via_drill=0.3)
+    for search in (Search(), Search(plan_seconds=5, relay=1)):
+        routes, left = route(board, ["EN"], (0.5, 0.5, 29.5, 23.5), policy=pol, search=search)
+        after = _gates(apply(board, [_edit(r, pol) for r in routes]))
+        assert left == [] and after["PCB-NOISE"][0] == "PASS"
