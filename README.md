@@ -250,6 +250,25 @@ KiCad's is copper, a short track is laid over KiCad's copper and the pour is mad
 that stay open even so. Its DRC knows neither KiCad's allowance for a part's own pads at a board edge drawn in that part,
 nor pads joined inside a part.
 
+The other way, an EasyEDA Pro project of any of its formats becomes a KiCad 10 project: sheets, board, a library of its
+symbols and one of its footprints, and the rules:
+
+```sh
+makepcb-easyeda-kicad project.eprj2 --out new-folder
+makepcb-easyeda-kicad "project.eprj#Board 2" --out new-folder
+```
+
+It needs KiCad and not EasyEDA: makePCB reads the project and writes KiCad's files itself. KiCad then gives the netlist of
+the sheets, fills the zones, saves the board and checks it, and the folder is kept only if KiCad joins the same pins under
+the same names and the pads, tracks, vias, copper shapes, pours, keep-outs, holes, cut-outs and outline read back are the
+source's, before KiCad saved the board and after. Drawing (silk, symbols' figures, texts) is carried over and not compared.
+Names that EasyEDA keeps at a wire without showing them become labels. A clearance that differs by the kind of copper, a net
+class's own ones and the widest track go into the `.kicad_dru`. The project's folder is only read.
+
+The report lists KiCad's findings in `kicad_check`, nets that stay open in `OPEN_ONLY_HERE` or, when the source has them open
+too, in `open_in_the_source_too`, copper of two nets that touches in the source in `SHORTED_IN_THE_SOURCE`, and what KiCad has
+no place for in `not_carried`: 3D models, pictures in colour, stiffeners, bends and the shell of a device.
+
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
 of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens
 it, and a proposal is added there as one more save. Nets of the

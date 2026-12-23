@@ -1159,7 +1159,7 @@ def _number(raw: str | None, default: float) -> float:
 
 # ---- the comparison
 
-def _off(source: list[Any], found: list[Any], what: str) -> list[str]:
+def _off(source: list[Any], found: list[Any], what: str, tolerance: float = TOLERANCE) -> list[str]:
     """Objects of `source` with no counterpart in `found` within the rounding, and those left over. An object is
     (key, numbers); counterparts have one key."""
     left: dict[Any, list[tuple[float, ...]]] = defaultdict(list)
@@ -1168,7 +1168,7 @@ def _off(source: list[Any], found: list[Any], what: str) -> list[str]:
     missing = []
     for key, numbers in source:
         near = min(left[key], key=lambda o: max((abs(a - b) for a, b in zip(numbers, o)), default=0), default=None)
-        if near is None or max((abs(a - b) for a, b in zip(numbers, near)), default=0) > TOLERANCE:
+        if near is None or max((abs(a - b) for a, b in zip(numbers, near)), default=0) > tolerance:
             missing.append((key, tuple(round(n, 4) for n in numbers)))
         else:
             left[key].remove(near)

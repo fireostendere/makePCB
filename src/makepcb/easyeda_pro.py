@@ -32,6 +32,7 @@ ARC_STEP = math.radians(15)  # an arc is laid as chords no longer than this turn
 TOP, BOTTOM, OUTLINE, MULTI = 1, 2, 11, 12
 SIDE_LAYERS = {3: "Top Silk", 4: "Bottom Silk", 9: "Top Assy", 10: "Bottom Assy"}
 FLIP = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5, 7: 8, 8: 7, 9: 10, 10: 9}
+ORIGINS = [f"{x}_{y}" for x in ("LEFT", "CENTER", "RIGHT") for y in ("TOP", "MIDDLE", "BOTTOM")]  # of a text, from 1
 
 Rows = list[list[Any]]
 Records = dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]]  # (type, id) -> the record's head, its fields
@@ -115,6 +116,16 @@ def load(path: Path) -> Project:
                     for uuid, pcb in (tree.get("pcbs") or {}).items():
                         if uuid in project.boards and pcb.get("board") in of:
                             project.pairs[uuid] = of[pcb["board"]]
+            columns = lambda table: {row[1] for row in db.execute(f"pragma table_info({table})")}  # noqa: E731
+            if "schematic_uuid" in columns("documents") and "boards" in columns("projects"):  # editors 1 to 3 say it so
+                for uuid, schematic in db.execute("select uuid, schematic_uuid from documents where docType = 1"):
+                    if uuid in project.sheets and schematic:
+                        project.sheets[f"{schematic}/{uuid}"] = project.sheets.pop(uuid)
+                        project.names[f"{schematic}/{uuid}"] = project.names.get(uuid, "")
+                for (text,) in db.execute("select boards from projects"):
+                    for pair in json.loads(text or "[]"):
+                        if pair.get("pcb") in project.boards and pair.get("sch"):
+                            project.pairs[pair["pcb"]] = pair["sch"]
         finally:
             db.close()
         return project
@@ -157,7 +168,7 @@ def _stream(project: Project, text: str) -> None:
     """Editor 3's and 4's records, `{"type", "id"}||{fields}|` a line, turned into the rows the older forms hold, so
     that one reader serves all. A stream is a log: a document may open many times, a later record of one type and id
     takes the place of the earlier, and one without fields removes it. A sheet and a symbol have Y down there and are
-    turned over to match."""
+    turned over to match; what is turned counts its angle counter-clockwise, as it is seen, in both forms."""
     log: dict[tuple[str, str], tuple[dict[str, Any], Records]] = {}
     current: tuple[str, str] | None = None
     for line in text.split("\n"):  # not splitlines: a text may hold U+2028
@@ -203,27 +214,49 @@ def _stream(project: Project, text: str) -> None:
                 t, i = r.get("type"), r.get("id")
                 key = json.loads(i) if isinstance(i, str) and i.startswith("[") else None
                 if t == "CANVAS":
-                    rows.append(["CANVAS", f.get("originX"), f.get("originY")])
+                    rows.append(["CANVAS", f.get("originX"), f.get("originY"), f.get("unit")])
                 elif t == "LAYER" and key:
                     rows.append(["LAYER", key[1], f.get("layerType"), f.get("layerName"), 3 if f.get("use") else 0])
+                elif t == "LAYER_PHYS" and key:
+                    rows.append(["LAYER_PHYS", key[1], f.get("material"), f.get("thickness"), f.get("permittivity"), f.get("lossTangent")])
                 elif t == "COMPONENT":
                     rows.append(["COMPONENT", i, 0, f.get("layerId"), f.get("x"), f.get("y"), f.get("angle"), f.get("attrs") or {}, 0])
                 elif t == "ATTR":
                     rows.append(["ATTR", i, 0, f.get("parentId") or "", f.get("layerId"), f.get("x"), f.get("y"), f.get("key"),
                                  f.get("value"), f.get("keyVisible"), f.get("valueVisible"), f.get("fontFamily"),
-                                 f.get("fontSize"), f.get("strokeWidth"), 0, 0, 0, f.get("angle")])
+                                 f.get("fontSize"), f.get("strokeWidth"), f.get("bold"), f.get("italic"), _origin(f), f.get("angle"),
+                                 f.get("reverse"), f.get("expansion"), f.get("mirror")])
+                elif t == "STRING":
+                    rows.append(["STRING", i, 0, f.get("layerId"), f.get("x"), f.get("y"), f.get("text"), f.get("fontFamily"),
+                                 f.get("fontSize"), f.get("strokeWidth"), f.get("bold"), f.get("italic"), _origin(f), f.get("angle"),
+                                 f.get("reverse"), f.get("expansion"), f.get("mirror")])
+                elif t == "IMAGE":
+                    rows.append(["IMAGE", i, 0, f.get("layerId"), f.get("startX"), f.get("startY"), f.get("width"), f.get("height"),
+                                 f.get("angle"), f.get("mirror"), f.get("path")])
+                elif t == "OBJ":
+                    rows.append(["OBJ", i, 0, f.get("layerId"), f.get("fileName")])
+                elif t == "DIMENSION":
+                    rows.append(["DIMENSION", i, f.get("type"), f.get("layerId"), f.get("unit"), f.get("strokeWidth"),
+                                 f.get("precision"), 1, f.get("coords")])
+                elif t in ("FPC_FILL", "SHELL", "CREASE"):
+                    rows.append([t, i])  # that it is there is all that is read of it
+                elif t == "TEARDROP":
+                    rows.append(["TEARDROP", i, f.get("netName"), f.get("layerId"), f.get("path")])
                 elif t == "PAD":
                     hole, land = f.get("hole"), f.get("defaultPad") or {}
                     shape = ["POLY", land.get("path")] if "path" in land else \
                         [land.get("padType"), land.get("width"), land.get("height"), land.get("radius", 0)]
                     rows.append(["PAD", i, 0, f.get("netName"), f.get("layerId"), f.get("num"), f.get("centerX"), f.get("centerY"),
                                  f.get("padAngle"), [hole.get("holeType"), hole.get("width"), hole.get("height")] if hole else None,
-                                 shape, [], f.get("padOffsetX"), f.get("padOffsetY"), f.get("relativeAngle"), f.get("plated", True)])
+                                 shape, f.get("specialPad") or [], f.get("padOffsetX"), f.get("padOffsetY"), f.get("relativeAngle"),
+                                 f.get("plated", True), 0, f.get("topSolderExpansion"), f.get("bottomSolderExpansion"),
+                                 f.get("topPasteExpansion"), f.get("bottomPasteExpansion")])
                 elif t == "PAD_NET" and key:
                     rows.append(["PAD_NET", key[1], key[2], f.get("padNet")])
                 elif t == "VIA":
                     rows.append(["VIA", i, 0, f.get("netName"), f.get("ruleName") if f.get("viaType") == "BLIND" else "",
-                                 f.get("centerX"), f.get("centerY"), f.get("holeDiameter"), f.get("viaDiameter")])
+                                 f.get("centerX"), f.get("centerY"), f.get("holeDiameter"), f.get("viaDiameter"), 0,
+                                 f.get("topSolderExpansion"), f.get("bottomSolderExpansion")])
                 elif t == "LINE":
                     rows.append(["LINE", i, 0, f.get("netName"), f.get("layerId"), f.get("startX"), f.get("startY"), f.get("endX"),
                                  f.get("endY"), f.get("width"), 0])
@@ -240,11 +273,11 @@ def _stream(project: Project, text: str) -> None:
                                  [5 if x == "TRACK" else x for x in f.get("prohibitType") or []], f.get("path")])
                 elif t == "POUR":
                     rows.append(["POUR", i, 0, f.get("netName"), f.get("layerId"), f.get("width"), f.get("name"), f.get("order"),
-                                 f.get("path")])
+                                 f.get("path"), [(f.get("pourType") or {}).get("pourType")], f.get("keepIsland")])
                 elif t == "POURED" and key:
                     rows.append(["POURED", "", key[1]])
                 elif t == "NET" and key:
-                    rows.append(["NET", key[1], None, None, 1, f.get("differentialName"), f.get("isPositiveNet"), None])
+                    rows.append(["NET", key[1], f.get("netType"), None, 1, f.get("differentialName"), f.get("isPositiveNet"), None])
                 elif t == "RULE" and key:
                     context, default = f.get("ruleContext") or {}, int(f.get("ruleState", "DEFAULT") == "DEFAULT")
                     if key[1] == "SAFE" and context.get("safeSpacing"):
@@ -259,14 +292,20 @@ def _stream(project: Project, text: str) -> None:
         elif kind == "SYMBOL":
             rows.append(["HEAD", {"symbolType": meta.get("docType", PART)}])
             section = None
-            for r, f in sorted(((r, f) for r, f in records if r.get("type") == "PIN"), key=lambda rf: str(rf[1].get("partId"))):
+            old = {"Pin Number": "NUMBER", "Pin Name": "NAME"}
+            for r, f in sorted((rf for rf in records if rf[0].get("type") not in ("META", "CANVAS", "PART", "ATTR")),
+                               key=lambda rf: str(rf[1].get("partId"))):
                 if f.get("partId") != section:
                     section = f.get("partId")
                     rows.append(["PART", section])
-                rows.append(["PIN", r.get("id"), 1, None, f.get("x"), -(f.get("y") or 0), f.get("length"), -(f.get("rotation") or 0)])
-            old = {"Pin Number": "NUMBER", "Pin Name": "NAME"}
-            rows += [["ATTR", r.get("id"), f.get("parentId"), old.get(f.get("key"), f.get("key")), f.get("value")]
-                     for r, f in records if r.get("type") == "ATTR" and f.get("parentId")]
+                if r.get("type") == "PIN":
+                    rows.append(["PIN", r.get("id"), int(f.get("display", True)), None, f.get("x"), -(f.get("y") or 0), f.get("length"),
+                                 f.get("rotation") or 0, None, PIN_SHAPES.get(str(f.get("pinShape")), 0)])
+                else:
+                    rows += _drawing(r, f)
+            for r, f in records:
+                if r.get("type") == "ATTR":
+                    rows += _written(r, {**f, "key": old.get(f.get("key"), f.get("key"))})
             project.symbols[uuid] = rows
         elif kind == "SCH_PAGE":
             # a wire set anew stands after its lines in the log
@@ -277,9 +316,11 @@ def _stream(project: Project, text: str) -> None:
                     rows.append(["COMPONENT", r.get("id"), "" if str(f.get("partId", "")).startswith("pid") else f.get("partId"),
                                  f.get("x"), -(f.get("y") or 0), f.get("rotation"), 1 if f.get("isMirror") else 0])
                 elif t == "ATTR":
-                    rows.append(["ATTR", r.get("id"), f.get("parentId"), f.get("key"), f.get("value")])
+                    rows += _written(r, f)
                 elif t == "LINE" and str(f.get("lineGroup")) in runs:
                     runs[str(f["lineGroup"])].append([f.get("startX"), -(f.get("startY") or 0), f.get("endX"), -(f.get("endY") or 0)])
+                else:
+                    rows += _drawing(r, f)
             rows += [["WIRE", wire, run] for wire, run in runs.items()]
             sheets.append((int(meta.get("zIndex") or 0), str(meta.get("schematic") or ""), uuid, rows))
     for order, schematic, uuid, rows in sorted(sheets, key=lambda s: (s[1], s[0], s[2])):
@@ -290,6 +331,56 @@ def _stream(project: Project, text: str) -> None:
     for board in project.boards:
         if board_of.get(board) in by_pairing:
             project.pairs[board] = by_pairing[board_of[board]]
+
+
+def _origin(f: dict[str, Any]) -> int:
+    return ORIGINS.index(str(f.get("origin"))) + 1 if f.get("origin") in ORIGINS else 3
+
+
+def _down(y: Any) -> Any:
+    return y if y is None else -y
+
+
+def _font(r: dict[str, Any], f: dict[str, Any]) -> list[Any]:
+    across, _, up = str(f.get("align") or "LEFT_BOTTOM").partition("_")
+    return ["FONTSTYLE", f"font {r.get('id')}", f.get("fillColor"), f.get("color"), f.get("fontFamily"), f.get("fontSize"), f.get("italic"),
+            f.get("underline"), f.get("strikeout"), f.get("fontWeight"), ["TOP", "MIDDLE", "BOTTOM"].index(up),
+            ["LEFT", "CENTER", "RIGHT"].index(across)]
+
+
+def _written(r: dict[str, Any], f: dict[str, Any]) -> Rows:
+    """An attribute of a sheet or a symbol and the font it is written in."""
+    return [_font(r, f), ["ATTR", r.get("id"), f.get("parentId"), f.get("key"), f.get("value"), f.get("keyVisible"), f.get("valueVisible"),
+                          f.get("x"), _down(f.get("y")), f.get("rotation"), f"font {r.get('id')}"]]
+
+
+def _drawing(r: dict[str, Any], f: dict[str, Any]) -> Rows:
+    """A figure or a text of a sheet or a symbol, and the style it is drawn in."""
+    t, i, v = r.get("type"), r.get("id"), f.get
+    pen = f"pen {i}"
+    style = ["LINESTYLE", pen, v("strokeColor"), v("strokeStyle"), v("fillColor"), v("strokeWidth"), v("fillStyle")]
+    if t == "TEXT":
+        return [_font(r, f), ["TEXT", i, v("x"), _down(v("y")), v("rotation"), v("value"), f"font {i}"]]
+    if t == "RECT":
+        return [style, ["RECT", i, v("dotX1"), _down(v("dotY1")), v("dotX2"), _down(v("dotY2")), v("radiusX"), v("radiusY"),
+                        v("rotation"), pen]]
+    if t == "POLY":
+        return [style, ["POLY", i, [c for p in v("points") or [] for c in (p["x"], -p["y"])], v("closed"), pen]]
+    if t == "BEZIER":
+        return [style, ["BEZIER", i, [-c if n % 2 else c for n, c in enumerate(v("controls") or [])], pen]]
+    if t == "CIRCLE":
+        return [style, ["CIRCLE", i, v("centerX"), _down(v("centerY")), v("radius"), pen]]
+    if t == "ELLIPSE":
+        return [style, ["ELLIPSE", i, v("centerX"), _down(v("centerY")), abs(v("radiusX") or 0), abs(v("radiusY") or 0), v("rotation"), pen]]
+    if t == "ARC":
+        return [style, ["ARC", i, v("startX"), _down(v("startY")), v("referX"), _down(v("referY")), v("endX"), _down(v("endY")), pen]]
+    if t == "OBJ":
+        return [["OBJ", i, v("groupId"), v("startX"), _down(v("startY")), v("width"), v("height"), v("rotation"), v("isMirror"), v("content")]]
+    if t == "TABLE":
+        cells = [[f"cell {i}", i, c.get("value"), c.get("rowIndex"), c.get("columnIndex"), c.get("rowSpan"), c.get("colSpan")]
+                 for c in v("tableCell") or []]
+        return [["TABLE", i, v("startX"), _down(v("startY")), v("rowSizes"), v("colSizes")], *(["TABEL_CELL", *c] for c in cells)]
+    return [[t, i]] if t in ("BUS", "BUSENTRY") else []
 
 
 def _path(raw: list[Any]) -> tuple[list[Point], bool]:
@@ -323,6 +414,68 @@ def _path(raw: list[Any]) -> tuple[list[Point], bool]:
     return points, False
 
 
+def paths_of(row: list[Any]) -> list[list[Any]]:
+    """The outlines of a FILL: a list of paths, or in older files one path itself."""
+    raw = row[7] if len(row) > 7 and row[7] else []
+    return raw if raw and isinstance(raw[0], list) else [raw] if raw else []
+
+
+def runs_of(raw: list[Any]) -> list[tuple[Point, Point, float]]:
+    """A drawn path as its straight and circular runs: from, to, the turn in degrees (0 for a straight one)."""
+    if not raw:
+        return []
+    if raw[0] == "CIRCLE":
+        cx, cy, r = raw[1:4]
+        return [((cx + r, cy), (cx - r, cy), 180.0), ((cx - r, cy), (cx + r, cy), 180.0)]
+    if raw[0] == "R":
+        x, y, w, h = raw[1:5]
+        turn, r = math.radians(raw[5] or 0.0 if len(raw) > 5 else 0.0), min(raw[6] or 0.0 if len(raw) > 6 else 0.0, w / 2, h / 2)
+        at = lambda *p: transform(p, at=(x, y), angle=turn)  # noqa: E731
+        sides = [((r, 0.0), (w - r, 0.0)), ((w, -r), (w, r - h)), ((w - r, -h), (r, -h)), ((0.0, r - h), (0.0, -r))]
+        found = [(at(*a), at(*b), 0.0) for a, b in sides]
+        if r > 0:
+            found = [run for i, side in enumerate(found) for run in (side, (side[1], found[(i + 1) % 4][0], -90.0))]
+        return [run for run in found if math.dist(run[0], run[1]) > 1e-9]
+    found, here, mode, i = [], None, "L", 0
+    while i < len(raw):
+        if isinstance(raw[i], str):
+            mode, i = raw[i], i + 1
+        elif here is None:
+            here, i = (raw[0], raw[1]), i + 2
+        elif mode in ("ARC", "CARC"):
+            end = raw[i + 1], raw[i + 2]
+            found.append((here, end, float(raw[i])))
+            here, i = end, i + 3
+        elif mode == "C":  # a cubic curve: two handles and the end
+            handles = here, *((raw[i + k], raw[i + k + 1]) for k in (0, 2, 4))
+            for step in range(1, 9):
+                u = step / 8
+                share = (1 - u) ** 3, 3 * u * (1 - u) ** 2, 3 * u * u * (1 - u), u ** 3
+                end = sum(s * q[0] for s, q in zip(share, handles)), sum(s * q[1] for s, q in zip(share, handles))
+                found.append((here, end, 0.0))
+                here = end
+            i += 6
+        else:
+            end = raw[i], raw[i + 1]
+            found.append((here, end, 0.0))
+            here, i = end, i + 2
+    return [run for run in found if run[0] != run[1]]
+
+
+def tracks_apart(rows: Rows) -> Rows:
+    """Older editors keep some tracks as drawn paths: those as the lines and arcs they are made of."""
+    copper = {row[1] for row in rows if row[0] == "LAYER" and row[2] in ("TOP", "BOTTOM", "SIGNAL")}
+    found: Rows = []
+    for row in rows:
+        if row[0] != "POLY" or row[4] not in copper:
+            found.append(row)
+            continue
+        for i, (a, b, turn) in enumerate(runs_of(row[6])):
+            found.append(["ARC", f"{row[1]}.{i}", *row[2:5], *a, *b, turn, row[5]] if turn else
+                         ["LINE", f"{row[1]}.{i}", *row[2:5], *a, *b, row[5]])
+    return found
+
+
 def _arc(a: Point, b: Point, sweep: float) -> list[Point]:
     """Chords of the circular arc from a to b that turns by `sweep` radians (counter-clockwise positive)."""
     chord = math.dist(a, b)
@@ -343,25 +496,25 @@ def _arc(a: Point, b: Point, sweep: float) -> list[Point]:
 def _rings(paths: list[list[Point]], reach: float = 5.0) -> list[list[Point]]:
     """Closed rings out of drawn pieces: an outline is often many separate lines that only meet at their ends,
     and not exactly (a real board closes with a 2.2 mil gap); `reach` is in mil."""
-    rings, pieces = [], []
-    for path in paths:
-        (rings if len(path) > 3 and math.dist(path[0], path[-1]) <= reach else pieces).append(list(path))
-    while pieces:
-        chain = pieces.pop()
-        grown = True
-        while grown and math.dist(chain[0], chain[-1]) > reach:
-            grown = False
-            for i, other in enumerate(pieces):
-                for fits, flip in ((other[0], False), (other[-1], True)):
-                    if math.dist(chain[-1], fits) <= reach:
-                        chain += (other[::-1] if flip else other)[math.dist(chain[-1], fits) < 1e-6:]
-                        pieces.pop(i)
-                        grown = True
+    rings: list[list[Point]] = []
+    pieces = [list(path) for path in paths]
+    for near in (0.1, reach):  # those that do meet go first: a piece may be shorter than the reach
+        waiting, pieces = pieces, []
+        while waiting:
+            chain, grown = waiting.pop(), True
+            while grown and (len(chain) <= 3 or math.dist(chain[0], chain[-1]) > near):
+                grown = False
+                for i in range(len(waiting) - 1, -1, -1):  # the next one was mostly drawn next
+                    other = waiting[i]
+                    for fits, flip in ((other[0], False), (other[-1], True)):
+                        if math.dist(chain[-1], fits) <= near:
+                            chain += (other[::-1] if flip else other)[math.dist(chain[-1], fits) < 1e-6:]
+                            waiting.pop(i)
+                            grown = True
+                            break
+                    if grown:
                         break
-                if grown:
-                    break
-        if len(chain) > 3 and math.dist(chain[0], chain[-1]) <= reach:
-            rings.append(chain)
+            (rings if len(chain) > 3 and math.dist(chain[0], chain[-1]) <= near else pieces).append(chain)
     return [ring[:-1] if math.dist(ring[0], ring[-1]) < 1e-6 else ring for ring in rings]
 
 
@@ -420,22 +573,37 @@ def _board_key(project: Project, name: str | None) -> str:
     return wanted[0]
 
 
+def board_rows(project: Project, key: str) -> tuple[Rows, dict[str, Rows]]:
+    """A board's own rows, and the footprints changed on it alone by the component that has them. Those are documents of
+    their own: before the board in its file, their HEAD naming "<board id>_<component id>", or under that name in a stream."""
+    own = {name.rpartition("_")[2]: rows for name, rows in project.footprints.items() if name.startswith(f"{key}_")}
+    rows: Rows = []
+    for row in project.boards[key]:
+        if row[0] == "DOCTYPE":
+            rows = []
+        elif row[0] == "HEAD" and isinstance(row[1], dict) and "_" in str(row[1].get("uuid", "")):
+            own[str(row[1]["uuid"]).rpartition("_")[2]] = rows
+        rows.append(row)
+    return tracks_apart(rows), own
+
+
+def flag_name(project: Project, mine: dict[str, Any], symbol: Rows) -> str:
+    """The net a power flag or a port stands for: an attribute that is there and empty is as its symbol or its device
+    says; one without the attributes stands for none."""
+    own = [mine[k] for k in ("Global Net Name", "Name") if k in mine]
+    if not own or any(own):
+        return str(next(filter(None, own), ""))
+    said = next((r[4] for r in symbol if r[0] == "ATTR" and not r[2] and r[3] == "Global Net Name"), "")
+    return str(said or project.devices.get(str(mine.get("Device") or ""), {}).get("Name") or "")
+
+
 def read_board(path: Path, *, name: str | None = None) -> Board:
     """The board of an EasyEDA Pro project; `name` picks one when the project holds several."""
     given = path
     path, name = _named(path, name)
     project = load(path)
     wanted = [_board_key(project, name)]
-    # a board file may open with footprints changed on this board alone, each a document of its own
-    # whose HEAD names the part it belongs to ("<board id>_<component id>"); the board comes last
-    own_footprints: dict[str, Rows] = {}
-    rows: Rows = []
-    for row in project.boards[wanted[0]]:
-        if row[0] == "DOCTYPE":
-            rows = []
-        elif row[0] == "HEAD" and isinstance(row[1], dict) and "_" in str(row[1].get("uuid", "")):
-            own_footprints[str(row[1]["uuid"]).rpartition("_")[2]] = rows
-        rows.append(row)
+    rows, own_footprints = board_rows(project, wanted[0])
     by_kind: dict[str, Rows] = {}
     for row in rows:
         by_kind.setdefault(row[0], []).append(row)
@@ -458,6 +626,7 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
     pad_net = {(row[1], str(row[2])): row[3] or None for row in by_kind.get("PAD_NET", [])}
     bottom_parts = missing = 0
     drawn_in_footprints: list[tuple[str, int, Shape]] = []  # part, copper layer, area
+    cut: list[list[Point]] = []  # cut-outs of the board
 
     def add_pad(row: list[Any], owner: str, number: str, net: str | None, place: Any, turn: float,
                 under: bool) -> None:
@@ -519,13 +688,15 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             if row[0] == "PAD":
                 number = str(row[5])
                 add_pad(row, refdes, number, pad_net.get((cid, number)), place, turn, under)
-            elif row[0] == "FILL" and row[4] == MULTI and len(row) > 7 and row[7] and row[7][0][0] == "CIRCLE":
-                _, hx, hy, r = row[7][0][:4]  # a hole without copper
+            elif row[0] == "FILL" and row[4] == MULTI and paths_of(row) and paths_of(row)[0][0] == "CIRCLE":
+                _, hx, hy, r = paths_of(row)[0][:4]  # a hole without copper
                 at = place((hx, hy))
                 holes.append(((at[0] * MIL, at[1] * MIL), 2 * r * MIL, refdes))
-            elif row[0] == "FILL" and row[4] in (TOP, BOTTOM) and len(row) > 7 and row[7]:
+            elif row[0] == "FILL" and row[4] == MULTI and paths_of(row):
+                cut.append(_mm([place(p) for p in _path(paths_of(row)[0])[0]]))
+            elif row[0] == "FILL" and row[4] in (TOP, BOTTOM) and paths_of(row):
                 drawn_in_footprints.append((refdes, index[FLIP[row[4]] if under else row[4]],
-                                            Shape(_mm([place(p) for p in _path(row[7][0])[0]]), filled=True)))
+                                            Shape(_mm([place(p) for p in _path(paths_of(row)[0])[0]]), filled=True)))
             elif row[0] == "POLY" and row[4] in (TOP, BOTTOM):
                 points, closed = _path(row[6])
                 if len(points) >= 2:
@@ -594,14 +765,14 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             strokes.append((SIDE_LAYERS[row[4]], Shape(_mm(points + points[:1] if closed else points), row[5] * MIL / 2),
                             f"board {SIDE_LAYERS[row[4]]} line #{row[1]}"))
 
-    drawn_copper, cut = 0, []
+    drawn_copper = 0
     for row in by_kind.get("FILL", []):  # id, group, net, layer, line width, ?, [outline, holes...]
-        if row[4] == MULTI and len(row) > 7 and row[7] and row[7][0][0] == "CIRCLE":  # a hole without copper
-            _, hx, hy, r = row[7][0][:4]
+        if row[4] == MULTI and paths_of(row) and paths_of(row)[0][0] == "CIRCLE":  # a hole without copper
+            _, hx, hy, r = paths_of(row)[0][:4]
             holes.append(((hx * MIL, hy * MIL), 2 * r * MIL, "board"))
-        elif row[4] == MULTI and len(row) > 7 and row[7]:  # a cut-out of the board
-            cut.append(_mm(_path(row[7][0])[0]))
-        ring = _path(row[7][0])[0] if row[4] in index and len(row) > 7 and row[7] else []
+        elif row[4] == MULTI and paths_of(row):  # a cut-out of the board
+            cut.append(_mm(_path(paths_of(row)[0])[0]))
+        ring = _path(paths_of(row)[0])[0] if row[4] in index and paths_of(row) else []
         if len(ring) >= 3:
             # shortcut: holes cut in a fill (its further paths) are not kept, read them when a board has one
             shape = Shape(tuple(_mm(ring)), filled=True)
@@ -688,6 +859,7 @@ def _join_traces(segments: list[Segment]) -> None:
 GRID = 0.254  # a sheet's unit, 0.01 inch, in mm
 TOUCH = 1e-3  # sheet units: the points compared are rounded to 0.001, which parts off the grid do not lie on
 PART, POWER, PORT = 2, 18, 19  # symbolType: a component, a power or ground flag, a named net port
+PIN_SHAPES = {"NONE": 0, "CLOCK": 1, "INVERTED": 2, "INVERTED_CLOCK": 3}
 PIN_KINDS = {"IN": "Input", "OUT": "Output", "BI": "Bidirectional", "Passive": "Passive", "Power": "Power"}
 
 
@@ -718,12 +890,15 @@ def _sheets_of(project: Project, name: str | None) -> list[str]:
     # the project database does not say which sheets a board is made from: those most of whose parts are on it
     rows = project.boards[board]
     on_board = {row[8] for row in rows if row[0] == "ATTR" and row[7] == "Designator"}
-    chosen = []
+    chosen: dict[str, list[str]] = {}  # schematic -> its sheets; one is the board's, two may both have a U1
+    shared: Counter[str] = Counter()
     for key, sheet in project.sheets.items():
         named = {row[4] for row in sheet if row[0] == "ATTR" and row[3] == "Designator" and row[4]}
         if named and 2 * len(named & on_board) >= len(named):
-            chosen.append(key)
-    return sorted(chosen, key=lambda k: (len(k), k))
+            schematic = key.rpartition("/")[0]
+            chosen.setdefault(schematic, []).append(key)
+            shared[schematic] += len(named & on_board)
+    return sorted(chosen[max(shared, key=lambda s: shared[s])], key=lambda k: (len(k), k)) if shared else []
 
 
 def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
@@ -757,6 +932,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
         parent[find(a)] = find(b)
 
     drawn: list[tuple[str, Any, tuple[Point, Point]]] = []  # sheet, wire node, one straight run in mm
+    placed: dict[tuple[str, str], str] = {}  # sheet, a part's id in the file -> its id here
     for number, key in enumerate(chosen):
         sheet = str(number)
         rows = project.sheets[key]
@@ -780,7 +956,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
             if kind == PART:
                 keep = str(mine.get("Convert to PCB") or device.get("Convert to PCB") or "").lower() != "no"
                 for_board[keep].add(str(mine.get("Designator") or cid))
-            net_name = str(mine.get("Global Net Name") or mine.get("Name") or "") if kind != PART else ""
+            net_name = flag_name(project, mine, source) if kind != PART else ""
             footprint = str(mine.get("Footprint") or device.get("Footprint") or "")
             part = Part(str(len(parts) + 1), str(mine.get("Designator") or net_name or cid), sheet, kind != PART,
                         str(mine.get("Symbol") or device.get("Symbol") or ""), section, str(mine.get("Value") or device.get("Value") or ""),
@@ -788,6 +964,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
                         (x * GRID, y * GRID), pattern=footprint if kind == PART else "",
                         library_pin_count=sum(len(v) for v in sections.values()))
             parts[part.id] = part
+            placed[sheet, cid] = part.id
             flipped += mirror and bool(rot)
             # a mirrored symbol is turned first and then mirrored left to right: the same as mirroring it and
             # turning it the other way (every pin of a real sheet lands on the net its board names this way)
@@ -872,7 +1049,7 @@ def read_schematic(path: Path, *, name: str | None = None) -> Schematic:
     supply = frozenset(p.pins[0].net for p in parts.values() if p.port and p.pins and p.pins[0].power and p.pins[0].net)
     stats = {"shapes_as_bounding_box": Counter(), "parts_flipped_and_rotated": flipped, "pin_numbers_not_modelled": 0,
              "default_font_pt": 0.0, "parts_without_symbol": no_symbol, "ambiguous_records": [], "unnamed_nets": unnamed,
-             "wire_records": records,
+             "wire_records": records, "part_records": placed,
              "source": "EasyEDA Pro", "not_for_board": sorted(for_board[False] - for_board[True])}
     return Schematic(path, project.sha256, sheets, parts, nets, [], [], [], supply, frozenset(), stats,
                      patterns=patterns, pad_places=pad_places)

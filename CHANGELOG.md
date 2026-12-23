@@ -16,6 +16,13 @@
   pours, keep-outs, holes, outline) is drawn anew from KiCad's file. Projects of KiCad 5 with their `-cache.lib`, projects
   with several top sheets, and boards with doubled designators or different footprints of one name are taken too. With
   `--editor` a pad that only EasyEDA's pour leaves open gets a short track over KiCad's copper.
+- New: `makepcb-easyeda-kicad project.eprj2 --out folder` converts an EasyEDA Pro project (`.eprj2`, `.epro2`, `.eprj`,
+  `.epro`) into a KiCad 10 project: sheets, board, symbol and footprint libraries, net classes and custom rules. KiCad's
+  netlist and the board as KiCad saves it are compared with the source before the folder is kept, and the report holds
+  KiCad's own check of both.
+- EasyEDA Pro: vertical pins of `.epro2`/`.eprj2` symbols point the right way, a board with several schematics in one project
+  is read with its own, a flag without a name of its own takes its symbol's, footprints changed on one board are read in the
+  new formats too, copper drawn as a path is read as tracks, and an outline of pieces shorter than 0.13 mm is read whole.
 - KiCad boards: a custom pad is read as the true outline of its figures, a zone with its holes, a circle written as an arc
   whole, and a round pad by its first size; a hole with a mask opening and no copper is only a hole.
 - `--editor` lists the pours the editor left without copper as `pours_without_copper`.
