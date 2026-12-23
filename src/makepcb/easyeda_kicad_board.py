@@ -369,12 +369,13 @@ class Written:
              key: object, hide: bool = False, knockout: bool = False) -> str:
         across, up = ORIGINS[(int(origin or 5) - 1) % 9].split("_")
         words = [w.lower() for w in (across, up) if w not in ("CENTER", "MIDDLE")] + ["mirror"] * mirrored
+        justify = " ".join(words)
         height = number(size, 45.0) or 45.0
         pen = min(number(stroke, 6.0) or 6.0, height * 0.7 / 4)
         return (f"({head} {quoted(text)} (at {num(at[0])} {num(at[1])} {num(angle % 360)}){'' if head == 'gr_text' else ' (unlocked yes)'} "
                 f'(layer "{layer}"{" knockout" if knockout else ""}){" (hide yes)" if hide else ""} (uuid {quoted(self.uid((key, "text")))}) '
                 f"(effects (font (size {num(height * 0.7 * MIL)} {num(height * 0.6 * MIL)}) (thickness {num(pen * MIL)}))"
-                f"{f' (justify {" ".join(words)})' if words else ''}))")
+                f"{f' (justify {justify})' if words else ''}))")
 
     # ---- pads
 
