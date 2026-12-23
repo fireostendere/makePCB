@@ -1,0 +1,4 @@
+{"board": {"design_settings": {"rules": {"min_copper_edge_clearance": 0.4, "min_hole_to_hole": 0.25, "min_clearance": 0.0}}},
+ "net_settings": {"classes": [{"name": "Default", "clearance": 0.15, "track_width": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
+  {"name": "Supply", "clearance": 0.2, "track_width": 0.5, "via_diameter": 0.6, "via_drill": 0.3, "priority": 0}],
+  "netclass_patterns": [{"netclass": "Supply", "pattern": "GND"}], "meta": {"version": 4}}, "meta": {"filename": "mini.kicad_pro", "version": 1}}

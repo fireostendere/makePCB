@@ -209,7 +209,7 @@ class _Writer:
         self.symbols: dict[Any, tuple[str, list[str]]] = {}
         self.devices: dict[str, str] = {}
         self.unique: dict[str, str] = {}
-        self.channel: dict[str, str] = {}
+        self.sections: dict[str, dict[int, str]] = defaultdict(dict)  # reference -> section -> its place on the sheets
         self.device_of: dict[str, str] = {}
         self.plain_numbers()
         self.check()
@@ -434,7 +434,7 @@ class _Writer:
         outline = _pad_shape(style, Counter())
         land: dict[str, Any]
         if kind == "Rectangle":
-            land = {"padType": "RECT", "width": w, "height": h, "radius": _r(min(w, h) * min(_f(stack, "Corner") / 100, .5))}
+            land = {"padType": "RECT", "width": w, "height": h, "radius": _r(min(_f(stack, "Corner"), 50) * 2)}  # percent
         elif kind in ("Ellipse", "Obround"):
             land = {"padType": "OVAL" if kind == "Obround" and w != h else "ELLIPSE", "width": w, "height": h}
         elif kind == "Polygon" and isinstance(outline, list):
@@ -708,7 +708,7 @@ class _Writer:
             element, at = self.elements[part.id], place(part.at)
             turn = round(_degrees(element) / 90) * 90 % 360
             nth += 1
-            self.channel.setdefault(part.refdes, f"${rank}e{nth}")
+            self.sections[part.refdes][int(part.section)] = f"${rank}e{nth}"  # as the editor numbers them on loading
             ident = component(*ready[part.id], at, turn)
             source = self.symbol_source[part.style][int(part.section)].findall("Pins/Pin")
             for pin, drawn in zip(part.pins, source):
@@ -924,8 +924,6 @@ class _Writer:
         edge = min((_f(p, "BoardClearance", usual[0]) for p in self.board.findall("CopperPours/CopperPour")), default=0.3)
         swell, shrink = (self.settings.findtext(t) for t in ("SolderMaskSwell", "PasteMaskShrink"))
         track: dict[str, Any] = {}
-        widths = [s.width for s in self.b.segments]
-        widths += [2 * p.shape.radius for p in self.b.pads if p.copper and _edges(p.shape)]
         for kind, ident, fields in self.blank:
             fields = json.loads(json.dumps(fields))
             if kind == "LAYER" and fields["layerId"] in inner:
@@ -934,21 +932,12 @@ class _Writer:
                 continue
             elif kind == "RULE":
                 rule, context = json.loads(ident)[1], fields["ruleContext"]
+                fit_rule(rule, context, self.b, safe, usual[0], edge)
                 if rule == "SOLDER" and swell:
                     context.update(padTopExpan=_m(float(swell)), padBotExpan=_m(float(swell)))
                 elif rule == "PASTE" and shrink:
                     context.update(padTopExpan=_m(-float(shrink)), padBotExpan=_m(-float(shrink)))
-                elif rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 the board's edge, 11 and 12 holes
-                    for i, row in enumerate(context["safeSpacing"][0]["content"]):
-                        for j in range(len(row)):
-                            if j <= 6 and i in (*range(7), 8, 11, 12):
-                                row[j] = _m(safe)
-                            elif i == 7 or j == 7 and i in (11, 12):
-                                row[j] = _m(usual[0])
-                            elif j == 7 and i == 8:
-                                row[j] = _m(edge)
                 elif rule == "TRACK":
-                    context["track"]["content"][0].update(stroMin=_m(min(widths, default=.127)))
                     track = fields
                 elif rule == "DIFFER_ENTAIL" and self.b.diff_pairs:
                     nets = {n for a, b, _ in self.b.diff_pairs for n in (a, b)}
@@ -956,12 +945,6 @@ class _Writer:
                     context["stroWidth"]["content"][0].update(
                         stroMin=_m(min((s.width for s in self.b.segments if s.net in nets), default=.127)))
                     context["spacing"]["content"][0].update(spacMin=_m(gap), spacDef=_m(gap))
-                elif rule == "RADIUS":
-                    vias = [p for p in self.b.pads if p.via]
-                    if vias:
-                        (land, hole), _ = Counter((v.shape.radius, v.hole / 2) for v in vias).most_common(1)[0]
-                        context.update(minRadius=_m(min(v.shape.radius for v in vias)), defRadius=_m(land),
-                                       minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole))
                 elif rule == "COPPER":
                     for pads, spoke, width in (("sglPad", usual[3], usual[4]), ("mulPad", usual[1], usual[2])):
                         context[pads]["content"][0].update(connType=JOINTS[spoke], spoWidth=_m(width), spoSpac=_m(usual[0]))
@@ -1036,9 +1019,10 @@ class _Writer:
                 return
             self.lost[f"{refdes} is on the board and not on the sheets"] += 1
             self.device_of[refdes] = self.late_devices[refdes]
+        sections = self.sections.get(refdes, {})
         ident = doc.add("COMPONENT", partitionId="", groupId=0, layerId=2 if under else 1, x=_m(at[0]), y=_m(at[1]), angle=turn,
                         attrs={"Unique ID": self.unique.get(refdes, ""), "Reuse Block": "", "Group ID": "",
-                               "Channel ID": self.channel.get(refdes, "")},
+                               "Channel ID": sections[min(sections)] if sections else ""},
                         locked=False, zIndex=0, footprintPrimitives=True)
         for pad in part.findall("Pads/Pad"):
             number, own = self.pad_ids[key][pad.get("Id") or ""]
@@ -1048,6 +1032,10 @@ class _Writer:
         self.attribute(doc, ident, "Footprint", self.footprints[key][0], under)
         self.attribute(doc, ident, "Designator", refdes, under, mark)
         self.attribute(doc, ident, "Device", self.device_of[refdes], under)
+        if len(sections) > 1:
+            self.attribute(doc, ident, "Multi-Part Group", "", under)
+        if not sections:  # or the editor's DRC and its update from the sheets want it off the board
+            self.attribute(doc, ident, "Convert to PCB", "no", under)
 
     def attribute(self, doc: _Doc, parent: str, key: str, value: str, under: bool, mark: Any = None) -> None:
         layer, at, height, turn = (4 if under else 3), (None, None), 1.143, 0.0
@@ -1116,6 +1104,32 @@ class _Writer:
         return "\n".join(self.lines) + "\n"
 
 
+def fit_rule(rule: str, context: dict[str, Any], b: Board, safe: float, pour: float, edge: float) -> None:
+    """Set EasyEDA's rule for clearances, track widths or vias so that what the board holds passes. In mm: `safe`
+    between copper, `pour` around a pour, `edge` from a pour to the board's edge."""
+    if rule == "SAFE":  # rows: 0-6 copper by kind, 7 a pour, 8 a cut-out, 11 the board's edge, 12 a hole
+        for i, row in enumerate(context["safeSpacing"][0]["content"]):
+            for j in range(len(row)):
+                if j <= 6 and i in (*range(7), 8, 11, 12):
+                    row[j] = _m(safe)
+                elif i == 7 or j == 7 and i == 12:
+                    row[j] = _m(pour)
+                elif j == 7 and i in (8, 11):
+                    row[j] = _m(edge)
+    elif rule == "TRACK":
+        widths = [s.width for s in b.segments] + [2 * p.shape.radius for p in b.pads if p.copper and _edges(p.shape)]
+        row = context["track"]["content"][0]
+        row.update(stroMin=_m(min(widths, default=.127)), stroMax=max(row["stroMax"], _m(max(widths, default=0.0))))
+    elif rule == "RADIUS":
+        vias = [p for p in b.pads if p.via]
+        if vias:
+            (land, hole), _ = Counter((v.shape.radius, v.hole / 2) for v in vias).most_common(1)[0]
+            context.update(minRadius=_m(min(v.shape.radius for v in vias)), defRadius=_m(land),
+                           minInner=_m(min(v.hole / 2 for v in vias)), defInner=_m(hole),
+                           maxRadius=max(context["maxRadius"], _m(max(v.shape.radius for v in vias))),
+                           maxInner=max(context["maxInner"], _m(max(v.hole / 2 for v in vias))))
+
+
 def _capsule(x0: float, y0: float, x1: float, y1: float) -> list[Any]:
     r = min(x1 - x0, y1 - y0) / 2
     if x1 - x0 > y1 - y0:
@@ -1145,7 +1159,7 @@ def _number(raw: str | None, default: float) -> float:
 
 # ---- the comparison
 
-def _off(source: list[Any], found: list[Any], what: str) -> list[str]:
+def _off(source: list[Any], found: list[Any], what: str, tolerance: float = TOLERANCE) -> list[str]:
     """Objects of `source` with no counterpart in `found` within the rounding, and those left over. An object is
     (key, numbers); counterparts have one key."""
     left: dict[Any, list[tuple[float, ...]]] = defaultdict(list)
@@ -1154,7 +1168,7 @@ def _off(source: list[Any], found: list[Any], what: str) -> list[str]:
     missing = []
     for key, numbers in source:
         near = min(left[key], key=lambda o: max((abs(a - b) for a, b in zip(numbers, o)), default=0), default=None)
-        if near is None or max((abs(a - b) for a, b in zip(numbers, near)), default=0) > TOLERANCE:
+        if near is None or max((abs(a - b) for a, b in zip(numbers, near)), default=0) > tolerance:
             missing.append((key, tuple(round(n, 4) for n in numbers)))
         else:
             left[key].remove(near)
@@ -1182,15 +1196,18 @@ def _objects(board: Board) -> dict[str, list[Any]]:
     return {
         "pads": [((p.owner, p.number, p.net or "", _side(p.layers, order)), (*p.at, *p.shape.box, p.hole))
                  for p in board.pads if p.part],
-        "tracks": [((net, order.index(layer)), (*min(a, b), *max(a, b), width)) for net, layer, a, b, width in strokes],
+        # the box and which of its diagonals the track is, whichever end comes first
+        "tracks": [((net, order.index(layer)), (*box_of((a, b)), width, math.copysign(
+            min(abs(b[0] - a[0]), abs(b[1] - a[1])), (b[0] - a[0]) * (b[1] - a[1])))) for net, layer, a, b, width in strokes],
         "arcs": list(arcs.items()),
-        "vias": [((p.net or "",), (*p.at, p.hole, p.shape.radius)) for p in vias.values()],
-        "copper shapes": [((p.net or "", k), p.shape.box) for p in board.pads if p.copper and p.shape.filled
+        "vias": [((p.net or "", None if p.layers is None or len(p.layers) == len(order) else _side(p.layers, order)),
+                  (*p.at, p.hole, p.shape.radius)) for p in vias.values()],
+        "copper shapes": [((p.net or "", k), box_of(p.shape.points)) for p in board.pads if p.copper and p.shape.filled
                           for k in (_side(p.layers, order) or range(len(order)))],
         "pours": [((p.net or "", order.index(p.layer)), box_of(p.outline)) for p in board.pours],
         "keep-outs": [((None if layers is None else k,), area.box) for layers, area in board.keepouts
                       for k in ((0,) if layers is None else _side(layers, order) or ())],
-        "outline": [((), box_of(board.outline))],
+        "outline": [((), box_of(board.outline))] if board.outline else [],
         "holes": [((), (*at, size)) for at, size, owner in board.holes if owner != "via"],
         "differential pairs": [((a.upper(), b.upper()), ()) for a, b, _ in board.diff_pairs],  # the editor capitalises
     }
@@ -1201,7 +1218,7 @@ def _edges(shape: Shape) -> list[tuple[Point, Point]]:
     if shape.radius <= 1e-9:
         return []
     points = shape.points + shape.points[:1] if shape.filled else shape.points
-    return list(pairwise(points)) or [(points[0], points[0])]
+    return [(a, b) for a, b in pairwise(points) if a != b] or [(points[0], points[0])]
 
 
 def _pins(schematic: Schematic) -> dict[tuple[str, str], str | None]:

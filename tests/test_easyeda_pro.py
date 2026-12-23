@@ -400,7 +400,7 @@ def stream(kind, uuid, meta, rows):
                 out.append(({"type": t, "id": json.dumps([t, "TRACK", r[2]])}, {"ruleState": "DEFAULT" if r[3] else "NORMAL", "ruleContext": {"track": {"content": [{"stroMin": r[4][1]}]}}}))
         elif kind == "SYMBOL":
             if t == "PIN":
-                f = {"partId": "S.1", "x": r[4], "y": -r[5], "length": r[6], "rotation": -r[7]}
+                f = {"partId": "S.1", "x": r[4], "y": -r[5], "length": r[6], "rotation": r[7]}
             elif t == "ATTR":
                 f = {"parentId": r[2], "key": {"NUMBER": "Pin Number", "NAME": "Pin Name"}.get(r[3], r[3]), "value": r[4]}
         elif t == "COMPONENT":
