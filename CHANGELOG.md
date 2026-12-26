@@ -25,6 +25,13 @@
   stands on a body, its own part's too, and PCB-REFDES fails a name whose letters a part covers.
 - The converters between KiCad, DipTrace and EasyEDA Pro live in
   [EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv). None of them was in a release of makePCB.
+- EasyEDA Pro: the `.eprj3` folder of editor 4 is read. Holes in copper fills are read: a plane drawn as a fill, as in a board
+  that came from ODB++, was solid copper before and shorted to every via in it. Circles and arcs are read to 0.01 mm
+  (a round board of 50 mm was 0.2 mm too small).
+- `makepcb-easyeda-apply` compares the copy with the proposal by distance. It rounded before, and refused a right copy when
+  a point lay halfway between two hundredths of a millimetre.
+- PCB-FABLIMITS holds the hole of a blind or buried via against copper on the layers it reaches and on no other.
+- The distance to an area with thousands of edges, such as poured copper, is found several times faster and is the same.
 - EasyEDA Pro: vertical pins of `.epro2`/`.eprj2` symbols point the right way, a board with several schematics in one project
   is read with its own, a flag without a name of its own takes its symbol's, footprints changed on one board are read in the
   new formats too, copper drawn as a path is read as tracks, and an outline of pieces shorter than 0.13 mm is read whole.

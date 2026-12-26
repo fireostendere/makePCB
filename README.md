@@ -191,7 +191,7 @@ uv run --frozen --all-extras makepcb-mcp
 | Input | Checks | Requirements |
 |---|---|---|
 | DipTrace schematic or board XML | Existing schematic or board gates, rules and native evidence | Python |
-| EasyEDA Pro project: `.epro` or `.epro2` archive, `.eprj` or `.eprj2` database | The same schematic and board gates, read here: the board is compared with the sheets of the same file. Cleanup, the router and `makepcb-spice` take such a file too | Python |
+| EasyEDA Pro project: `.epro` or `.epro2` archive, `.eprj` or `.eprj2` database, `.eprj3` folder | The same schematic and board gates, read here: the board is compared with the sheets of the same file. Cleanup, the router and `makepcb-spice` take such a file too | Python |
 | KiCad `.kicad_sch` or `.kicad_pcb` | KiCad error-level ERC or DRC on the project | `kicad-cli` on PATH, tested with 9.0.2 |
 | Altium Designer `.PcbDoc`, EasyEDA Standard board JSON, an EasyEDA Pro archive with `--adapter board-import` | Import into a temporary KiCad project and run DRC on converted geometry | KiCad CLI and Python with matching `pcbnew` bindings |
 | Altium binary `.SchDoc`, EasyEDA Standard schematic and multi-sheet JSON | Missing and duplicate references. Altium multi-part sections are distinguished by section number | Python, plus `makepcb[altium]` for `.SchDoc` |
@@ -209,12 +209,24 @@ makepcb --adapter board-import easyeda-pro-project.zip --json
 makepcb board.net --schematic reference.xml --offline --json
 ```
 
-To move a project into EasyEDA Pro from KiCad, DipTrace, Altium, Eagle and other tools, or from EasyEDA Pro to KiCad, use
-[EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv). Its converters started here.
+Projects of Altium, KiCad, Eagle, PADS, ODB++ jobs and other sources come here through
+[EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv), which moves them into EasyEDA Pro and proves that nothing was moved
+wrong. Its converters started here. The two are separate programs, neither needs the other, and they meet in files:
+
+```sh
+easyeda-conv project.PrjPcb --out board.eprj2    # EasyEDA_conv: any tool to EasyEDA Pro
+makepcb board.eprj2 --json
+makepcb-cleanup board.eprj2 --out plan.json
+makepcb-easyeda-apply board.eprj2 plan.json --out edited.eprj2
+easyeda-conv edited.eprj2 --out kicad/           # EasyEDA_conv: and on to KiCad, where that is wanted
+```
+
+Take an `.eprj2`: the editor has poured its copper. The pours of an `.epro2` that EasyEDA_conv writes are empty until the editor
+rebuilds them, and nets that a pour alone joins count as open here.
 
 An EasyEDA Pro project is read as saved: the `.epro` export and the `.eprj` database of editor 2, the `.epro2` archive
-of editors 3 and 4, and the `.eprj2` database of editor 4. An `.eprj2` is read from its save history, as the editor opens
-it, and a proposal is added there as one more save. Nets of the
+of editors 3 and 4, and the `.eprj2` database and the `.eprj3` folder of editor 4. An `.eprj2` is read from its save history,
+as the editor opens it, and a proposal is added there as one more save. An `.eprj3` is only read. Nets of the
 sheets are worked out from where pins and wires lie. `makepcb-easyeda-apply` writes a proposal into a copy, reads
 the copy back and keeps it only if it holds exactly the proposed board; the source is never written. Open the copy
 in EasyEDA Pro, rebuild the copper pours and run its DRC: makePCB does not run EasyEDA. Read from the board besides

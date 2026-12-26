@@ -3,8 +3,8 @@
 A project is a set of documents, each a list of JSON rows (``["LINE", id, ...]``). It is saved as an
 ``.epro`` archive (one file per document) or as the editor's own ``.eprj`` database (one row per
 document). Editor 3 and 4 keep a stream of records with named fields instead: in an ``.epro2`` archive as it
-is, in an ``.eprj2`` database as its saved history (easyeda_history). Lengths are mil in a board and 0.01 inch in a
-sheet, Y up; everything here is turned into mm.
+is, in an ``.eprj2`` database as its saved history (easyeda_history), in an ``.eprj3`` folder cut into a file a page.
+Lengths are mil in a board and 0.01 inch in a sheet, Y up; everything here is turned into mm.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import zipfile
 from collections import Counter
@@ -23,12 +24,13 @@ from typing import Any
 
 from . import easyeda_history
 from .board_reader import Board, BoardText, Pad, Pour, Segment, rounded_rectangle
-from .geom import Point, Shape, point_segment_distance, polygon_area, transform
+from .geom import Point, Shape, point_segment_distance, polygon_area, seamed, signed_area, transform
 from .schematic_reader import Net, Part, Pin, Schematic, Sheet, Wire, WireEnd
 
-SUFFIXES = (".epro", ".eprj", ".eprj2", ".epro2")
+SUFFIXES = (".epro", ".eprj", ".eprj2", ".epro2", ".eprj3")
 MIL = 0.0254
 ARC_STEP = math.radians(15)  # an arc is laid as chords no longer than this turn
+SAG = 0.01 / MIL  # and no further from it than 0.01 mm
 TOP, BOTTOM, OUTLINE, MULTI = 1, 2, 11, 12
 SIDE_LAYERS = {3: "Top Silk", 4: "Bottom Silk", 9: "Top Assy", 10: "Bottom Assy"}
 FLIP = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5, 7: 8, 8: 7, 9: 10, 10: 9}
@@ -129,8 +131,15 @@ def load(path: Path) -> Project:
         finally:
             db.close()
         return project
+    if path.suffix.lower() == ".eprj3":  # the index of a folder with a file for each page and each board
+        files = [p.read_bytes() for shape in ("sch/*/*.ecfg", "sch/*/*.esch2", "pcb/*.epcb2") for p in sorted(path.parent.glob(shape))]
+        config = json.loads(data).get("config")  # until the editor saves the project for the first time
+        project.sha256 = hashlib.sha256(b"".join(hashlib.sha256(part).digest() for part in (data, *files))).hexdigest()
+        _stream(project, "\n".join([config if isinstance(config, str) else "", *(part.decode("utf-8") for part in files)]))
+        return project
     if not zipfile.is_zipfile(path):
-        raise ValueError(f"{path}: not an EasyEDA Pro project (.epro or .epro2 archive, .eprj or .eprj2 database)")
+        raise ValueError(f"{path}: not an EasyEDA Pro project (.epro or .epro2 archive, .eprj or .eprj2 database, index of "
+                         "an .eprj3 folder)")
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
         stream = sorted(n for n in names if n.endswith(".epru"))
@@ -164,6 +173,14 @@ def load(path: Path) -> Project:
     return project
 
 
+def _as_in_the_stream(fields: dict[str, Any]) -> dict[str, Any]:
+    """A record of a sheet or a symbol out of an .eprj3 folder, where Y points up: the stream has it down."""
+    turned = {k: -v if re.fullmatch(r"y|\w+Y\d?", k) and isinstance(v, (int, float)) else v for k, v in fields.items()}
+    if "points" in fields:
+        turned["points"] = [{"x": p["x"], "y": -p["y"]} for p in fields["points"] or []]
+    return turned
+
+
 def _stream(project: Project, text: str) -> None:
     """Editor 3's and 4's records, `{"type", "id"}||{fields}|` a line, turned into the rows the older forms hold, so
     that one reader serves all. A stream is a log: a document may open many times, a later record of one type and id
@@ -179,6 +196,8 @@ def _stream(project: Project, text: str) -> None:
             continue
         body = line[end + 2:].rstrip("\r").rstrip("|")
         fields = json.loads(body) if body else None
+        if fields and fields.get("yAxisDirection") == "up":
+            fields = _as_in_the_stream(fields)
         kind, ident = str(record.get("type")), str(record.get("id"))
         project.ticket = max(project.ticket, int(record.get("ticket") or 0))
         if kind == "DOCHEAD":
@@ -394,7 +413,7 @@ def _path(raw: list[Any]) -> tuple[list[Point], bool]:
         return [transform(p, at=(x, y), angle=turn) for p in ring], True
     if raw[0] == "CIRCLE":
         cx, cy, r = raw[1:4]
-        steps = 24
+        steps = _chords(r, 2 * math.pi)
         return [(cx + r * math.cos(2 * math.pi * i / steps), cy + r * math.sin(2 * math.pi * i / steps))
                 for i in range(steps)], True
     points: list[Point] = []
@@ -476,6 +495,11 @@ def tracks_apart(rows: Rows) -> Rows:
     return found
 
 
+def _chords(radius: float, sweep: float) -> int:
+    """How many chords an arc is laid as."""
+    return math.ceil(abs(sweep) / min(ARC_STEP, 2 * math.acos(max(0.0, 1 - SAG / radius)) if radius > 0 else ARC_STEP) - 1e-9)
+
+
 def _arc(a: Point, b: Point, sweep: float) -> list[Point]:
     """Chords of the circular arc from a to b that turns by `sweep` radians (counter-clockwise positive)."""
     chord = math.dist(a, b)
@@ -487,7 +511,7 @@ def _arc(a: Point, b: Point, sweep: float) -> list[Point]:
     nx, ny = -(b[1] - a[1]) / chord, (b[0] - a[0]) / chord
     centre = (mid[0] + nx * to_centre, mid[1] + ny * to_centre)
     start = math.atan2(a[1] - centre[1], a[0] - centre[0])
-    steps = max(2, math.ceil(abs(sweep) / ARC_STEP))
+    steps = max(2, _chords(radius, sweep))
     inner = [(centre[0] + radius * math.cos(start + sweep * k / steps),
               centre[1] + radius * math.sin(start + sweep * k / steps)) for k in range(1, steps)]
     return [a, *inner, b]
@@ -772,10 +796,10 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
             holes.append(((hx * MIL, hy * MIL), 2 * r * MIL, "board"))
         elif row[4] == MULTI and paths_of(row):  # a cut-out of the board
             cut.append(_mm(_path(paths_of(row)[0])[0]))
-        ring = _path(paths_of(row)[0])[0] if row[4] in index and paths_of(row) else []
-        if len(ring) >= 3:
-            # shortcut: holes cut in a fill (its further paths) are not kept, read them when a board has one
-            shape = Shape(tuple(_mm(ring)), filled=True)
+        rings = [r for path in paths_of(row) if len(r := _path(path)[0]) >= 3] if row[4] in index else []
+        if rings:
+            # EasyEDA cuts out what goes round the other way than the outline; one that goes round with it stays copper
+            shape = Shape(_mm(seamed(rings[0], [r for r in rings[1:] if (signed_area(r) > 0) != (signed_area(rings[0]) > 0)])), filled=True)
             pads.append(Pad("copper shape", str(row[1]), row[3] or None, frozenset({index[row[4]]}), shape, shape.centre(),
                             copper=True))
             drawn_copper += 1
