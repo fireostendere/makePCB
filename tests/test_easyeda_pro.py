@@ -3,8 +3,13 @@
 import base64
 import gzip
 import json
+import math
+import random
+import re
 import sqlite3
 import zipfile
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -110,7 +115,7 @@ def test_traces_end_on_copper_of_their_net(epro):
     for point in (sig[0].a, sig[-1].b):  # the two free ends lie on R1 pad 2 and on R2's SIG pad on the other side
         assert any(p.net == "SIG" and p.part and distance(Shape((point,)), p.shape) < 0.3 for p in b.pads), point
     arc = [s for s in b.segments if s.net == "GND"]
-    assert all(s.arc and s.layer == 1 for s in arc) and len(arc) == 6
+    assert all(s.arc and s.layer == 1 for s in arc) and len(arc) == 9  # within 0.01 mm of the arc
     assert sum(s.length for s in arc) == pytest.approx(100 * MIL * 3.14159265 / 2, rel=1e-3)
     assert b.stats["arc_segments_as_chords"] == 1 and b.stats["bottom_components"] == 1
 
@@ -449,6 +454,73 @@ def test_the_archive_of_editor_3_reads_as_the_same_project(project, tmp_path):
     assert by_id["PCB-NETLIST"].status == "PASS", by_id["PCB-NETLIST"].findings
 
 
+def folder(path):
+    """The same project as an .eprj3: a file for each page and each board, and Y up on the sheets and in the symbols."""
+    docs = re.split(r'(?m)^(?=\{"type": "DOCHEAD"\})', whole_stream())[1:]
+
+    def up(doc):
+        found = []
+        for line in doc.splitlines():
+            start, _, fields = line.partition("||")
+            f = json.loads(fields.rstrip("|"))
+            if any(k in f for k in ("y", "startY")):
+                f = {k: -v if k in ("y", "startY", "endY") else v for k, v in f.items()} | {"yAxisDirection": "up"}
+            found.append(f"{start}||{json.dumps(f)}|")
+        return "\n".join(found) + "\n"
+
+    of = lambda *kinds: [d for d in docs if json.loads(d.splitlines()[0].partition("||")[2].rstrip("|"))["docType"] in kinds]  # noqa: E731
+    files = {"demo.eprj3": json.dumps({"name": "demo", "format": "folder", "config": {"defaultSheet": ""}}),
+             "sch/Main/Main.ecfg": of("SCH")[0],
+             "sch/Main/Power.esch2": "".join([*map(up, of("SYMBOL")), *of("FOOTPRINT", "DEVICE"), *map(up, of("SCH_PAGE"))]),
+             "pcb/PCB1.epcb2": "".join([*of("FOOTPRINT"), of("PCB")[0]])}
+    for name, written in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(written)
+    return path / "demo.eprj3"
+
+
+def test_a_folder_of_files_reads_as_the_same_project(project, tmp_path, capsys):
+    from makepcb.easyeda_apply import main
+    from makepcb.schematic_reader import read_schematic
+    path = folder(tmp_path / "three")
+    pins = lambda s: {(p.refdes, q.number): q.net for p in s.parts.values() for q in p.pins}  # noqa: E731
+    here, there = read_schematic(project), read_schematic(path)
+    assert pins(here) == pins(there) and any(pins(there).values())
+    lands = lambda b: [(p.owner, p.number, p.net, p.at) for p in b.pads]  # noqa: E731
+    here, there = read_board(project), read_board(path)
+    assert lands(here) == lands(there) and here.segments == there.segments and there.outline
+    by_id = {g.id: g for g in run_gates(path)}
+    assert by_id["PCB-NETLIST"].status == "PASS", by_id["PCB-NETLIST"].findings
+    page = tmp_path / "three" / "sch" / "Main" / "Power.esch2"
+    page.write_text(page.read_text() + "\n")
+    assert read_board(path).source_sha256 != there.source_sha256  # a change in any file of the folder is another revision
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"schema": "makepcb.edits.v1", "edits": edits_for(there), "source_sha256": there.source_sha256}))
+    assert main([str(path), str(plan), "--out", str(tmp_path / "out.eprj3")]) == 2
+    assert "only read here" in capsys.readouterr().err and not (tmp_path / "out.eprj3").exists()
+
+
+def test_a_hole_in_a_copper_fill_is_no_copper(tmp_path):
+    ring = lambda x, y, r: [x - r, y - r, "L", x + r, y - r, x + r, y + r, x - r, y + r, x - r, y - r]  # noqa: E731
+    path = stream_file(tmp_path / "fill.epro2", stream("PCB", "b1", {"title": "PCB1"}, board()) + json.dumps(
+        {"type": "FILL", "id": "f1"}) + "||" + json.dumps({"netName": "GND", "layerId": 1, "width": 0.2, "path": [
+            ring(2000, 2000, 400), ["CIRCLE", 1800, 2000, 100, False], ring(2200, 2000, 100)[::-1][1:3] + ["L"] +
+            [c for p in ((2100, 2100), (2300, 2100), (2300, 1900), (2100, 1900)) for c in p][2:], ring(2000, 2300, 50)]}) + "|\n")
+    shape = next(p.shape for p in read_board(path).pads if p.copper)
+    at = lambda x, y, r=0.0: Shape(((x * MIL, y * MIL),), r * MIL)  # noqa: E731
+    assert not shape.contains(at(2200, 2000).points[0]) and distance(shape, at(2200, 2000, 20)) == pytest.approx(80 * MIL)
+    assert shape.contains(at(2000, 2300).points[0])  # goes round as the outline does: EasyEDA fills it
+    assert shape.contains(at(2000, 2000).points[0]) and distance(shape, at(2000, 1500, 20)) == pytest.approx(80 * MIL)
+
+
+def test_a_circle_is_read_to_a_hundredth_of_a_millimetre():
+    from makepcb.easyeda_pro import _arc, _path
+    from makepcb.geom import polygon_area
+    ring, _ = _path(["CIRCLE", 0, 0, 1000])  # a round board of 50 mm
+    assert (1 - polygon_area(ring) / (3.14159265 * 1000 ** 2)) * 1000 * MIL / 2 < 0.01
+    assert len(_path(["CIRCLE", 0, 0, 10])[0]) == 24 and len(_arc((0, 0), (0, 20), 3.14159265)) == 13  # small ones as before
+
+
 def test_copper_fills_and_declared_pairs_are_read(tmp_path):
     rows = board() + [["FILL", "e90", 0, "GND", 1, 0.2, 0, [["R", 1700, 300, 100, 50, 0, 0]], 0],
                       ["FILL", "e91", 0, "", 3, 0.2, 0, [["R", 0, 0, 10, 10, 0, 0]], 0],  # silk: no copper
@@ -575,7 +647,7 @@ def test_a_history_with_a_hole_is_refused(tmp_path):
 def test_edits_go_into_a_stream_as_one_more_save(tmp_path, form):
     from makepcb import easyeda_pro
     from makepcb.cleanup import apply
-    from makepcb.easyeda_apply import _copper, write_edits
+    from makepcb.easyeda_apply import _copper, _differ, write_edits
     if form == "history":
         source = history_project(tmp_path / "v4.eprj2", whole_stream(), head("b1"))
     else:
@@ -589,7 +661,7 @@ def test_edits_go_into_a_stream_as_one_more_save(tmp_path, form):
     out = tmp_path / ("out" + source.suffix)
     write_edits(named, edits, out)
     assert source.read_bytes() == before
-    assert _copper(read_board(out.with_name(out.name + "#PCB1"))) == _copper(apply(b, edits))
+    assert not any(map(_differ, _copper(read_board(out.with_name(out.name + "#PCB1"))), _copper(apply(b, edits))))
     untouched = lambda f: easyeda_pro.load(f).boards["b2"]  # noqa: E731
     assert untouched(out) == untouched(source)
     parts = {r[1]: r for r in easyeda_pro.load(out).boards["b1"] if r[0] in ("COMPONENT", "ATTR")}
@@ -657,6 +729,20 @@ def test_a_refused_edit_leaves_the_source_and_the_file_at_out_alone(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alias.eprj2", "out.eprj2", "s.eprj2"]
 
 
+def test_a_point_halfway_between_two_steps_is_written_too(tmp_path):
+    from makepcb.easyeda_apply import _differ, write_edits
+    ends = [184.675, -161.8261], [181.9685, -161.8261]
+    source = stream_file(tmp_path / "half.epro2", stream("PCB", "b1", {"title": "PCB1"}, board() + [
+        ["LINE", "e80", 0, "SIG", 1, *(v / MIL for p in ends for v in p), 10, 0]]))
+    new = [[184.67499999999998, -161.8261], [183.0, -161.8261], [181.9685, -161.8261]]
+    write_edits(source, [{"net": "SIG", "layer": "Top", "width": 0.254, "old": ends, "new": new}], tmp_path / "out.epro2")
+    assert sum(s.net == "SIG" and s.a[0] > 180 for s in read_board(tmp_path / "out.epro2").segments) == 2
+    track = lambda x, net="SIG": ((net, 0), ((x, 0.0), (0.25, 0.0), (5.0, 0.0)))  # noqa: E731
+    assert not _differ([track(0.005)], [(track(0)[0], track(0.0049999)[1][::-1])]) and not _differ([track(1)] * 2, [track(1)] * 2)
+    assert len(_differ([track(0.005)], [track(0.009)])) == len(_differ([track(1)], [track(1, "GND")])) == 2
+    assert _differ([track(1)] * 2, [track(1)]) == [track(1)]
+
+
 def stream_file(path, text):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("x.epru", text)
@@ -690,3 +776,41 @@ def test_a_history_that_cannot_be_followed_is_never_replaced_by_the_old_tables(t
     db.close()
     with pytest.raises(ValueError, match="history"):
         read_board(tmp_path / "odd.eprj2#PCB1")
+
+
+def test_the_hole_of_a_blind_via_is_no_neighbour_of_copper_below_it(epro):
+    from makepcb.board_gates import Layout, fab_limits
+    from makepcb.board_reader import Segment
+
+    board = read_board(epro)
+    via = replace(next(p for p in board.pads if p.via), at=(50.0, 50.0), shape=Shape(((50.0, 50.0),), 0.3), hole=0.3)
+    track = Segment("GND", 3, 0.2, (45.0, 50.0), (55.0, 50.0), 1)
+    for layers, found in ((None, 1), (frozenset({0, 3}), 1), (frozenset({0, 1}), 0)):
+        gate = fab_limits(Layout(replace(board, layers=[0, 1, 2, 3], pads=[replace(via, layers=layers)], segments=[track], pours=[], holes=[], outline=())))
+        assert [f.message for f in gate.findings].count("a trace is closer to a via hole than the fab allows") == found, layers
+
+
+def test_the_distance_to_an_area_of_many_edges_is_that_of_the_nearest_pair():
+    from makepcb.geom import RUN, segment_distance
+
+    dice = random.Random(1)
+    for corners in (RUN - 1, RUN, RUN + 1, 5 * RUN) * 10:
+        ring, other = ([(x + dice.uniform(2, 5) * math.cos(2 * math.pi * i / n), y + dice.uniform(2, 5) * math.sin(2 * math.pi * i / n)) for i in range(n)]
+                       for n, x, y in ((corners, 0, 0), (dice.choice((1, 2, 40)), dice.uniform(-12, 12), dice.uniform(-12, 12))))
+        area, line = Shape(tuple(ring), filled=True), Shape(tuple(other), 0.1)
+        plain = min(segment_distance(*one, *two) for one in area.edges() for two in line.edges())
+        assert distance(area, line) == (0.0 if area.contains(line.points[0]) else max(0.0, plain - 0.1))
+
+
+def test_a_project_of_easyeda_conv_is_checked_and_edited(tmp_path):
+    """The file is what EasyEDA_conv makes of its own tests/fixtures/kicad_easyeda/mini.kicad_pcb. The copy written here lies in
+    its tests as makepcb.epro2: make both anew when the form of either changes."""
+    from makepcb import cleanup, easyeda_apply
+
+    source, plan, copy = Path(__file__).parent / "fixtures" / "easyeda_conv.epro2", tmp_path / "plan.json", tmp_path / "copy.epro2"
+    gates = {g.id: g.status for g in run_gates(source)}
+    assert {gates[name] for name in ("SCH-NET", "PCB-NETLIST", "PCB-CLEARANCE", "PCB-FABLIMITS")} == {"PASS"}
+    assert cleanup.main([str(source), "--out", str(plan)]) == 0 and len(json.loads(plan.read_text())["edits"]) == 3
+    assert easyeda_apply.main([str(source), str(plan), "--out", str(copy)]) == 0
+    before, after = read_board(source), read_board(copy)
+    assert after.pads == before.pads and len(before.pads) == 9 and len(after.segments) == len(before.segments) + 1

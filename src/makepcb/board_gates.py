@@ -1786,6 +1786,7 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
 
     # holes: a via's, a through-hole pad's, a footprint's unplated one
     holes: list[tuple[Point, float, str, str, str | None, str]] = []
+    spans: dict[int, list[int]] = {}   # the layers a hole reaches, where they are not all: its place in `holes` -> them
     paid = 0
     cost = spec.get("paid_via") if isinstance(spec.get("paid_via"), dict) else {}
     lands: dict[str, list[Pad]] = defaultdict(list)   # a part's pads without a hole
@@ -1803,6 +1804,9 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
             spots.add(spot)
         # a plated hole inside another pad of its part is that pad's thermal via, not a pin
         via = pad.via or any(distance(land.shape, pad.shape) <= 0.0 for land in lands[pad.owner])
+        reached = [i for i, layer in enumerate(board.layers) if layer in (pad.layers or ())] if pad.via else []
+        if reached:   # a blind or buried via is a hole from its first layer to its last
+            spans[len(holes)] = board.layers[reached[0]:reached[-1] + 1]
         holes.append((pad.at, pad.hole / 2.0, "via" if via else "pth", pad.owner, pad.net, pad.label))
         if via:
             size = 2.0 * pad.shape.radius
@@ -1827,13 +1831,13 @@ def fab_limits(layout: Layout, rules: Path | None = None) -> GateResult:
               if not any(o == owner and math.dist(at, q) < 1e-3 for q, o in plated)]   # a pad's own
     to_trace = {"via": limit("via_hole_to_trace_mm"), "pth": limit("pth_hole_to_trace_mm"),
                 "npth": limit("npth_hole_to_trace_mm")}
-    for at, radius, kind, owner, net, label in holes:
+    for k, (at, radius, kind, owner, net, label) in enumerate(holes):
         value = to_trace[kind]
         if value is None:
             continue
         hole = Shape((at,), radius)
         for layer, (items, grid) in layout.layers.items():
-            for j in grid.near(hole.box, value):
+            for j in grid.near(hole.box, value) if layer in spans.get(k, (layer,)) else ():
                 item = items[j]
                 if item.kind not in ("trace", "shape") or (net is not None and item.net == net):
                     continue

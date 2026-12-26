@@ -23,6 +23,7 @@ import sqlite3
 import sys
 import time
 import zipfile
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -218,10 +219,27 @@ def _change(rows: list[Any], edits: list[dict[str, Any]], new_id: Callable[[], s
 
 
 def _copper(board: Any) -> tuple[list[Any], list[Any], list[Any]]:
-    r = lambda p: (round(p[0], 2), round(p[1], 2))  # noqa: E731
-    return (sorted((s.net, s.layer, *sorted((r(s.a), r(s.b))), round(s.width, 3)) for s in board.segments),
-            sorted((p.net or "", r(p.at), round(p.hole, 3)) for p in board.pads if p.via),
-            sorted((p.owner, p.number, r(p.at)) for p in board.pads if p.part))
+    """Tracks, vias and the parts' pads: what each is, and its points, a size among them as (size, 0)."""
+    return ([((s.net, s.layer), (s.a, (s.width, 0.0), s.b)) for s in board.segments],
+            [((p.net or "",), (p.at, (p.hole, 0.0), p.at)) for p in board.pads if p.via],
+            [((p.owner, p.number), (p.at,)) for p in board.pads if p.part])
+
+
+def _differ(wanted: list[Any], found: list[Any]) -> list[Any]:
+    """What only one of the two holds. What an edit laid went through the file's unit and back, so it is measured:
+    rounded, a point halfway between two steps would fall to either."""
+    left: dict[Any, list[Any]] = defaultdict(list)
+    for what, points in (Counter(found) - Counter(wanted)).elements():
+        left[what].append(points)
+    odd = []
+    for what, points in (Counter(wanted) - Counter(found)).elements():
+        hit = next((other for other in left[what] if any(all(math.dist(p, q) <= TOLERANCE for p, q in zip(points, way))
+                                                         for way in (other, other[::-1]))), None)
+        if hit is None:
+            odd.append((what, points))
+        else:
+            left[what].remove(hit)
+    return odd + [(what, points) for what, rest in left.items() for points in rest]
 
 
 def write_edits(source: Path, edits: list[dict[str, Any]], destination: Path) -> None:
@@ -241,9 +259,8 @@ def write_edits(source: Path, edits: list[dict[str, Any]], destination: Path) ->
         wanted = _copper(apply(easyeda_pro.read_board(source), edits))
         found = _copper(easyeda_pro.read_board(draft, name=name))
         for what, a, b in zip(("tracks", "vias", "pads"), wanted, found):
-            if a != b:
-                odd = [x for x in a if x not in b][:3] + [x for x in b if x not in a][:3]
-                raise ValueError(f"the written project's {what} are not the proposal's: {odd}")
+            if odd := _differ(a, b):
+                raise ValueError(f"the written project's {what} are not the proposal's: {odd[:3]}")
         os.replace(draft, destination)
     finally:
         draft.unlink(missing_ok=True)
@@ -252,13 +269,15 @@ def write_edits(source: Path, edits: list[dict[str, Any]], destination: Path) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="makepcb-easyeda-apply", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("project", type=Path, help="EasyEDA Pro .epro, .epro2, .eprj or .eprj2; project.eprj#BOARD names one board")
+    parser.add_argument("project", type=Path, help="EasyEDA Pro .epro, .epro2, .eprj or .eprj2, no .eprj3; project.eprj#BOARD names one board")
     parser.add_argument("plan", type=Path, help="a makepcb.edits.v1 proposal made from this very project")
     parser.add_argument("--out", type=Path, required=True, help="the copy to write; never the project itself")
     args = parser.parse_args(argv)
     try:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         real, _name = easyeda_pro._named(args.project, None)
+        if real.suffix.lower() == ".eprj3":
+            raise ValueError("an .eprj3 project is a folder of files and is only read here: have it as .eprj2 or .epro2 and plan from that")
         if plan.get("schema") != "makepcb.edits.v1" or not isinstance(plan.get("edits"), list):
             raise ValueError("the plan is not a makepcb.edits.v1 proposal")
         if plan.get("source_sha256") != hashlib.sha256(real.read_bytes()).hexdigest():

@@ -23,40 +23,25 @@
   copper between them were added up before and called too hot.
 - New: `makepcb-refdes` places all part names on the top silk at once. No name
   stands on a body, its own part's too, and PCB-REFDES fails a name whose letters a part covers.
-- New: `makepcb-diptrace-easyeda board.dipxml schematic.dchxml --out project.epro2` converts a
-  DipTrace board and its schematic into one EasyEDA Pro project. The project is read back and
-  compared with both sources before it is kept; what cannot be carried over stops it, what is
-  drawn otherwise is listed. With `--editor` the installed EasyEDA Pro 4 imports it in a hidden
-  window, pours the copper, runs its DRC and its own netlist is compared too (`.eprj2`).
-- New: `makepcb-kicad-easyeda board.kicad_pcb --out project.eprj2 --editor easyeda-pro.exe` converts a KiCad project,
-  board and schematic, into one EasyEDA Pro project. EasyEDA's own KiCad importer draws it from prepared copies, so that
-  `PWR_FLAG` no longer joins nets, a hierarchy stays one schematic and keep-outs inside footprints are kept; the result is
-  compared with the board and with KiCad's netlist before it is kept. Net classes keep their own clearances, differential
-  pairs and the rules of a `.kicad_dru` go over as EasyEDA's rules, blind vias keep their layers, copper that joins pads
-  inside a footprint becomes bridging copper. What the importer draws otherwise than KiCad (pads, tracks, copper shapes,
-  pours, keep-outs, holes, outline) is drawn anew from KiCad's file. Projects of KiCad 5 with their `-cache.lib`, projects
-  with several top sheets, and boards with doubled designators or different footprints of one name are taken too. With
-  `--editor` a pad that only EasyEDA's pour leaves open gets a short track over KiCad's copper.
-- New: `makepcb-easyeda-kicad project.eprj2 --out folder` converts an EasyEDA Pro project (`.eprj2`, `.epro2`, `.eprj`,
-  `.epro`) into a KiCad 10 project: sheets, board, symbol and footprint libraries, net classes and custom rules. KiCad's
-  netlist and the board as KiCad saves it are compared with the source before the folder is kept, and the report holds
-  KiCad's own check of both.
+- The converters between KiCad, DipTrace and EasyEDA Pro live in
+  [EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv). None of them was in a release of makePCB.
+- EasyEDA Pro: the `.eprj3` folder of editor 4 is read. Holes in copper fills are read: a plane drawn as a fill, as in a board
+  that came from ODB++, was solid copper before and shorted to every via in it. Circles and arcs are read to 0.01 mm
+  (a round board of 50 mm was 0.2 mm too small).
+- `makepcb-easyeda-apply` compares the copy with the proposal by distance. It rounded before, and refused a right copy when
+  a point lay halfway between two hundredths of a millimetre.
+- PCB-FABLIMITS holds the hole of a blind or buried via against copper on the layers it reaches and on no other.
+- The distance to an area with thousands of edges, such as poured copper, is found several times faster and is the same.
 - EasyEDA Pro: vertical pins of `.epro2`/`.eprj2` symbols point the right way, a board with several schematics in one project
   is read with its own, a flag without a name of its own takes its symbol's, footprints changed on one board are read in the
   new formats too, copper drawn as a path is read as tracks, and an outline of pieces shorter than 0.13 mm is read whole.
 - KiCad boards: a custom pad is read as the true outline of its figures, a zone with its holes, a circle written as an arc
   whole, and a round pad by its first size; a hole with a mask opening and no copper is only a hole.
-- `--editor` lists the pours the editor left without copper as `pours_without_copper`.
-- `makepcb-diptrace-easyeda`: a part of several sections and a part that only the board has no longer count as a "Netlist
-  Error" in EasyEDA's DRC; what it still reports is a difference between the sheets and the board, listed in
-  `source_sheets_and_board_differ`. A pour's distance to the board's edge stands in the table's row for the edge; it stood
-  in the row for cut-outs alone.
 - EasyEDA Pro boards: blind and buried vias are read with the layers they join. KiCad boards: the same, and a teardrop is
   read as it was poured.
 - EasyEDA Pro: the corner of a rectangular pad is read and written as a percentage, as the editor draws it (it was taken
   for a length). Holes off the middle of their pad and unplated holes are read from `.epro2`/`.eprj2` too, and a pin that
   lies off the sheet's grid is joined to its wire.
-- `makepcb-diptrace-easyeda --editor` pours twice: a pour inside another got no spokes to its through-hole pads.
 - EasyEDA Pro boards: a pad drawn as a polygon is read where it lies. Its outline is kept in the
   footprint's frame and was shifted by the pad's place before. Rounded rectangular pads are read
   with their corners, and holes without copper are read as holes.
