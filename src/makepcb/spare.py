@@ -8,9 +8,9 @@ import math
 from collections import defaultdict
 
 from .board_gates import Layout, _pieces, pad_entry
-from .board_reader import Board, Pad
+from easyeda_conv.board_reader import Board, Pad
 from .cleanup import apply
-from .geom import Point, Shape, distance
+from easyeda_conv.geom import Point, Shape, distance
 from .pour_fill import refill
 from .router import Policy, Route, _edit
 

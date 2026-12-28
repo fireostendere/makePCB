@@ -14,8 +14,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .board_reader import Board, read_board
-from .geom import Box, box_gap
+from easyeda_conv.board_reader import Board, read_board
+from easyeda_conv.geom import Box, box_gap
 from .impact import _copper, _partitions
 from .iteration import Plan, Snapshot
 

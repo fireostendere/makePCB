@@ -11,9 +11,9 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from .iteration import Plan
-from .xml_load import read_bytes
+from easyeda_conv.xml_load import read_bytes
 
 
 def private_environment(work: Path) -> dict[str, str]:

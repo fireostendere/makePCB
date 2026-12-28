@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import apply
 from makepcb.placement import courtyard, free_places
 from makepcb.synthetic import Pcb
@@ -35,7 +35,7 @@ def test_a_part_on_another_finds_a_free_place_nearby(tmp_path: Path) -> None:
 def test_a_free_place_keeps_room_for_a_soldering_iron_unless_machine_assembled(tmp_path: Path) -> None:
     """Hand soldering is the default (owner, 2026-12-18): the nearest place keeps 1 mm between the two parts' pads;
     for machine assembly the courtyards alone (0.25 mm each) set it."""
-    from makepcb.geom import distance
+    from easyeda_conv.geom import distance
     pcb = Pcb()
     pcb.comp("C1", "Chip", (10, 10), {1: "VCC", 2: "GND"}, silk=None)
     pcb.comp("C2", "Chip", (8.2, 10), {1: "SIG", 2: "VCC"}, silk=None)
@@ -71,7 +71,7 @@ def test_place_puts_a_part_next_to_what_it_connects_to_and_clear_of_the_rest(tmp
 
 def test_place_keeps_parts_off_copper_left_on_the_board(tmp_path: Path) -> None:
     """After a rip-up the copper that stays (a connector's escapes) is fixed: no part lands on it."""
-    from makepcb.geom import distance
+    from easyeda_conv.geom import distance
     from makepcb.placement import place
     pcb = Pcb()
     pcb.comp("U1", "Chip", (5, 10), {1: "S1", 2: "S2"}, silk=None)

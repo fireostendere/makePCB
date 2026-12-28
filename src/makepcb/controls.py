@@ -13,8 +13,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .board_reader import Board, read_board
-from .geom import Point
+from easyeda_conv.board_reader import Board, read_board
+from easyeda_conv.geom import Point
 from .synthetic import Pcb, complete_schematic
 
 

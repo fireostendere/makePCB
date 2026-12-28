@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from .board_gates import JLCPCB_LIMITS, _fab_value, _pair_nets, _rules_data, hand_gap
-from .board_reader import Board, Pad
-from .geom import Shape, box_of, distance, point_in_polygon
+from easyeda_conv.board_reader import Board, Pad
+from easyeda_conv.geom import Shape, box_of, distance, point_in_polygon
 
 COURTYARD = 0.25
 
@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     import json
     import sys
-    from .board_reader import read_board
+    from easyeda_conv.board_reader import read_board
     parser = argparse.ArgumentParser(prog="makepcb.placement", description="Move parts until PCB-SPACING passes "
                                      "(hand soldering by default; the rules file's \"assembly\": \"machine\" for "
                                      "machine assembly): writes the move edits.")

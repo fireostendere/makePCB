@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from .model import Finding, GateResult
-from .schematic_reader import Part, Schematic
+from easyeda_conv.schematic_reader import Part, Schematic
 
 
 def _records(sch: Schematic, side: str, gate: GateResult) -> dict[tuple[str, ...], dict]:

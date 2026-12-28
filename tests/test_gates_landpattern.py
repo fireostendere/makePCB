@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from makepcb.geom import transform
+from easyeda_conv.geom import transform
 from makepcb.synthetic import QFN_LAND, Pcb
 
 from makepcb import GateResult, run_gates

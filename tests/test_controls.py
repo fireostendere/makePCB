@@ -16,7 +16,7 @@ from makepcb.controls import Case, cases
 
 from makepcb import GateResult, run_gates
 from makepcb.board_gates import narrowed, run_board_gates
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.iteration import Snapshot
 from makepcb.route_guard import regressions
 

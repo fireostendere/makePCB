@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.route_guides import Guide, read_guides
 from makepcb.router import Policy, Search, main, route
 from makepcb.synthetic import Pcb

@@ -9,9 +9,9 @@ from typing import Any
 
 import numpy as np
 
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .cleanup import FabSpace, apply, links
-from .geom import Point, Shape, distance
+from easyeda_conv.geom import Point, Shape, distance
 from .plan import _Laid, _on_pads, _sound
 from .router import Policy, Route, _edit, _found
 from .spare import _at, _in_the_plane

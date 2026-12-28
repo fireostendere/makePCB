@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.router import PairGuard, Policy, Search, _edit, route
 from makepcb.synthetic import QFN_LAND, Pcb
 

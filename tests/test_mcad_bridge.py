@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import read_board
-from makepcb.geom import transform
+from easyeda_conv.board_reader import read_board
+from easyeda_conv.geom import transform
 from makepcb.mcad_bridge import (Dim, Envelope, Model, Opening, Part, Screw, analyze, apply, board_matrix,
                                  read_parts, step_box)
 from makepcb.synthetic import Pcb

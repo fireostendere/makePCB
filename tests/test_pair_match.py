@@ -2,9 +2,9 @@
 import math
 
 from makepcb.board_gates import DIFFPAIR_LENGTH_MM, Layout, angles, jogs
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import FabSpace, apply
-from makepcb.geom import Shape, distance
+from easyeda_conv.geom import Shape, distance
 from makepcb.pair_match import HIGH_MM, match, together
 from makepcb.router import Policy, Route, _edit
 from makepcb.synthetic import Pcb

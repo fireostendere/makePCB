@@ -25,6 +25,9 @@
   stands on a body, its own part's too, and PCB-REFDES fails a name whose letters a part covers.
 - The converters between KiCad, DipTrace and EasyEDA Pro live in
   [EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv). None of them was in a release of makePCB.
+- makePCB has a dependency now: DipTrace and EasyEDA Pro files are read by EasyEDA_conv, which brings Shapely and NumPy (about
+  70 MB). The seven modules both repositories had are gone here; `makepcb.board_reader`, `makepcb.geom` and the other five
+  names go on working.
 - EasyEDA Pro: the `.eprj3` folder of editor 4 is read. Holes in copper fills are read: a plane drawn as a fill, as in a board
   that came from ODB++, was solid copper before and shorted to every via in it. Circles and arcs are read to 0.01 mm
   (a round board of 50 mm was 0.2 mm too small).

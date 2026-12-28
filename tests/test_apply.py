@@ -9,7 +9,7 @@ import pytest
 
 from makepcb import cleanup, diptrace
 from makepcb.apply import apply_saved, main
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.iteration import SCHEMA, Snapshot
 from makepcb.synthetic import Pcb
 

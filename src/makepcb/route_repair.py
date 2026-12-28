@@ -25,10 +25,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .cleanup import _key, _segment_keys, apply
 from .evidence import untouched_digest
-from .geom import Box, box_gap
+from easyeda_conv.geom import Box, box_gap
 from .iteration import Snapshot
 from .route_diagnose import Diagnosis, diagnose
 from .route_guard import _lost_connections, guarded_route

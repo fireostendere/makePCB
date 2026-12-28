@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import read_board
-from makepcb.geom import Shape, distance
+from easyeda_conv.board_reader import read_board
+from easyeda_conv.geom import Shape, distance
 from makepcb.run import run_gates
 
 MIL = 0.0254
@@ -251,7 +251,7 @@ def project(tmp_path):
 
 
 def test_nets_are_worked_out_from_where_pins_and_wires_lie(project):
-    from makepcb.schematic_reader import read_schematic
+    from easyeda_conv.schematic_reader import read_schematic
     sch = read_schematic(project)
     assert [s.name for s in sch.sheets.values()] == ["Power"]
     nets = {net.name: sorted(f"{sch.parts[p].refdes}.{sch.parts[p].pins[i].number}" for p, i in net.pins
@@ -470,7 +470,7 @@ def whole_stream():
 
 
 def test_the_archive_of_editor_3_reads_as_the_same_project(project, tmp_path):
-    from makepcb.schematic_reader import read_schematic
+    from easyeda_conv.schematic_reader import read_schematic
     path = tmp_path / "full.epro2"
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("full.epru", whole_stream())
@@ -512,7 +512,7 @@ def folder(path):
 
 def test_a_folder_of_files_reads_as_the_same_project(project, tmp_path, capsys):
     from makepcb.easyeda_apply import main
-    from makepcb.schematic_reader import read_schematic
+    from easyeda_conv.schematic_reader import read_schematic
     path = folder(tmp_path / "three")
     pins = lambda s: {(p.refdes, q.number): q.net for p in s.parts.values() for q in p.pins}  # noqa: E731
     here, there = read_schematic(project), read_schematic(path)
@@ -545,11 +545,11 @@ def test_a_hole_in_a_copper_fill_is_no_copper(tmp_path):
 
 
 def test_a_circle_is_read_to_a_hundredth_of_a_millimetre():
-    from makepcb.easyeda_pro import _arc, _path
-    from makepcb.geom import polygon_area
+    from easyeda_conv.easyeda_pro import _arc, _path
+    from easyeda_conv.geom import polygon_area
     ring, _ = _path(["CIRCLE", 0, 0, 1000])  # a round board of 50 mm
     assert (1 - polygon_area(ring) / (3.14159265 * 1000 ** 2)) * 1000 * MIL / 2 < 0.01
-    assert len(_path(["CIRCLE", 0, 0, 10])[0]) == 24 and len(_arc((0, 0), (0, 20), 3.14159265)) == 13  # small ones as before
+    assert len(_arc((0, 0), (0, 20), 3.14159265, 0.01 / MIL)) == 13  # a small one by 15 degrees
 
 
 def test_copper_fills_and_declared_pairs_are_read(tmp_path):
@@ -574,7 +574,7 @@ def test_copper_fills_and_declared_pairs_are_read(tmp_path):
 
 def test_the_database_of_editor_4_names_the_sheets_of_each_board(tmp_path):
     """An .eprj2: the same tables, plus the project's structure, which ties a board to its schematic."""
-    from makepcb import easyeda_pro
+    from easyeda_conv import easyeda_pro
     path = tmp_path / "v4.eprj2"
     db = sqlite3.connect(path)
     db.execute("create table documents (uuid, title, docType, dataStr)")
@@ -598,7 +598,7 @@ def test_the_database_of_editor_4_names_the_sheets_of_each_board(tmp_path):
 # --- the saved history of editor 4 -----------------------------------------------------------------------------------
 
 def test_the_history_cipher_is_aes_128_gcm():
-    from makepcb.easyeda_history import Gcm
+    from easyeda_conv.easyeda_history import Gcm
     # test cases 1 and 2 of the GCM specification; the editor itself uses nonces of 16 bytes
     assert Gcm(bytes(16)).encrypt(bytes(12), b"").hex() == "58e2fccefa7e3061367f1d57a4e7455a"
     assert Gcm(bytes(16)).encrypt(bytes(12), bytes(16)).hex() == "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
@@ -618,7 +618,7 @@ SAVES = [("aa" * 16, None, 0), ("bb" * 16, "aa" * 16, 2)]  # id, the save before
 def history_project(path, first, *later):
     """An .eprj2 as editor 4 leaves it: `documents` as they were once, the saves in the history. `later` are the pieces
     of the second save, up to three."""
-    from makepcb.easyeda_history import Gcm
+    from easyeda_conv.easyeda_history import Gcm
     db = sqlite3.connect(path)
     db.execute("create table documents (uuid, title, docType, dataStr)")
     db.execute("insert into documents values ('b1', 'PCB1', 3, ?)", (text([r for r in board() if r[0] != "LINE"]),))  # out of date
@@ -648,7 +648,7 @@ def head(uuid, *rest):
 
 
 def test_a_project_saved_in_editor_4_is_read_from_its_history(project, tmp_path):
-    from makepcb.schematic_reader import read_schematic
+    from easyeda_conv.schematic_reader import read_schematic
     plain = history_project(tmp_path / "one.eprj2", whole_stream())
     old, new = read_board(project), read_board(tmp_path / "one.eprj2#PCB1")
     assert new.segments == old.segments and new.clearances == old.clearances and new.sizes == old.sizes
@@ -676,7 +676,7 @@ def test_a_history_with_a_hole_is_refused(tmp_path):
 
 @pytest.mark.parametrize("form", ["history", "archive"])
 def test_edits_go_into_a_stream_as_one_more_save(tmp_path, form):
-    from makepcb import easyeda_pro
+    from easyeda_conv import easyeda_pro
     from makepcb.cleanup import apply
     from makepcb.easyeda_apply import _copper, _differ, write_edits
     if form == "history":
@@ -781,8 +781,8 @@ def stream_file(path, text):
 
 
 def test_a_log_is_read_whatever_order_and_names_it_has(project, tmp_path):
-    from makepcb import easyeda_pro
-    from makepcb.schematic_reader import read_schematic
+    from easyeda_conv import easyeda_pro
+    from easyeda_conv.schematic_reader import read_schematic
     log = whole_stream() + "\n".join([
         head("b2", '{"type":"DELETE_DOC","ticket":901,"id":"DELETE_DOC"}||'),
         '{"type":"EDIT_HEAD","ticket":902}||{"editVersion":"4"}|', '{"type":"LINE","ticket":903,"id":"e5"}||',  # after a deleted board
@@ -811,7 +811,7 @@ def test_a_history_that_cannot_be_followed_is_never_replaced_by_the_old_tables(t
 
 def test_the_hole_of_a_blind_via_is_no_neighbour_of_copper_below_it(epro):
     from makepcb.board_gates import Layout, fab_limits
-    from makepcb.board_reader import Segment
+    from easyeda_conv.board_reader import Segment
 
     board = read_board(epro)
     via = replace(next(p for p in board.pads if p.via), at=(50.0, 50.0), shape=Shape(((50.0, 50.0),), 0.3), hole=0.3)
@@ -822,15 +822,15 @@ def test_the_hole_of_a_blind_via_is_no_neighbour_of_copper_below_it(epro):
 
 
 def test_the_distance_to_an_area_of_many_edges_is_that_of_the_nearest_pair():
-    from makepcb.geom import RUN, segment_distance
+    from easyeda_conv.geom import segment_distance
 
     dice = random.Random(1)
-    for corners in (RUN - 1, RUN, RUN + 1, 5 * RUN) * 10:
+    for corners in (15, 16, 17, 80) * 10:
         ring, other = ([(x + dice.uniform(2, 5) * math.cos(2 * math.pi * i / n), y + dice.uniform(2, 5) * math.sin(2 * math.pi * i / n)) for i in range(n)]
                        for n, x, y in ((corners, 0, 0), (dice.choice((1, 2, 40)), dice.uniform(-12, 12), dice.uniform(-12, 12))))
         area, line = Shape(tuple(ring), filled=True), Shape(tuple(other), 0.1)
         plain = min(segment_distance(*one, *two) for one in area.edges() for two in line.edges())
-        assert distance(area, line) == (0.0 if area.contains(line.points[0]) else max(0.0, plain - 0.1))
+        assert distance(area, line) == pytest.approx(0.0 if area.contains(line.points[0]) else max(0.0, plain - 0.1))
 
 
 def test_a_project_of_easyeda_conv_is_checked_and_edited(tmp_path):

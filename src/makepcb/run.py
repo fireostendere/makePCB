@@ -23,15 +23,17 @@ from pathlib import Path
 
 from importlib.metadata import entry_points
 
-from . import altium, easyeda, easyeda_pro, interchange, kicad
+from easyeda_conv import easyeda_pro
+
+from . import altium, easyeda, interchange, kicad
 from .drawing import preserve
 from .pin_contract import check_pins
 from .presentation import check_presentation
-from .xml_load import diptrace_export, parse_xml, read_bytes
-from .board_reader import read_board
+from easyeda_conv.xml_load import diptrace_export, parse_xml, read_bytes
+from easyeda_conv.board_reader import read_board
 from .board_gates import run_board_gates
 from .model import GateResult
-from .schematic_reader import read_schematic
+from easyeda_conv.schematic_reader import read_schematic
 from .schematic_gates import NATIVE_COPIES, run_schematic_gates
 
 

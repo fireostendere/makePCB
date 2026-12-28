@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from makepcb import native_drc
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.evidence import partition
 from makepcb.polish import apply, polish, straighten
 from makepcb.synthetic import Pcb

@@ -39,11 +39,11 @@ from . import native
 from .board_gates import (DEFAULT_SUPPLY_WIDTH_MM, JLCPCB_LIMITS, NECK_MM, NOISE_MM, neck_rise_c, SIGNAL_WIDTH_MM, Layout, _fab_value, _pieces, _rules_data,
                           switching)
 from .board_gates import narrow_side as _narrow_side
-from .board_reader import Board, Pad, Segment, read_board
+from easyeda_conv.board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
 from .cleanup import INK_MM, FabSpace, Run, _key, _meets, apply, board_ink, clean_run, direction, drc_space, entries, links, turn
 from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
-from .geom import Point, Shape, distance
+from easyeda_conv.geom import Point, Shape, distance
 from .route_guides import read_guides
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]  # (dj, di)
@@ -134,7 +134,7 @@ def supply_policies(board: Board, nets: list[str], rules: Path | None = None,
     import fnmatch
 
     from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, _rules, ipc2221_width_mm, is_ground
-    from .text import SUPPLY_NAME
+    from easyeda_conv.text import SUPPLY_NAME
     base = base or Policy()
     currents: dict[str, float] = {}
     copper, rise = 1.0, 10.0
@@ -623,7 +623,7 @@ def pair_copper(board: Board) -> list[tuple[Shape, int | None, frozenset[str]]]:
     outer layer that gap would open its reference plane (PCB-REFPLANE), unless the plane there is the via's own
     net: a ground via beside a pair over the ground plane cuts nothing."""
     from .board_gates import _pair_nets
-    from .geom import point_in_polygon, polygon_area
+    from easyeda_conv.geom import point_in_polygon, polygon_area
     pairs = _pair_nets(board)
     stack = list(board.layers)
 

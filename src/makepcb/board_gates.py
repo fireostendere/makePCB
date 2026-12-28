@@ -13,11 +13,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .board_reader import Board, Fill, Pad, Segment, read_board
+from easyeda_conv.board_reader import Board, Fill, Pad, Segment, read_board
 from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
 from .mcad_bridge import read_parts
-from .geom import (
+from easyeda_conv.geom import (
     Grid,
     Point,
     Shape,
@@ -33,8 +33,8 @@ from .geom import (
     transform,
 )
 from .model import Finding, GateResult, not_run
-from .schematic_reader import Schematic, read_schematic, hierarchy_nets
-from .text import GROUND_NAME, SUPPLY_NAME
+from easyeda_conv.schematic_reader import Schematic, read_schematic, hierarchy_nets
+from easyeda_conv.text import GROUND_NAME, SUPPLY_NAME
 
 # PCB-UNROUTED
 CONTACT_TOLERANCE_MM = 0.001  # copper nearer than this is joined
@@ -4484,7 +4484,7 @@ def model_files(board: Board) -> list[GateResult]:
     """The files the parts' <Model3D Type="File"> name, found beside the board as mcad_bridge finds them.
     No gate when no part names one: nothing judged is not a PASS. A remark for now: whether a missing
     model file blocks is the owner's call (the reference board names a .stp it does not ship)."""
-    from .easyeda_pro import is_project   # here, not above: easyeda_pro may import the gates
+    from easyeda_conv.easyeda_pro import is_project   # here, not above: easyeda_pro may import the gates
     if is_project(board.path):   # its 3D models are not read
         return []
     named: dict[str, list[str]] = defaultdict(list)

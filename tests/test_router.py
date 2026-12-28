@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from makepcb.board_gates import run_board_gates
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import apply
 from makepcb.router import Policy, Search, _edit, route
 from makepcb.synthetic import Pcb
@@ -88,7 +88,7 @@ def test_vias_count_when_negotiated_routes_cross() -> None:
 
 def test_routes_keep_the_guard_round_a_differential_pair(tmp_path: Path) -> None:
     """A pair runs between the two pads: the route keeps 0.15 mm from it (and its vias farther), not just the gap."""
-    from makepcb.geom import Shape, distance
+    from easyeda_conv.geom import Shape, distance
     from makepcb.router import PairGuard
     pcb = Pcb()
     pcb.diff_pairs = [("D_P", "D_N")]
@@ -141,7 +141,7 @@ def test_a_trunk_with_a_least_width_is_left_open_where_only_a_narrower_trace_fit
 def test_a_via_clears_the_copper_of_a_layer_its_net_may_not_use(tmp_path: Path) -> None:
     """A via is drilled through the whole board: another net's copper on an inner layer keeps it away, though the
     route itself stays on Top and Bottom."""
-    from makepcb.geom import Shape, distance
+    from easyeda_conv.geom import Shape, distance
     pcb = Pcb()
     pcb.layer_names = ["Top", "Inner", "Bottom"]
     pcb.comp("R1", "Chip", (4, 10), {1: "A", 2: "SIG"}, silk=None)                    # SIG at (5, 10) on Top
@@ -208,7 +208,7 @@ def test_a_differential_pair_runs_coupled_between_its_two_parts(tmp_path: Path) 
     trunk = {r.net: r for r in routes[:2]}
     assert set(trunk) == {"USB_DP", "USB_DM"} and not any(r.vias for r in routes)
     # the middle of every run of one line has the other line a pitch away
-    from makepcb.geom import point_segment_distance
+    from easyeda_conv.geom import point_segment_distance
     runs = [(a, b) for a, b in zip(trunk["USB_DP"].points, trunk["USB_DP"].points[1:]) if math.dist(a, b) > 1.0]
     assert len(runs) >= 3
     for q in [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in runs]:

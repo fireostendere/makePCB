@@ -10,7 +10,7 @@ from makepcb.board_gates import JLCPCB_LIMITS, Layout, _pieces
 from makepcb.cleanup import FabSpace, apply
 from makepcb.even import _squares, _takes, even
 from makepcb.fatten import fatten
-from makepcb.geom import Shape, distance
+from easyeda_conv.geom import Shape, distance
 from makepcb.router import Policy, Route, _edit, route
 
 from test_plan import BOX, board, smd

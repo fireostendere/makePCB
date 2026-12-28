@@ -24,8 +24,8 @@ from typing import Any
 
 from .board_gates import (JLCPCB_LIMITS, SUPPLY_NET, WIDE_PART, _fab_value, _rules_data, bodies, hand_assembly,
                           is_ground)
-from .board_reader import Board, Pad
-from .geom import Shape, box_of, distance, point_in_polygon
+from easyeda_conv.board_reader import Board, Pad
+from easyeda_conv.geom import Shape, box_of, distance, point_in_polygon
 from .placement import _side, _turn, centre, courtyard, free_places, move
 
 Box = tuple[float, float, float, float]

@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from .diptrace import _copper
 from .iteration import rules_digest
 

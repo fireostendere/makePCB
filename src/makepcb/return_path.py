@@ -24,8 +24,8 @@ from .board_gates import (
     REFPLANE_STEP_MM,
     REFPLANE_VIA_MM,
 )
-from .board_reader import Board, Fill, Pad, Pour
-from .geom import distance, point_in_polygon, point_segment_distance
+from easyeda_conv.board_reader import Board, Fill, Pad, Pour
+from easyeda_conv.geom import distance, point_in_polygon, point_segment_distance
 from .model import Finding, Status
 
 STITCH_MM = 1.0  # house: the return current's via stands at most this far from the signal via

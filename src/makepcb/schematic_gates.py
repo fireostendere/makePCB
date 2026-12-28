@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .electrical_gates import run_electrical_gates
-from .geom import (
+from easyeda_conv.geom import (
     Box,
     Grid,
     Point,
@@ -31,8 +31,8 @@ from .geom import (
 )
 from .identity import identity
 from .model import Finding, GateResult, not_run
-from .schematic_reader import Net, Part, Pin, Schematic, Text, Wire, read_schematic
-from .text import GROUND_NAME
+from easyeda_conv.schematic_reader import Net, Part, Pin, Schematic, Text, Wire, read_schematic
+from easyeda_conv.text import GROUND_NAME
 
 # SCH-WIRE-FORM
 END_TOLERANCE_MM = 0.001  # a wire end against its pin tip or its target segment

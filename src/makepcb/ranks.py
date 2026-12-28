@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from .board_gates import SUPPLY_NET, is_ground
-from .board_reader import Board, Pad
+from easyeda_conv.board_reader import Board, Pad
 
 PAIR, SUPPLY, QUIET, SIGNAL, LOOSE = 5, 4, 3, 2, 1      # of two nets that want one place the one with the lower number makes room
 CRYSTAL = re.compile(r"^(Y|X|XTAL)\d")

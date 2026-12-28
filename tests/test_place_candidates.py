@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from makepcb.place_candidates import Constraints, features, legalize, summarize
 from makepcb.placement import centre, courtyard
 from makepcb.synthetic import Pcb

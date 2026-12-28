@@ -31,8 +31,8 @@ from typing import Any
 
 from . import native
 from .board_gates import JLCPCB_LIMITS, NOISE_MM, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data, switching
-from .board_reader import Board, Pad, Segment, Turn, read_board
-from .geom import Grid, Point, Shape, box_gap, box_union, distance, point_segment_distance
+from easyeda_conv.board_reader import Board, Pad, Segment, Turn, read_board
+from easyeda_conv.geom import Grid, Point, Shape, box_gap, box_union, distance, point_segment_distance
 from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
 
 BEND = 0.4           # mm of length one bend is worth avoiding

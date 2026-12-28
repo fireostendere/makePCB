@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from . import board_gates as gates
-from .board_reader import Board, read_board
-from .geom import Shape, box_inside, collinear_overlap, distance, point_segment_distance
+from easyeda_conv.board_reader import Board, read_board
+from easyeda_conv.geom import Shape, box_inside, collinear_overlap, distance, point_segment_distance
 from .iteration import Box, Plan, Snapshot
-from .text import SUPPLY_NAME
-from .xml_load import load_export
+from easyeda_conv.text import SUPPLY_NAME
+from easyeda_conv.xml_load import load_export
 
 # Conservatively reserve rail names beyond the usual supply and ground gates.
 _RAIL = re.compile(r"(?:^|[_/.-])(?:[ADP]?GND|VSS|VBUS|VIN|VCC|VDD|VBAT|PWR|POWER|\d+V\d*)(?:$|[_/.-])", re.I)

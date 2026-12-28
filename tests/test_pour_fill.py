@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from makepcb.board_reader import Fill, read_board
-from makepcb.geom import Shape, distance, rectangle
+from easyeda_conv.board_reader import Fill, read_board
+from easyeda_conv.geom import Shape, distance, rectangle
 from makepcb.pour_fill import refill
 from makepcb.synthetic import Pcb, base_board
 

@@ -8,7 +8,7 @@ import pytest
 
 from makepcb import main
 from makepcb.board_gates import Layout, refplane
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.synthetic import Pcb
 
 

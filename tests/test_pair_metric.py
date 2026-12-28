@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from makepcb.synthetic import Pcb
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.pair_metric import PairMetric, pair_metric
 
 W = 0.2

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from xml.etree.ElementTree import Element
 
 from .model import Finding, GateResult, not_run
-from .xml_load import parse_xml
+from easyeda_conv.xml_load import parse_xml
 
 SCHEMA = "makepcb.netlist.v1"
 

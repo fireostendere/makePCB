@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import diptrace
-from .board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from .cleanup import apply
 from .evidence import Evidence, envelope, rule_deck, verified, verify
 from .iteration import Plan, Snapshot, rules_digest

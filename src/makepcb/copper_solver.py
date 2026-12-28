@@ -21,8 +21,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .board_reader import Board
-from .geom import Grid, Point, Shape, distance
+from easyeda_conv.board_reader import Board
+from easyeda_conv.geom import Grid, Point, Shape, distance
 
 SUB = 4  # points per cell side that tell a cell the copper covers whole
 MAX_CELLS = 2_000_000  # cells per solve, about 170 bytes each at the peak

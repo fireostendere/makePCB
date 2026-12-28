@@ -2,7 +2,7 @@
 import dataclasses
 import math
 
-from makepcb.board_reader import Pour, read_board
+from easyeda_conv.board_reader import Pour, read_board
 from makepcb.router import Policy, Route
 from makepcb.seat import seat
 from makepcb.synthetic import Pcb

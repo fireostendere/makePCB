@@ -2,7 +2,7 @@
 import dataclasses
 
 from makepcb.board_gates import Layout, appendix
-from makepcb.board_reader import Pour, read_board
+from easyeda_conv.board_reader import Pour, read_board
 from makepcb.cleanup import apply
 from makepcb.router import Policy, Route, _edit
 from makepcb.spare import drop, tuck
@@ -49,7 +49,7 @@ def test_a_way_into_the_plane_is_a_job(tmp_path):
 
 def test_a_round_end_does_not_look_out_over_a_narrow_pin(tmp_path):
     board, a, b = made(tmp_path)
-    from makepcb.geom import Shape
+    from easyeda_conv.geom import Shape
     slim = Shape(tuple((b[0] + x, b[1] + y) for x, y in ((-0.1, -0.4), (0.1, -0.4), (0.1, 0.4), (-0.1, 0.4))), filled=True)
     board = dataclasses.replace(board, pads=[dataclasses.replace(p, shape=slim) if p.at == b else p for p in board.pads])
     over = lambda r: [f for f in appendix(Layout(apply(board, [_edit(r, POL)]))).findings if "past the edge" in f.message]  # noqa: E731

@@ -7,9 +7,9 @@ import math
 from pathlib import Path
 
 from .board_gates import DIFFPAIR_LENGTH_MM, named_pairs
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .cleanup import FabSpace, apply, direction
-from .geom import Shape, distance
+from easyeda_conv.geom import Shape, distance
 from .router import Policy, Route, Search, _edit, _pairs, route
 
 CORNER_MM = 0.25         # each corner of a loop is cut at 45 degrees by this much

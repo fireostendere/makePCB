@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import board_gates as gates
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .model import Finding, GateResult
 from .pour_fill import refill
-from .xml_load import read_bytes
+from easyeda_conv.xml_load import read_bytes
 
 if TYPE_CHECKING:
     from .evidence import Evidence

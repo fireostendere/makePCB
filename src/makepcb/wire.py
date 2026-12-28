@@ -19,8 +19,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import schematic_gates as gates
-from .schematic_reader import Pin, read_schematic
-from .xml_load import load_export, read_bytes
+from easyeda_conv.schematic_reader import Pin, read_schematic
+from easyeda_conv.xml_load import load_export, read_bytes
 
 MAX_REQUESTS = 32
 MAX_ISSUES = 12

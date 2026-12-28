@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import interchange, routing
-from .xml_load import read_bytes
+from easyeda_conv.xml_load import read_bytes
 from .model import Finding, GateResult, not_run
 
 

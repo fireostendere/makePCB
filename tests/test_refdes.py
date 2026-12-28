@@ -6,9 +6,9 @@ import xml.etree.ElementTree as ET
 from makepcb import refdes
 from makepcb.board_gates import Layout, silk
 from makepcb.board_gates import refdes as gate
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import board_ink
-from makepcb.geom import distance, rectangle
+from easyeda_conv.geom import distance, rectangle
 from makepcb.synthetic import Pcb
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from makepcb import diptrace
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.route_actions import KINDS, Refused, RouteSession, heuristic_policy, portfolio
 from makepcb.synthetic import Pcb
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from makepcb import spice_scenario as spice
-from makepcb.schematic_reader import read_schematic
+from easyeda_conv.schematic_reader import read_schematic
 from makepcb.synthetic import Sch, complete_schematic
 
 # Test fixture: the widely published 1N4148 parameters, supplied as the part's own model.

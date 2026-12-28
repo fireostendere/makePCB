@@ -17,7 +17,7 @@ from makepcb.synthetic import (
 )
 
 from makepcb import GateResult, run_gates
-from makepcb.text import text_size
+from easyeda_conv.text import text_size
 
 # The netlist gates have their own tests below; the drawing tests bend a toy netlist.
 NETLIST = {"SCH-NET", "SCH-DRIVE", "SCH-PADS", "SCH-RULES"}
@@ -222,8 +222,8 @@ def test_the_font_model_is_the_measured_one() -> None:
 def test_a_schematic_marking_sits_where_diptrace_draws_it(tmp_path: Path) -> None:
     """The board's vector font and alignment: per-character width, Top/Bottom 0.243 mm/pt off the letters' middle
     (DipTrace's PDF of the kvm_modem USB sheet, 6 pt, 2026-12-08)."""
-    from makepcb.schematic_reader import DEFAULT_FONT_PT, read_schematic
-    from makepcb.text import MARK_DESCENT_MM_PER_PT, marking_size
+    from easyeda_conv.schematic_reader import DEFAULT_FONT_PT, read_schematic
+    from easyeda_conv.text import MARK_DESCENT_MM_PER_PT, marking_size
 
     def box(vert: str) -> tuple[float, ...]:
         path = base_schematic().write(tmp_path, f"{vert}.dchxml")

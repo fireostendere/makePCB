@@ -22,7 +22,7 @@ import numpy as np
 
 from . import route_reference
 from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .pour_fill import refill
 from .router import (DIRS, MARGIN, Map, PairGuard, Policy, _lanes, _masks, _pairs, _seg_dist, _terminal_cells,
                      supply_policies)

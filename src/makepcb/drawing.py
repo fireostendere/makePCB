@@ -11,9 +11,9 @@ from collections import Counter
 from pathlib import Path
 from xml.etree.ElementTree import Element
 
-from .geom import point_segment_distance
+from easyeda_conv.geom import point_segment_distance
 from .model import Finding, GateResult
-from .xml_load import Export, load_export
+from easyeda_conv.xml_load import Export, load_export
 
 # DipTrace Component Editor XML §14 and Schematic XML §§14–18.
 # Only explicit vector graphics can be attested. Never reduce unknown glyphs to boxes.
