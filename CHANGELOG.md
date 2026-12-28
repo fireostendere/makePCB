@@ -28,6 +28,9 @@
 - EasyEDA Pro: the `.eprj3` folder of editor 4 is read. Holes in copper fills are read: a plane drawn as a fill, as in a board
   that came from ODB++, was solid copper before and shorted to every via in it. Circles and arcs are read to 0.01 mm
   (a round board of 50 mm was 0.2 mm too small).
+- EasyEDA Pro: the runs of a trace are put head to tail, whatever their order in the file. Before, PCB-STUB reported ends in
+  the air where the trace goes on (11,268 of its 12,990 findings on 170 converted boards), PCB-ANGLES missed most sharp
+  corners, and eleven gates gave other findings when the records stood in another order.
 - `makepcb-easyeda-apply` compares the copy with the proposal by distance. It rounded before, and refused a right copy when
   a point lay halfway between two hundredths of a millimetre.
 - PCB-FABLIMITS holds the hole of a blind or buried via against copper on the layers it reaches and on no other.

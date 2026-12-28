@@ -778,7 +778,7 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
         trace = len(segments)
         segments.extend(Segment(row[3] or "", index[row[4]], row[10] * MIL, a, b, trace, True, share)
                         for a, b in zip(chords, chords[1:]))
-    _join_traces(segments)
+    segments = _join_traces(segments)
 
     edge: list[list[Point]] = []
     for row in by_kind.get("POLY", []):
@@ -858,26 +858,40 @@ def read_board(path: Path, *, name: str | None = None) -> Board:
     )
 
 
-def _join_traces(segments: list[Segment]) -> None:
-    """EasyEDA saves every straight run on its own; runs of a net that meet end to end are one trace."""
-    parent = list(range(len(segments)))
+def _join_traces(segments: list[Segment]) -> list[Segment]:
+    """EasyEDA saves every straight run on its own, in any order and either way round; runs of a net that meet end to
+    end are one trace. The gates read a trace's ends off its first and last segment and its bends off neighbours, so
+    its runs come out head to tail, and two files with the same tracks give the same traces in the same order."""
+    def node(seg: Segment, p: Point) -> tuple[str, float, float]:
+        return seg.net, round(p[0], 4), round(p[1], 4)
 
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
+    for seg in segments:
+        seg.a, seg.b = sorted((seg.a, seg.b))
+    runs = sorted(segments, key=lambda s: (s.net, s.a, s.b, s.layer, s.width, s.arc, s.arc_length or 0.0))
     ends: dict[tuple[str, float, float], list[int]] = {}
-    for i, seg in enumerate(segments):
+    for i, seg in enumerate(runs):
         for p in (seg.a, seg.b):
-            ends.setdefault((seg.net, round(p[0], 4), round(p[1], 4)), []).append(i)
-    for group in ends.values():
-        if len(group) == 2:  # a plain corner or a layer change; three and more is a branch, where traces part
-            parent[find(group[0])] = find(group[1])
-    ids: dict[int, int] = {}
-    for i, seg in enumerate(segments):
-        seg.trace = ids.setdefault(find(i), len(ids))
+            ends.setdefault(node(seg, p), []).append(i)
+    # two runs: a plain corner or a layer change; three and more is a branch, where traces part
+    joint = {at for at, met in ends.items() if len(met) == 2}
+    free = [(i, p) for i, seg in enumerate(runs) for p in (seg.a, seg.b) if node(seg, p) not in joint]
+    left = set(range(len(runs)))
+    out: list[Segment] = []
+    trace = 0
+    for i, p in free + [(i, seg.a) for i, seg in enumerate(runs)]:  # what has no free end is a ring
+        if i not in left:
+            continue
+        step: int | None = i
+        while step is not None:
+            left.remove(step)
+            seg = runs[step]
+            if node(seg, seg.a) != node(seg, p):
+                seg.a, seg.b = seg.b, seg.a
+            seg.trace, p = trace, seg.b
+            out.append(seg)
+            step = next((j for j in ends[node(seg, p)] if j in left), None) if node(seg, p) in joint else None
+        trace += 1
+    return out
 
 
 GRID = 0.254  # a sheet's unit, 0.01 inch, in mm

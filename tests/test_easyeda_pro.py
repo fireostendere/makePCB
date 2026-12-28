@@ -120,6 +120,36 @@ def test_traces_end_on_copper_of_their_net(epro):
     assert b.stats["arc_segments_as_chords"] == 1 and b.stats["bottom_components"] == 1
 
 
+def test_the_order_of_the_tracks_in_the_file_changes_nothing(tmp_path):
+    """EasyEDA keeps the runs of a trace in any order and either way round. Here one trace of four runs with a jog,
+    a branch, and two ways between the same pads, of which PCB-APPENDIX calls one spare."""
+    from makepcb.board_gates import Layout, appendix, jogs, stub
+    line = lambda x0, y0, x1, y1: ["LINE", "", 0, "SIG", 1, x0, y0, x1, y1, 10, 0]  # noqa: E731
+    laid = [line(530, 510, 900, 510), line(900, 510, 910, 500), line(910, 500, 1200, 500), line(1200, 500, 1200, 700),
+            line(1200, 700, 300, 700), line(300, 700, 300, 800), line(1200, 700, 1200, 900), line(1200, 900, 300, 900),
+            line(300, 900, 300, 800)]
+    rest = [r for r in board() if r[0] not in ("LINE", "ARC", "VIA")]
+    seen = []
+    for seed in range(6):
+        rows, dice = list(laid), random.Random(seed)
+        if seed:
+            dice.shuffle(rows)
+            rows = [r[:5] + r[7:9] + r[5:7] + r[9:] if dice.random() < 0.5 else r for r in rows]
+        path = tmp_path / f"{seed}.epro"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("project.json", json.dumps({"pcbs": {"b1": "PCB1"}, "footprints": {}}))
+            z.writestr("PCB/b1.epcb", text(rest + [[r[0], f"t{i}", *r[2:]] for i, r in enumerate(rows)]))
+            z.writestr("FOOTPRINT/fp-r.efoo", text(R0603))
+            z.writestr("FOOTPRINT/fp-j.efoo", text(HEADER))
+        b = read_board(path)
+        assert all(one.trace != two.trace or near(one.b, two.a) for one, two in zip(b.segments, b.segments[1:]))
+        layout = Layout(b)
+        seen.append([b.segments, *(gate(layout).findings for gate in (stub, appendix, jogs))])
+    assert all(other == seen[0] for other in seen[1:])
+    _, stubs, spare, bends = seen[0]
+    assert not stubs and len(spare) == 1 and [f.message[:6] for f in bends] == ["zigzag"]
+
+
 def test_the_editor_database_reads_the_same(tmp_path, epro):
     """A project database: packed documents, the footprint named by the device, one footprint changed on the board."""
     pack = lambda rows: "base64" + base64.b64encode(gzip.compress(text(rows).encode())).decode()  # noqa: E731
@@ -303,11 +333,12 @@ def test_a_project_with_two_boards_asks_which(project, tmp_path):
 def edits_for(b):
     sig = [s for s in b.segments if s.net == "SIG" and s.layer == 0]
     a, corner, c = sig[0].a, sig[0].b, sig[1].b
+    below = next(s for s in b.segments if s.net == "SIG" and s.layer == 2)
     return [
         {"net": "SIG", "layer": "Top", "width": 0.3, "old": [list(a), list(corner), list(c)], "new": [list(a), list(c)]},
         {"op": "add", "net": "GND", "width": 0.25, "via": {"pad": 0.6, "drill": 0.3},
          "points": [[5.0, 5.0], [8.0, 5.0], [8.0, 9.0]], "layers": ["Top", "Bottom"]},
-        {"op": "remove", "net": "SIG", "layer": "Bottom", "points": [list(s) for s in (b.segments[2].a, b.segments[2].b)]},
+        {"op": "remove", "net": "SIG", "layer": "Bottom", "points": [list(below.a), list(below.b)]},
         {"op": "move", "ref": "R1", "dx": 1.0, "dy": 0.5, "rotate": 90.0, "about": [500 * MIL, 500 * MIL]},
     ]
 
