@@ -28,8 +28,8 @@ import dataclasses
 import math
 from collections import defaultdict
 
-from .board_reader import Board, Fill, Pad, Pour
-from .geom import Point, Shape, box_of, polygon_area
+from easyeda_conv.board_reader import Board, Fill, Pad, Pour
+from easyeda_conv.geom import Point, Shape, box_of, polygon_area
 
 SUBROWS = 4  # rows per hatch pitch: where the pen can go is followed this finely
 DIPTRACE_MARGIN_MM = 0.0034  # DipTrace keeps copper this much farther than the clearance

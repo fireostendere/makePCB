@@ -12,8 +12,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from .board_gates import PAIR_COUPLED_TOL_MM, PAIR_UNCOUPLED_MM, _node
-from .board_reader import ARC_CHORD_DEG, Board, Segment
-from .geom import Point, Shape, distance, nearest_point, point_segment_distance
+from easyeda_conv.board_reader import ARC_CHORD_DEG, Board, Segment
+from easyeda_conv.geom import Point, Shape, distance, nearest_point, point_segment_distance
 
 STEP_MM = 0.05  # sample spacing along each line
 # Parallel enough to be beside each other: a chord of one arc and the next chord of the concentric other arc, as

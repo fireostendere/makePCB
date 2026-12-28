@@ -7,10 +7,10 @@ import math
 from pathlib import Path
 
 from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, _rules, ipc2221_width_mm, track_angles, track_pairs
-from .board_reader import Segment
-from .geom import Point
+from easyeda_conv.board_reader import Segment
+from easyeda_conv.geom import Point
 from .model import Finding, GateResult
-from .text import SUPPLY_NAME
+from easyeda_conv.text import SUPPLY_NAME
 
 
 def number(value: object) -> float:

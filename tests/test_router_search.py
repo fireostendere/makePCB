@@ -9,8 +9,8 @@ import pytest
 
 from makepcb import router
 from makepcb.board_gates import run_board_gates
-from makepcb.board_reader import read_board
-from makepcb.geom import Shape, distance
+from easyeda_conv.board_reader import read_board
+from easyeda_conv.geom import Shape, distance
 from makepcb.cleanup import apply
 from makepcb.router import Policy, Search, route
 from makepcb.synthetic import Pcb
@@ -456,8 +456,8 @@ def test_a_net_is_laid_as_wide_as_it_is_asked_to_be(tmp_path):
 
 
 def test_the_way_out_of_the_farthest_capacitor_is_shut_to_the_supply():
-    from makepcb.board_reader import Pad
-    from makepcb.geom import rectangle
+    from easyeda_conv.board_reader import Pad
+    from easyeda_conv.geom import rectangle
     cap = Pad("C1", "1", "+3V3", frozenset({0}), rectangle((-0.5, -0.5, 0.5, 0.5)), (0.0, 0.0))
     near, far = (min(p[0] for _on, s in router._shut((0.0, 0.0), (3.0, 0.0), 0, 0.3, cap, trunk, 0.2) for p in s.points) for trunk in (0.3, 2.0))
     assert abs(near - 0.51) < 0.02                 # from the pad's edge on
@@ -466,8 +466,8 @@ def test_the_way_out_of_the_farthest_capacitor_is_shut_to_the_supply():
 
 def test_the_drains_of_a_switch_are_joined_by_one_wide_bar():
     """Four 0.5 to 0.775 mm links from pin to pin carried 3 A out of Q2 of the Fixture m40 board; the capacitor stood 0.02 mm off the pin's middle."""
-    from makepcb.board_reader import Pad
-    from makepcb.geom import rectangle
+    from easyeda_conv.board_reader import Pad
+    from easyeda_conv.geom import rectangle
     pins = [Pad("Q2", str(5 + k), "+5V", frozenset({0}), rectangle((1.27 * k - 0.4, 2.0, 1.27 * k + 0.4, 4.2)), (1.27 * k, 3.1)) for k in range(4)]
     cap = Pad("C5", "1", "+5V", frozenset({0}), rectangle((0.5, 0.0, 2.0, 1.1)), (1.25, 0.55))
     first, last, width = next(router._bars(pins, 1.37))
@@ -480,8 +480,8 @@ def test_the_drains_of_a_switch_are_joined_by_one_wide_bar():
 
 def test_fine_pins_of_a_supply_get_a_finger_each_from_a_bar_beside_them():
     """1.8 A went to the four 0.2 mm pins of U8 of the Fixture m40 board by one 0.2 mm link from pin to pin."""
-    from makepcb.board_reader import Pad
-    from makepcb.geom import rectangle
+    from easyeda_conv.board_reader import Pad
+    from easyeda_conv.geom import rectangle
     pins = [Pad("U8", str(2 + k), "+5V", frozenset({0}), rectangle((0.5 * k - 0.1, 0.0, 0.5 * k + 0.1, 0.6)), (0.5 * k, 0.3)) for k in range(4)]
     combs = list(router._combs(pins, 0.72, (0.5, 2.6)))
     assert [c[2] for c in combs] == [0.72, 0.5, 0.4, 0.3]

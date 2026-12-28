@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .model import Finding, GateResult, not_run
-from .schematic_reader import Part, Pin, Schematic
+from easyeda_conv.schematic_reader import Part, Pin, Schematic
 
 # SCH-DRIVE: pin types that cannot put a level on a net by themselves.
 LISTENERS = frozenset({"Input"})

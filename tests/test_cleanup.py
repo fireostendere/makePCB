@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from makepcb.board_gates import run_board_gates
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import FabSpace, Run, apply, chamfer, clean, direction
 from makepcb.synthetic import Pcb
 

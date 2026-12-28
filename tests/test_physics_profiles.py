@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from makepcb import physics_profiles as pp
 from makepcb import spice_scenario
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.physics_evidence import state
 from makepcb.synthetic import Pcb
 

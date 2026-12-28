@@ -3,9 +3,9 @@ import dataclasses
 import math
 
 from makepcb.board_gates import Layout, _pieces, angles, clearance, jogs, via_joint
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import apply
-from makepcb.geom import Shape, distance
+from easyeda_conv.geom import Shape, distance
 from makepcb.nudge import nudge
 from makepcb.router import Policy, Route, _edit
 from makepcb.synthetic import Pcb

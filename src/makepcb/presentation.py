@@ -17,12 +17,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .drawing import _project
-from .geom import Shape, box_gap, box_inside, distance, rectangle
+from easyeda_conv.geom import Shape, box_gap, box_inside, distance, rectangle
 from .identity import identity
 from .model import Finding, GateResult
 from .schematic_gates import _net_trees, _where
-from .schematic_reader import Schematic, WireEnd, read_schematic
-from .xml_load import Export, load_export
+from easyeda_conv.schematic_reader import Schematic, WireEnd, read_schematic
+from easyeda_conv.xml_load import Export, load_export
 
 ALLOWED = ("part positions", "part rotations (pins stay on their nets)", "wire routes", "frames",
            "texts and descriptions", "group boxes")

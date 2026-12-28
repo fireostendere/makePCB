@@ -7,9 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.cleanup import apply
-from makepcb.geom import point_segment_distance
+from easyeda_conv.geom import point_segment_distance
 from makepcb.route_diagnose import REASONS, _without, diagnose
 from makepcb.router import MARGIN, Map, Policy, _edit, route
 from makepcb.synthetic import Pcb

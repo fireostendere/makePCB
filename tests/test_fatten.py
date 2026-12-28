@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("numpy")
 
-from makepcb.board_reader import read_board  # noqa: E402
+from easyeda_conv.board_reader import read_board  # noqa: E402
 from makepcb.cleanup import FabSpace  # noqa: E402
 from makepcb.fatten import fatten  # noqa: E402
 from makepcb.router import Policy, Route  # noqa: E402
@@ -27,7 +27,7 @@ def test_a_thin_supply_is_as_wide_as_its_current_asks_but_for_the_tight_spot(tmp
     thin = Route("+5V", 0.4, [a, b], [0], [], 0.45, 0.2)
     new = fatten(board, [thin], BOX, {}, Policy(width=0.25), rules)
     space = FabSpace(board, {}, BOX)
-    from makepcb.geom import Shape
+    from easyeda_conv.geom import Shape
     wide = max(r.width for r in new)
     assert 1.3 < wide < 1.45
     assert sum(math.dist(r.points[0], r.points[-1]) for r in new if r.width == wide) > 0.3 * math.dist(a, b)

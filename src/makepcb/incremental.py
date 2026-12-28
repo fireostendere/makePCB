@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from . import board_gates as gates
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .electrical_gates import _rules_data
 from .evidence import untouched_digest
-from .geom import Box, box_gap, box_of
+from easyeda_conv.geom import Box, box_gap, box_of
 from .impact import _inferred_pairs, _pour_key, impact
 from .iteration import Snapshot
 from .model import Finding, GateResult

@@ -7,9 +7,9 @@ import pytest
 
 from makepcb import native
 from makepcb.board_gates import JLCPCB_LIMITS, Layout, _pieces
-from makepcb.board_reader import Board, Pad
+from easyeda_conv.board_reader import Board, Pad
 from makepcb.cleanup import FabSpace, apply
-from makepcb.geom import Shape, distance
+from easyeda_conv.geom import Shape, distance
 from makepcb.plan import _fitted, plan, realize
 from makepcb.router import Map, Policy, Route, Search, _edit, route
 
@@ -101,7 +101,7 @@ def test_a_trace_is_planned_no_wider_than_it_is():
 
 def test_a_supply_drawn_again_keeps_off_the_capacitors_way_to_the_pin(tmp_path):
     """The trunk comes to R1 from above; the shorter way would run on R1's own trace to R2 and feed R2 past R1."""
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
     from makepcb.plan import _beside_chains, settle
     from makepcb.router import Policy, Route
     from makepcb.synthetic import Pcb

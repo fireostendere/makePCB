@@ -7,7 +7,7 @@ import json
 import pytest
 
 from makepcb.board_gates import Layout, width
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.synthetic import Pcb
 
 

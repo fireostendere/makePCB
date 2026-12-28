@@ -8,8 +8,8 @@ from typing import Any
 
 import numpy as np
 
-from .board_reader import Board
-from .geom import Box, Point
+from easyeda_conv.board_reader import Board
+from easyeda_conv.geom import Box, Point
 
 Corridor = tuple[int, Box]
 

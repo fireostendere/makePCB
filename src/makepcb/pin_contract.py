@@ -8,11 +8,11 @@ import json
 from pathlib import Path
 import re
 
-from .board_reader import Board
+from easyeda_conv.board_reader import Board
 from .drawing import _project
 from .model import Finding, GateResult, not_run
-from .schematic_reader import Schematic
-from .xml_load import Export, read_bytes
+from easyeda_conv.schematic_reader import Schematic
+from easyeda_conv.xml_load import Export, read_bytes
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 # Preserve quoted strings so embedded comment delimiters cannot hide a directive.

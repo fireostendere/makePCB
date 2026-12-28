@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.copper_solver import solve
 from makepcb.pour_fill import refill
 from makepcb.synthetic import Pcb

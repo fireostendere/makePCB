@@ -11,10 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import diptrace
-from .board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from .cleanup import apply
 from .iteration import SCHEMA, Plan, Snapshot, proposal_digest, rules_digest
-from .xml_load import read_bytes
+from easyeda_conv.xml_load import read_bytes
 
 MAX_PLAN_BYTES = 8 * 1024 * 1024  # DipTrace MCP apply_trace_edits limit
 

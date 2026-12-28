@@ -5,7 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .model import Finding, GateResult, not_run
-from .xml_load import MAX_XML_BYTES
+from easyeda_conv.xml_load import MAX_XML_BYTES
 
 
 def _records(data: bytes):

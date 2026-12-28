@@ -291,7 +291,7 @@ def test_a_silk_rectangle_is_its_outline_and_a_via_inside_it_is_clear(tmp_path: 
 
 
 def test_a_silk_line_without_a_width_is_drawn_0_127_wide(tmp_path: Path) -> None:
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
     pcb = Pcb()
     pcb.shapes.append(f'<Shape Id="0" Layer="Top Silk" {line((7, 7), (13, 7), kind="Line")}</Shape>')
     pcb.shapes.append(f'<Shape Id="1" Layer="Top Silk" LineWidth="0.2" {line((7, 9), (13, 9), kind="Line")}</Shape>')
@@ -301,7 +301,7 @@ def test_a_silk_line_without_a_width_is_drawn_0_127_wide(tmp_path: Path) -> None
 
 
 def test_a_footprint_mark_turns_with_its_part(tmp_path: Path) -> None:
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
 
     pcb = Pcb()
     pcb.comp("C1", "Polar", (10, 10), {1: "A", 2: "B"}, angle=math.pi / 2, silk=None)
@@ -513,7 +513,7 @@ def test_a_positioned_refdes_keeps_the_board_frame_of_a_turned_part(tmp_path: Pa
     """DipTrace draws a marking at its offset in the board's frame and its letters at the marking's own angle, whatever
     the part's angle, on the bottom side too; Vert="Bottom" is the descent line, 0.243 mm/pt under the middle of the
     letters (its own PDF of Rev I run-m27: 149 texts, 90 on turned parts)."""
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
     pcb = base_board()
     pcb.comp("Q1", "Chip", (10, 30), {1: "A", 2: "B"}, angle=math.pi / 2, silk=(2.0, 0.0))
     pcb.comp("Q2", "Chip", (20, 30), {1: "A", 2: "B"}, angle=math.pi, side="Bottom", silk=(0.0, 2.0),
@@ -626,7 +626,7 @@ def drawn(tmp_path: Path, *shapes: tuple[str, str | None, tuple[float, float, fl
 
 
 def test_copper_drawn_on_a_layer_is_read_with_its_net_or_the_net_it_touches(tmp_path: Path) -> None:
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
 
     board = read_board(drawn(tmp_path, ("Polygon", "A", (3.6, 9.6, 4.4, 14.4)),
                              ("FillRect", None, (3.0, 9.8, 3.7, 10.2))))
@@ -671,7 +671,7 @@ def test_a_rules_file_that_gives_a_supply_net_no_current_fails(tmp_path: Path) -
 
 def test_a_trace_narrower_than_the_reference_drew_it_at_a_pad_fails(tmp_path: Path) -> None:
     from makepcb.board_gates import narrowed
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
 
     wide = base_board(signal=False)
     wide.trace("SIG", [(9, 10), (13, 10, 0, 0.5)])
@@ -687,7 +687,7 @@ def test_a_trace_narrower_than_the_reference_drew_it_at_a_pad_fails(tmp_path: Pa
 
 def test_a_trace_as_wide_as_the_via_it_runs_to_is_not_narrowed(tmp_path: Path) -> None:
     from makepcb.board_gates import narrowed
-    from makepcb.board_reader import read_board
+    from easyeda_conv.board_reader import read_board
 
     def board(name: str, width: float):
         pcb = Pcb()

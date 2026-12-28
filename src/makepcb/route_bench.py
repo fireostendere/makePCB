@@ -31,7 +31,7 @@ from typing import Any
 
 from . import diptrace, route_model
 from .bench_runner import STATUSES, _rows, _versions, append_row, file_sha256, semantic_sha256
-from .board_reader import Board, read_board
+from easyeda_conv.board_reader import Board, read_board
 from .evidence import envelope, verify
 from .route_actions import REQUIRED, Refused, RouteSession, _digest, heuristic_policy, portfolio
 from .router import plan_route

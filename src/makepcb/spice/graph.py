@@ -10,7 +10,7 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..schematic_reader import hierarchy_nets, read_schematic
+from easyeda_conv.schematic_reader import hierarchy_nets, read_schematic
 
 
 @dataclass(frozen=True)

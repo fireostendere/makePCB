@@ -12,10 +12,10 @@ from typing import Any
 import numpy as np
 
 from .board_gates import DEFAULT_SUPPLY_WIDTH_MM, Layout, _pieces, is_ground, neck_rise_c
-from .board_reader import Board, Pad
+from easyeda_conv.board_reader import Board, Pad
 from .cleanup import FabSpace, apply, direction
 from .fatten import _amps, _bypassed, _key
-from .geom import Point, Shape, distance
+from easyeda_conv.geom import Point, Shape, distance
 from .plan import _Laid, _sound
 from .ranks import SIGNAL, ranks
 from .router import (MARGIN, NECK_MM, Map, Policy, Route, Search, _assemble, _clean, _crosses, _edit, _masks, _narrow_side, _off_middle, _pairs, _search, _snap_vias, _terminal_cells,

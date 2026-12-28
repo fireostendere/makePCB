@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from makepcb import apply, diptrace, router
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.iteration import Plan, Snapshot
 from makepcb.route_guard import guarded_route
 from makepcb.synthetic import Pcb

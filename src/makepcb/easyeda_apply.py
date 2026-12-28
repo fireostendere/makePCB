@@ -28,9 +28,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import easyeda_history, easyeda_pro
+from easyeda_conv import easyeda_history, easyeda_pro
 from .cleanup import apply
-from .easyeda_pro import MIL, copper_layers
+from easyeda_conv.easyeda_pro import MIL, copper_layers
 from .placement import _turn
 
 TOLERANCE = 2e-3  # mm: a saved coordinate against one that went through the board model

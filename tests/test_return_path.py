@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from makepcb.board_gates import run_board_gates
-from makepcb.board_reader import read_board
-from makepcb.geom import point_in_polygon
+from easyeda_conv.board_reader import read_board
+from easyeda_conv.geom import point_in_polygon
 from makepcb.pour_fill import refill
 from makepcb.return_path import analyze
 from makepcb.synthetic import Pcb

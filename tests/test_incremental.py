@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.incremental import check
 from makepcb.iteration import Snapshot
 from makepcb.synthetic import Pcb

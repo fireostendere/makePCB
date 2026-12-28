@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from makepcb import bench_runner as bench
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.synthetic import Pcb
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "bench" / "manifest.schema.json"

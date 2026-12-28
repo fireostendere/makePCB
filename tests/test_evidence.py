@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from makepcb import evidence
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.evidence import Check, Evidence, envelope, rule_deck, verified, verify
 from makepcb.iteration import Plan, Snapshot
 from makepcb.model import GateResult

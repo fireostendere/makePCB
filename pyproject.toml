@@ -9,7 +9,7 @@ description = "Quality gates for schematics and boards: what can stop the circui
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = []
+dependencies = ["easyeda-conv @ git+https://github.com/fireostendere/EasyEDA_conv@1e59f35248392a3b9f3a7567c98f0653f7f3b8a7"]
 
 [project.urls]
 Repository = "https://github.com/fireostendere/makePCB"
@@ -44,6 +44,9 @@ route = [
 
 [dependency-groups]
 dev = ["pytest>=8", "numpy>=1.26,<3"]
+
+[tool.hatch.metadata]
+allow-direct-references = true  # easyeda-conv is not on PyPI
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

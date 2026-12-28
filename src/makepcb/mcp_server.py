@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from . import routing
-from .board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from .iteration import parse_box
 from .live import PROFILES, run_live
 from .interchange import check, from_json

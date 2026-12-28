@@ -36,7 +36,7 @@ from typing import Any
 
 from .drawing import preserve
 from .model import GateResult
-from .xml_load import load_export
+from easyeda_conv.xml_load import load_export
 from .run import run_gates
 
 OK_STATUSES = {"PASS"}

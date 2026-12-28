@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Literal
 import xml.etree.ElementTree as ET
 
-from .board_reader import Board, _f
-from .geom import Point, box_of, box_union, point_in_polygon, segments_cross, transform
+from easyeda_conv.board_reader import Board, _f
+from easyeda_conv.geom import Point, box_of, box_union, point_in_polygon, segments_cross, transform
 from .model import Finding
-from .xml_load import load_export
+from easyeda_conv.xml_load import load_export
 
 Box3 = tuple[float, float, float, float, float, float]  # x0, y0, z0, x1, y1, z1
 Matrix = tuple[tuple[float, float, float, float], ...]

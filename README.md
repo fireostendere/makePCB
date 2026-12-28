@@ -179,7 +179,8 @@ For schematic agents and manual drawing review: [layout skill](.opencode/skills/
 
 ## Run checks from any CAD or MCP host
 
-Install Python 3.11+ and clone the repository. The core CLI has no runtime dependencies.
+Install Python 3.11+ and Git and clone the repository. The files are read by
+[EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv), which comes along with Shapely and NumPy.
 
 ```sh
 git clone https://github.com/fireostendere/makePCB.git
@@ -211,7 +212,7 @@ makepcb board.net --schematic reference.xml --offline --json
 
 Projects of Altium, KiCad, Eagle, PADS, ODB++ jobs and other sources come here through
 [EasyEDA_conv](https://github.com/fireostendere/EasyEDA_conv), which moves them into EasyEDA Pro and proves that nothing was moved
-wrong. Its converters started here. The two are separate programs, neither needs the other, and they meet in files:
+wrong. Its converters started here, and makePCB reads files with its readers. The two programs meet in files:
 
 ```sh
 easyeda-conv project.PrjPcb --out board.eprj2    # EasyEDA_conv: any tool to EasyEDA Pro

@@ -65,7 +65,7 @@ def test_deadline_is_told(monkeypatch):
 
 
 def test_copper_laid_on_the_map_is_pythons_and_comes_off_again(monkeypatch):
-    from makepcb.geom import Shape
+    from easyeda_conv.geom import Shape
     rng = np.random.default_rng(3)
     shapes = [Shape(tuple(map(tuple, rng.uniform(1, 9, (n, 2)))), float(rng.uniform(0, 0.6)), filled) for n, filled in ((1, False), (2, False), (2, False), (4, True), (3, True), (2, False)) for _ in range(4)]
 
@@ -92,9 +92,9 @@ def test_copper_laid_on_the_map_is_pythons_and_comes_off_again(monkeypatch):
 
 
 def test_clearances_are_pythons():
-    from makepcb.board_reader import Board, Pad
+    from easyeda_conv.board_reader import Board, Pad
     from makepcb.cleanup import FabSpace
-    from makepcb.geom import Shape
+    from easyeda_conv.geom import Shape
     rnd = random.Random(5)
     at = lambda: (rnd.uniform(1, 19), rnd.uniform(1, 19))  # noqa: E731
     pads = []

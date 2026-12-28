@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from makepcb import board_gates as gates, cleanup, iteration, router
-from makepcb.board_reader import read_board
+from easyeda_conv.board_reader import read_board
 from makepcb.model import Finding
 from makepcb.synthetic import Pcb
 

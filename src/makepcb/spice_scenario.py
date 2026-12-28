@@ -39,7 +39,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, NamedTuple
 
-from .schematic_reader import Schematic, read_schematic
+from easyeda_conv.schematic_reader import Schematic, read_schematic
 
 IMAGE = "makepcb-ngspice"
 SCREENING = "screening: ngspice simulation of declared scenarios with supplied models, not a measurement"

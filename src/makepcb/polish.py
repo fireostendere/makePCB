@@ -32,14 +32,14 @@ from typing import Any
 
 from . import board_gates as gates
 from . import cleanup
-from .board_reader import Board, Pad, Segment, _arc
+from easyeda_conv.board_reader import Board, Pad, Segment, _arc
 from .evidence import untouched_digest
-from .geom import Box, Point, Shape, box_inside, box_of, distance
+from easyeda_conv.geom import Box, Point, Shape, box_inside, box_of, distance
 from .impact import _copper
 from .iteration import Plan, Snapshot
 from .model import Finding
 from .route_guard import regressions
-from .xml_load import load_export
+from easyeda_conv.xml_load import load_export
 
 RADIUS = 1.0  # mm, corner_to_arc's default arc radius
 KEEP = 0.05   # mm of straight each leg keeps past an arc's tangent point

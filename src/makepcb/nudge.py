@@ -10,9 +10,9 @@ from collections import defaultdict
 from typing import Any, Iterator
 
 from .board_gates import JOG_OFFSET_MM, Layout, _pieces
-from .board_reader import Board, Pad
+from easyeda_conv.board_reader import Board, Pad
 from .cleanup import MARGIN, FabSpace, apply
-from .geom import Point, Shape, distance
+from easyeda_conv.geom import Point, Shape, distance
 from .plan import _Laid, _beside_chains, _on_pads, _sound, parted
 from .router import Policy, Route, _edit, _found, _pairs
 

@@ -23,9 +23,9 @@ from typing import Any
 import numpy as np
 
 from .board_gates import SILK_MIN_HEIGHT_MM, bodies
-from .board_reader import Board, BoardText, read_board
-from .geom import Shape, distance, rectangle
-from .text import HEIGHT_MM_PER_PT, marking_size
+from easyeda_conv.board_reader import Board, BoardText, read_board
+from easyeda_conv.geom import Shape, distance, rectangle
+from easyeda_conv.text import HEIGHT_MM_PER_PT, marking_size
 
 Box = tuple[float, float, float, float]
 

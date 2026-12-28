@@ -17,8 +17,8 @@ from pathlib import Path
 
 from ..board_gates import (COPPER_CONDUCTIVITY_W_MK, COPPER_RESISTIVITY_OHM_M, MIL_PER_OZ, MM_PER_MIL, Layout,
                            ipc2221_width_mm)
-from ..geom import Shape, distance
-from ..board_reader import Board, read_board
+from easyeda_conv.geom import Shape, distance
+from easyeda_conv.board_reader import Board, read_board
 
 READBACK_SCHEMA = "makepcb.route-readback.v1"
 RANK = {"FAIL": 2, "not_evaluated": 1, "PASS": 0}

@@ -19,11 +19,11 @@ from typing import Any
 
 from .board_gates import Layout, _islands, _pieces, named_pairs
 from .electrical_gates import _rules_data
-from .board_reader import Board, Pour, read_board
-from .geom import Box, Grid, Shape, box_gap, box_of, box_union
+from easyeda_conv.board_reader import Board, Pour, read_board
+from easyeda_conv.geom import Box, Grid, Shape, box_gap, box_of, box_union
 from .iteration import parse_box
 from .pour_fill import refill
-from .xml_load import load_export
+from easyeda_conv.xml_load import load_export
 
 
 @dataclass(frozen=True)

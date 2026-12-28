@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from makepcb.xml_load import load_root
+from easyeda_conv.xml_load import load_root
 
 
 def test_reads_utf16_export(tmp_path: Path) -> None:
