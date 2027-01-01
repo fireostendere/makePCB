@@ -193,7 +193,7 @@ uv run --frozen --all-extras makepcb-mcp
 |---|---|---|
 | DipTrace schematic or board XML | Existing schematic or board gates, rules and native evidence | Python |
 | EasyEDA Pro project: `.epro` or `.epro2` archive, `.eprj` or `.eprj2` database, `.eprj3` folder | The same schematic and board gates, read here: the board is compared with the sheets of the same file. Cleanup, the router and `makepcb-spice` take such a file too | Python |
-| KiCad `.kicad_sch` or `.kicad_pcb` | KiCad error-level ERC or DRC on the project | `kicad-cli` on PATH, tested with 9.0.2 |
+| KiCad `.kicad_sch` or `.kicad_pcb` | KiCad error-level ERC or DRC on the project. `makepcb-spice` takes the schematic too | `kicad-cli` on PATH, tested with 9.0.2 |
 | Altium Designer `.PcbDoc`, EasyEDA Standard board JSON, an EasyEDA Pro archive with `--adapter board-import` | Import into a temporary KiCad project and run DRC on converted geometry | KiCad CLI and Python with matching `pcbnew` bindings |
 | Altium binary `.SchDoc`, EasyEDA Standard schematic and multi-sheet JSON | Missing and duplicate references. Altium multi-part sections are distinguished by section number | Python, plus `makepcb[altium]` for `.SchDoc` |
 | KiCad XML netlist, Protel/Altium text netlist, PADS ASCII netlist | Duplicate references, unknown components, conflicting pin assignments, optional reference connectivity comparison | Python |

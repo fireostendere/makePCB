@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from . import backend, compiler, evaluate
-from .graph import Graph, read
+from .graph import Graph, read, sha256 as design_sha256
 
 EVIDENCE_SCHEMA = "makepcb.spice-evidence.v1"
 ADAPTER_VERSION = "12"  # bump on any change to compiling, parsing or judging: old evidence is then never reused
@@ -81,7 +81,8 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
     inputs = (design, scenarios_path, models_path)
     if any(out.resolve() in (p.resolve(), *p.resolve().parents) for p in inputs):
         raise ValueError("the output folder may not hold an input")
-    before = [evaluate.sha256(p) for p in inputs]
+    hashes = (design_sha256, evaluate.sha256, evaluate.sha256)
+    before = [sha(p) for sha, p in zip(hashes, inputs)]
     graph = read(design)
     scenarios = evaluate.load_scenarios(scenarios_path)
     models = compiler.load_models(models_path.read_text(encoding="utf-8"), models_path.parent)
@@ -126,7 +127,7 @@ def run(design: Path, scenarios_path: Path, models_path: Path, out: Path, *, bas
         record.pop("scenario")
         records.append(record)
     rows = [r for rec in records for r in rec["rows"]]
-    unchanged = before == [evaluate.sha256(p) for p in inputs]
+    unchanged = before == [sha(p) for sha, p in zip(hashes, inputs)]
     evidence = {
         "schema": EVIDENCE_SCHEMA, "run_id": run_id, "adapter_version": ADAPTER_VERSION, "backend": identity,
         "inputs": {"schematic_sha256": before[0], "electrical_identity": graph.identity(),

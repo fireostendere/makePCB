@@ -11,6 +11,8 @@
   current; pins of one net in a row share one bar, fine pins a bar with a finger each.
   `width_mm` beside a net's `amps` asks for more width than the current needs. A supply
   with no way at full width narrows in steps and is widened again wherever there is room.
+- `makepcb-spice` takes a KiCad schematic (`.kicad_sch`) as it takes those of DipTrace and EasyEDA Pro: parts, pins and nets
+  come from KiCad's own netlist, so KiCad has to be installed. Files of Altium and Eagle go through `easyeda-conv` first.
 - PCB-NOISE: no signal within 2 mm of a converter's switching node on its layer. The router, its plan
   and the steps after it keep signals off the node by themselves.
 - Mains side: `"mains"` in the rules file names the nets of the mains side, their gap to the rest and the

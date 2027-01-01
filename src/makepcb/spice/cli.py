@@ -8,6 +8,8 @@
   makepcb-spice verify-route proposal.json routed.dipxml --approve <proposal_id> --stack stack.json --out readback.json
   makepcb-spice run ... --interconnect readback.json --out routed-evidence/      the same scenarios on the real copper
 
+The design is a DipTrace schematic, an EasyEDA Pro project or a KiCad .kicad_sch (read by way of an installed KiCad).
+
 Exit 0 only when every scenario is PASS; 1 otherwise (FAIL, NOT_RUN and ERROR are told apart in evidence.json);
 2 on a usage error. Nothing is written outside --out; the schematic is only read. A release run has no --baseline.
 """
@@ -18,8 +20,8 @@ import json
 import re
 from pathlib import Path
 
-from . import backend, evaluate, runner
-from .graph import read as read_graph
+from . import backend, runner
+from .graph import read as read_graph, sha256 as design_sha256
 
 
 _VALUE = re.compile(r"(\d+(?:\.\d+)?)([pnuµmRkKM]?)(\d*)(?:F|Ω|ohm)?\Z")
@@ -133,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             was = json.loads((baseline / "evidence.json").read_text(encoding="utf-8"))["inputs"]["schematic_sha256"]
         except (OSError, ValueError, KeyError, TypeError):
             was = None
-        if was != evaluate.sha256(args.before):
+        if was != design_sha256(args.before):
             baseline, note = None, "baseline is not evidence of the `before` design: full run"
     try:
         wires = None
