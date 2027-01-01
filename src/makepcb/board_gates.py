@@ -16,6 +16,7 @@ from typing import Any
 from easyeda_conv.board_reader import Board, Fill, Pad, Segment, read_board
 from .pour_fill import refill as refill_pours
 from .electrical_gates import _rules_data
+from .mains import mains, mark, of
 from .mcad_bridge import read_parts
 from easyeda_conv.geom import (
     Grid,
@@ -4577,6 +4578,11 @@ def run_board_gates(
     in the file. It is computed anyway when a poured pour has no fill in the file or the fill is
     stale; PCB-POUR still reports a stale fill, as the file would go to the fab with it."""
     saved = path if isinstance(path, Board) else read_board(path)
+    wrong = None
+    try:
+        saved = mark(saved, rules)
+    except ValueError as error:
+        wrong = GateResult("PCB-MAINS", "the mains side keeps its gap from the rest of the board", findings=[Finding("rules", ("mains",), str(error))]).close()
     stale = stale_fill(saved)
     missing = any(p.poured and p.fill is None for p in saved.pours)
     why = ("computed: asked for" if refill else "computed: the file holds no poured copper" if missing
@@ -4592,5 +4598,5 @@ def run_board_gates(
             stub(layout), appendix(layout), pad_entry(layout), sliver(saved, rules), pin_one(board),
             pour_edge(layout if board is saved else Layout(saved)), via_joint(layout),
             jogs(layout), refdes(board), pair_fanout(layout), spacing(board, rules), decoupling(board, rules),
-            noise(board, rules), protection(board, rules), *model_files(saved), *ir_drop(board, rules),
+            noise(board, rules), protection(board, rules), *([wrong] if wrong else [mains(board)] if of(board) else []), *model_files(saved), *ir_drop(board, rules),
             netlist(board, schematic, rules), native(saved, native_folder)]

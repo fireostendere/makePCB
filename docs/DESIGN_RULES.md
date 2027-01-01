@@ -142,6 +142,13 @@ Drawn the way an engineer draws it, and the way the datasheet figure draws it:
 - **No signal beside a converter's switching node**: on the node's layer every signal keeps 2 mm off its
   pads, traces and poured copper; only ground, the supplies and the converter's own parts stand there.
   The router keeps to it by itself. PCB-NOISE.
+- **The mains side keeps its gap**: `"mains"` in the rules file, `{"nets": [every net of the mains side],
+  "wires": ["L", "N"], "earth": ["PE"], "gap_mm": 5.6, "between_mm": 3.0, "slots": [[x0, y0, x1, y1]]}`. The
+  numbers are the designer's, from the standard the product is built to; makePCB guesses neither them nor the
+  nets. `gap_mm` holds to every other net and across the layers, `between_mm` on one layer, from wire to wire and
+  from the earth to the mains side. No copper comes within 0.3 mm of a slot or of a cut-out of the file, and a
+  slot shortens no gap. A pad placed nearer is reported, and its trace comes no nearer than the pad. A pour of
+  the CAD's own does not know the gap: draw its outline back, or PCB-MAINS fails on the saved fill. PCB-MAINS.
 - **A protection part stands on the way from the connector to the load**, not at the end of a branch: on
   a supply no more than 1 mm of copper off that way, for every contact of the connector (a USB-C socket
   has two pairs of VBUS contacts: they join before the TVS or on its pad). On data lines a remark.

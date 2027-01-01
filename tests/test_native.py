@@ -72,6 +72,7 @@ def test_copper_laid_on_the_map_is_pythons_and_comes_off_again(monkeypatch):
     def made(native_on):
         m = object.__new__(router.Map)
         m.x0, m.y0, m.res, m.nx, m.ny, m.reach, m.log = 0.0, 0.0, 0.05, 201, 201, 1.0, []
+        m.sides = {}
         m.d1, m.d2, m.n1 = np.full((2, 201, 201), np.inf, np.float32), np.full((2, 201, 201), np.inf, np.float32), np.full((2, 201, 201), -1, np.int32)
         if not native_on:
             monkeypatch.setattr(native, "lay", lambda *a: None)

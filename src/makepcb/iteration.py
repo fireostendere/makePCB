@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import board_gates as gates
 from easyeda_conv.board_reader import Board
+from .mains import mains, mark, of
 from .model import Finding, GateResult
 from .pour_fill import refill
 from easyeda_conv.xml_load import read_bytes
@@ -70,6 +71,7 @@ class Snapshot:
 
     def __post_init__(self) -> None:
         self.rules_sha256 = rules_digest(self.rules)
+        self.board = mark(self.board, self.rules)
         unknown = self.board.stats.get("pad_shapes_as_rectangle", {})
         if unknown:
             raise ValueError(f"cannot plan edits with incomplete pad geometry: {unknown}")
@@ -109,7 +111,7 @@ class Snapshot:
 
     @cached_property
     def route_checks(self) -> tuple[GateResult, ...]:
-        return (*self.checks, gates.width(self.layout, self.rules), gates.fab(self.layout.board))
+        return (*self.checks, gates.width(self.layout, self.rules), gates.fab(self.layout.board), *([mains(self.layout.board)] if of(self.board) else []))
 
     @cached_property
     def workmanship(self) -> dict[str, tuple[str, int]]:

@@ -23,6 +23,7 @@ from .evidence import untouched_digest
 from easyeda_conv.geom import Box, box_gap, box_of
 from .impact import _inferred_pairs, _pour_key, impact
 from .iteration import Snapshot
+from .mains import of
 from .model import Finding, GateResult
 from .pour_fill import refill
 
@@ -99,6 +100,8 @@ def check(before: Snapshot, after: Snapshot, nets: Iterable[str], box: Box | Non
     if [_pour_key(p) for p in before.board.pours] != [_pour_key(p) for p in after.board.pours] and not reasons:
         reasons.append("pour order changed")  # impact compares pours as a set; refill reuse pairs them by place
     spec = _rules_data(after.rules).get("fab", gates.JLCPCB_LIMITS) if after.rules else gates.JLCPCB_LIMITS
+    if of(after.board) or of(before.board):
+        reasons.append("the mains gap is judged on the whole board")
     if _fab_reach(spec) > REACH_MM:
         reasons.append(f"a fab limit reaches past the {REACH_MM} mm neighbour radius")
     if reasons:

@@ -43,6 +43,7 @@ from easyeda_conv.board_reader import Board, Pad, Segment, read_board
 from .pour_fill import refill
 from .cleanup import INK_MM, FabSpace, Run, _key, _meets, apply, board_ink, clean_run, direction, drc_space, entries, links, turn
 from .iteration import Box, Plan, Snapshot, emit, output_options, parse_box
+from .mains import ROUNDING_MM, WAY_OUT_MM, mark, of
 from easyeda_conv.geom import Point, Shape, distance
 from .route_guides import read_guides
 
@@ -397,6 +398,12 @@ class Map:
         self.ids: dict[str, int] = {}
         self.log: list[tuple] | None = None      # what the copper laid since changed, last first out (take_back)
         self._anon = -10
+        # with a mains side: for each of its walls (Mains.walls) d1, d2 and n1 of the groups, in one plane where the gap holds across the layers
+        self.mains = of(board)
+        self.walls = [tuple(np.full((1 if across else n, self.ny, self.nx), fill, kind) for fill, kind in ((np.inf, np.float32), (np.inf, np.float32), (-1, np.int32)))
+                      for _group, _gap, across in (self.mains.walls if self.mains else ())]
+        self.sides: dict[int, list[tuple[int, int, float, bool]]] = {}      # net id -> (the wall, the net's group there, its gap, whether across the layers)
+        self.needs: dict[tuple, np.ndarray | float] = {}
         multi = len(self.layers) > 2
         value = lambda key, default: _fab_value(spec, key, multi) or default  # noqa: E731
         self.space = max(value("space_mm", 0.1), drc_space(board))
@@ -461,6 +468,8 @@ class Map:
         out.d1, out.d2, out.n1, out.holes, out.ids = self.d1.copy(), self.d2.copy(), self.n1.copy(), \
             self.holes.copy(), dict(self.ids)
         out.hush = None if self.hush is None else self.hush.copy()
+        if self.mains is not None:
+            out.walls, out.sides = [tuple(a.copy() for a in planes) for planes in self.walls], dict(self.sides)
         return out
 
     def add_edit(self, edit: dict[str, Any]) -> None:
@@ -485,7 +494,10 @@ class Map:
         if net is None:
             self._anon -= 1
             return self._anon
-        return self.ids.setdefault(net, len(self.ids))
+        k = self.ids.setdefault(net, len(self.ids))
+        if self.mains is not None and k not in self.sides:
+            self.sides[k] = [(w, group[net], gap, across) for w, (group, gap, across) in enumerate(self.mains.walls) if net in group]
+        return k
 
     def ij(self, x: float, y: float) -> tuple[int, int]:
         return int(round((y - self.y0) / self.res)), int(round((x - self.x0) / self.res))
@@ -530,17 +542,23 @@ class Map:
             np.minimum(view, np.maximum(self._dist(shape, i0, i1, j0, j1) - NOISE_MM + self.space, 0.0), out=view)
 
     def _add(self, shape: Shape, k: int, L: int) -> None:
-        i0, i1, j0, j1 = self._window(shape.box, self.reach)
+        self._lay((self.d1, self.d2, self.n1), shape, k, L, self.reach)
+        for w, group, gap, across in self.sides.get(k, ()):
+            self._lay(self.walls[w], shape, group, 0 if across else L, gap + self.reach)
+
+    def _lay(self, planes: tuple[np.ndarray, np.ndarray, np.ndarray], shape: Shape, k: int, L: int, reach: float) -> None:
+        i0, i1, j0, j1 = self._window(shape.box, reach)
         if i0 > i1 or j0 > j1:
             return
-        was = native.lay(self.d1[L], self.d2[L], self.n1[L], (i0, i1, j0, j1), self.x0, self.y0, self.res, shape.points, shape.radius,
-                         shape.filled, k, self.reach)
+        d1, d2, n1 = planes
+        was = native.lay(d1[L], d2[L], n1[L], (i0, i1, j0, j1), self.x0, self.y0, self.res, shape.points, shape.radius,
+                         shape.filled, k, reach)
         if was is not None:
             if self.log is not None:
-                self.log.append((L, *was))
+                self.log.append((planes, L, *was))
             return
         d = self._dist(shape, i0, i1, j0, j1)
-        D1, D2, N1 = (a[L, i0:i1 + 1, j0:j1 + 1] for a in (self.d1, self.d2, self.n1))
+        D1, D2, N1 = (a[L, i0:i1 + 1, j0:j1 + 1] for a in planes)
         if self.log is not None:
             self.log += [(view, view.copy()) for view in (D1, D2, N1)]
         same = N1 == k
@@ -555,12 +573,13 @@ class Map:
     def take_back(self, mark: int) -> None:
         """The map as it was when its log was `mark` entries long."""
         while len(self.log) > mark:
-            L, *was = self.log.pop()
+            there, *was = self.log.pop()
             if len(was) == 1:
-                L[...] = was[0]
+                there[...] = was[0]
             else:
-                at, d1, d2, n1 = was
-                self.d1[L].reshape(-1)[at], self.d2[L].reshape(-1)[at], self.n1[L].reshape(-1)[at] = d1, d2, n1
+                L, at, *old = was
+                for plane, values in zip(there, old):
+                    plane[L].reshape(-1)[at] = values
 
     def add_route(self, net: str, points: list[tuple[float, float]], layers: list[int], width: float,
                   via_pad: float, via_drill: float, vias: list[tuple[float, float]]) -> None:
@@ -608,11 +627,36 @@ class Map:
                 out |= mask
         return out
 
+    def barrier(self, w: int, group: int, net: str | None = None) -> np.ndarray:
+        """Per layer and cell, the distance to the other groups' copper of the wall as foreign() counts it: `space` of it is the whole gap.
+        No net: for the low side as a whole, by the pads of all of its nets."""
+        far, near, whose = self.walls[w]
+        return np.maximum(np.where(whose == group, near, far) - self._need(net if net is not None else False, self.mains.walls[w][2]) + self.space, 0.0)
+
+    def _need(self, whose: str | bool, across: bool) -> np.ndarray | float:
+        """Mains.need per cell: the gap, and round a pad that was placed nearer as far as that pad."""
+        if (whose, across) not in self.needs:
+            full = need = self.mains.gap if across else self.mains.between
+            for net, to, pad, far in self.mains.tight:
+                if to != across or whose not in (net, net in self.mains.nets):
+                    continue
+                r = full - far + WAY_OUT_MM
+                i0, i1, j0, j1 = self._window(pad.box, r)
+                if i0 <= i1 and j0 <= j1:
+                    need = np.full((self.ny, self.nx), full, np.float32) if isinstance(need, float) else need
+                    view, by = need[i0:i1 + 1, j0:j1 + 1], self._dist(pad, i0, i1, j0, j1) <= r
+                    view[by] = np.minimum(view[by], far - ROUNDING_MM - MARGIN)
+            self.needs[whose, across] = need
+        return self.needs[whose, across]
+
     def foreign(self, net: str) -> np.ndarray:
         k = self.ids.get(net, -999999)
         d = np.where(self.n1 == k, self.d2, self.d1)
         if self.hush is not None and net in self.meek:
             d = np.minimum(d, self.hush)
+        if self.mains is not None:
+            for w, group, _gap, _across in self.sides.get(k, ()):
+                d = np.minimum(d, self.barrier(w, group, net))
         # a keepout asks no gap beyond itself: `space` more makes "clear of other copper" mean "wholly outside it"
         return d if self.keep is None else np.minimum(d, self.keep + self.space)
 
@@ -1916,6 +1960,17 @@ def route(board: Board, nets: list[str], box: tuple[float, float, float, float],
     search = search or Search()
     _check_limits(budget, max_tries)
     deadline = None if search.seconds is None else time.monotonic() + search.seconds
+    board = mark(board, rules)
+    hot = [n for n in nets if (rule := of(board)) is not None and n in rule.nets]
+    if hot and len(hot) < len(nets):
+        # the mains side first, then the rest round it as it lies: the two never take each other up
+        ask = {"rules": rules, "policy": policy, "policies": policies, "rounds": rounds, "present": present, "history": history, "budget": budget, "log": log,
+               "max_tries": max_tries, "guard": guard, "patience": patience, "short_first": short_first, "pairs": pairs, "partial": partial, "feeds": feeds}
+        laid, left = route(board, hot, box, search=dataclasses.replace(search, planes=()), **ask)
+        there = apply(board, [_edit(r, (policies or {}).get(r.net, policy or Policy())) for r in laid])
+        search = dataclasses.replace(search, seconds=None if deadline is None else max(0.001, deadline - time.monotonic()))
+        rest, more = route(there, [n for n in nets if n not in rule.nets], box, search=search, **ask)
+        return laid + rest, left + more
     if rounds is None:
         rounds = max(60, 4 * len(nets))
     data = _rules_data(rules) if rules is not None else {}
@@ -3415,6 +3470,7 @@ def plan_route(board: Board, box: Box, *, nets: list[str] | None = None,
     from .route_guard import guarded_route
 
     _check_limits(budget, max_tries)
+    board = mark(board, rules)
     clock = time.perf_counter()
     before = Snapshot(board, rules)
     guard_s = time.perf_counter() - clock

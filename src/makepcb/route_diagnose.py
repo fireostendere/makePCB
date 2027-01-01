@@ -23,6 +23,7 @@ import numpy as np
 from . import route_reference
 from .board_gates import JLCPCB_LIMITS, Layout, _fab_value, _pieces, _rules_data
 from easyeda_conv.board_reader import Board
+from .mains import mark
 from .pour_fill import refill
 from .router import (DIRS, MARGIN, Map, PairGuard, Policy, _lanes, _masks, _pairs, _seg_dist, _terminal_cells,
                      supply_policies)
@@ -138,6 +139,7 @@ def diagnose(board: Board, box: tuple[float, float, float, float], nets: list[st
     spec = data.get("fab", JLCPCB_LIMITS)
     spec = spec if isinstance(spec, dict) else {}
     base = policy or Policy()
+    board = mark(board, rules)
     nets = nets or sorted({p.net for p in board.pads if p.net and not p.via})
     auto: set[str] = set()
     if policies is None:

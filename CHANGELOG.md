@@ -13,6 +13,11 @@
   with no way at full width narrows in steps and is widened again wherever there is room.
 - PCB-NOISE: no signal within 2 mm of a converter's switching node on its layer. The router, its plan
   and the steps after it keep signals off the node by themselves.
+- Mains side: `"mains"` in the rules file names the nets of the mains side, their gap to the rest and the
+  slots milled between. The router lays the mains side first and the rest round it, the clean-up, the plan
+  and the computed pours keep the gap on every layer, and PCB-MAINS judges it. Cut-outs the board file
+  holds are keep-outs of every layer now, with or without that rule.
+- Finishing: a trace is no longer moved off the end of another trace of its net that lies on it.
 - PCB-PROTECTION: a TVS or ESD part stands on the way from the connector to the load, no more than 1 mm
   of copper off it; on supplies a failure, on data lines a remark.
 - PCB-DECOUPLING: a TVS between the connector and the supply capacitor is no load passed by.

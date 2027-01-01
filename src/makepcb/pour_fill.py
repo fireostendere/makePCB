@@ -31,6 +31,8 @@ from collections import defaultdict
 from easyeda_conv.board_reader import Board, Fill, Pad, Pour
 from easyeda_conv.geom import Point, Shape, box_of, polygon_area
 
+from .mains import of
+
 SUBROWS = 4  # rows per hatch pitch: where the pen can go is followed this finely
 DIPTRACE_MARGIN_MM = 0.0034  # DipTrace keeps copper this much farther than the clearance
 HATCH_END_MM = 0.0205  # and ends each hatch line this much short of where the pen could go
@@ -200,6 +202,13 @@ def pour_copper(board: Board, pour: Pour, earlier: list[Pour], every_row: bool =
     for other in earlier:  # a pour of another net that pours first keeps all its outline
         if not (mine and other.net == pour.net):
             cuts.add(Shape(other.outline, filled=True), gap)
+    if (rule := of(board)) is not None:        # the gap to the mains side, or from it to the rest
+        copper = [(p.net, p.layers, p.shape) for p in board.pads if p.drilled or not p.via] + [(s.net, {s.layer}, s.shape) for s in board.segments]
+        copper += [(p.net, {p.layer}, Shape(p.outline, filled=True)) for p in board.pours if p.net in rule.nets and pour.net not in rule.nets]
+        for net, layers, shape in copper:
+            asked = rule.asks(pour.net, net)
+            if asked is not None and (asked[1] or layers is None or pour.layer in layers):
+                cuts.add(shape, asked[0] + DIPTRACE_MARGIN_MM + r)
     board_edges = len(board.outline) > 2
     rims = [Shape((a, b)) for poly in ((pour.outline, board.outline) if board_edges else (pour.outline,))
             for a, b in zip(poly, poly[1:] + poly[:1])]

@@ -32,8 +32,9 @@ from typing import Any
 from . import native
 from .board_gates import JLCPCB_LIMITS, NOISE_MM, VIA_JOINT_MM, _fab_value, _pair_nets, _rules_data, switching
 from easyeda_conv.board_reader import Board, Pad, Segment, Turn, read_board
-from easyeda_conv.geom import Grid, Point, Shape, box_gap, box_union, distance, point_segment_distance
+from easyeda_conv.geom import Grid, Point, Shape, box_gap, box_union, distance, nearest_point, point_segment_distance
 from .iteration import Box, Plan, SCHEMA as SCHEMA, Snapshot, emit, output_options, parse_box
+from .mains import mark, of
 
 BEND = 0.4           # mm of length one bend is worth avoiding
 BEND90 = 3.0         # a right-angle bend costs this much more than a 45 degree one: PCB-ANGLES fails a corner
@@ -166,11 +167,15 @@ class FabSpace:
         self.items: dict[int, list[tuple[Shape, str | None, str]]] = defaultdict(list)
         self.fast: Any = None          # the index in C, once the board is in the lists
         self.loud: set[str] = set()
+        self.mains = of(board)
+        # with a mains side: its copper (True) and all other nets' (False), (layer, shape, net)
+        self.sides: dict[bool, tuple[list, Grid]] = {k: ([], Grid(max(self.mains.gap, 1.0))) for k in (True, False)} if self.mains else {}
+        self.sided: dict[tuple[int, int], tuple[bool, int]] = {}
         self.grid: dict[int, Grid] = defaultdict(lambda: Grid(1.0))
         layers = self.layers = list(board.layers) or sorted({s.layer for s in board.segments})
         # copper and holes only near the window, when one is given (a route never leaves it)
         near = (lambda b: True) if window is None else (  # noqa: E731
-            lambda b: b[2] >= window[0] - 1 and b[0] <= window[2] + 1 and b[3] >= window[1] - 1 and b[1] <= window[3] + 1)
+            lambda b, far=max(1.0, self.mains.gap if self.mains else 0.0): b[2] >= window[0] - far and b[0] <= window[2] + far and b[3] >= window[1] - far and b[1] <= window[3] + far)
         for p in board.pads:
             obstacle = p.routing_envelope or p.shape
             if (p.via and not p.drilled) or not near(obstacle.box):
@@ -221,6 +226,11 @@ class FabSpace:
         if net in self.loud:
             self.noisy.append((layer, shape))
         self.grid[layer].add(shape.box)
+        if self.mains is not None and net is not None:
+            rows, grid = self.sides[hot := net in self.mains.nets]
+            self.sided[layer, len(self.items[layer]) - 1] = hot, len(rows)
+            rows.append((layer, shape, net))
+            grid.add(shape.box)
         if self.fast is not None:
             self.numbers[layer, len(self.items[layer]) - 1] = self.fast.add(self.at[layer], shape.points, shape.radius, shape.filled, net, kind)
 
@@ -238,6 +248,9 @@ class FabSpace:
         else:
             self.noisy = [found for found in self.noisy if found[1] is not self.items[layer][k][0]]
             self.items[layer][k] = (GONE, None, "trace")
+            if (layer, k) in self.sided:
+                hot, j = self.sided.pop((layer, k))
+                self.sides[hot][0][j] = (layer, GONE, None)
         if self.fast is not None:
             self.fast.drop(self.numbers.pop((layer, k)))
 
@@ -247,7 +260,7 @@ class FabSpace:
         if self.ink and any(distance(Shape((at,), pad / 2), self.ink[j]) < INK_MM for j in self.ink_grid.near((at[0], at[1], at[0], at[1]), pad / 2 + INK_MM)):
             return False
         spot = Shape((at,), pad / 2)
-        if self._noise(spot, None, net):
+        if self._noise(spot, None, net) or self._crowds(spot, None, net):
             return False
         if self.fast is not None:
             return self.fast.via_ok(at, pad, drill, net)
@@ -268,8 +281,24 @@ class FabSpace:
         return bool(self.noisy) and net in self.meek and any((on is None or layer is None or on == layer) and distance(seg, shape) < NOISE_MM + MARGIN
                                                              for on, shape in self.noisy)
 
+    def _crowds(self, seg: Shape, layer: int | None, net: str) -> bool:
+        """Nearer to copper of the mains side, or from it to the rest, than the rules file lets it (PCB-MAINS)."""
+        rule = self.mains
+        if rule is None:
+            return False
+        for hot in (True, False) if net in rule.nets else (True,):
+            rows, grid = self.sides[hot]
+            for j in grid.near(seg.box, rule.gap + MARGIN):
+                on, shape, other = rows[j]
+                asked = rule.asks(net, other) if other is not None else None
+                if asked is None or not (asked[1] or layer is None or on == layer):
+                    continue
+                if (far := distance(seg, shape)) < asked[0] + MARGIN and far < rule.need(net, asked[1], nearest_point(seg, shape), MARGIN):
+                    return True
+        return False
+
     def segment_ok(self, seg: Shape, layer: int, net: str) -> bool:
-        if self._noise(seg, layer, net):
+        if self._noise(seg, layer, net) or self._crowds(seg, layer, net):
             return False
         if self.fast is not None and layer in self.at:
             return self.fast.segment_ok(seg.points, seg.radius, seg.filled, self.at[layer], net)
@@ -659,6 +688,7 @@ def plan_cleanup(board: Board, *, frozen: Board | None = None, box: Box | None =
     if prune_nets is not None:
         from .prune import plan_prune
         return plan_prune(board, prune_nets, frozen=frozen, box=box, rules=rules)
+    board = mark(board, rules)
     before = Snapshot(board, rules)
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)

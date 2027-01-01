@@ -21,6 +21,7 @@ from .board_gates import JLCPCB_LIMITS, Layout, _pieces, _rules_data, _thermal_p
 from easyeda_conv.board_reader import Board, Pad
 from .cleanup import INK_MM, FabSpace, apply, direction, links
 from easyeda_conv.geom import Point, Shape, distance, point_in_polygon
+from .mains import mark, of
 from .router import MARGIN, Branches, Map, Policy, Route, _clean, _edit, _narrow_side, _off_middle, _pairs, _snap_vias, moves
 
 NECK_WIDTH_MM = 0.2      # what a trace may narrow to beside its own pads
@@ -92,6 +93,9 @@ def plan(board: Board, nets: list[str], box: tuple[float, float, float, float], 
     for (LANE_MM; wider each round): what fits on the coarse grid but for a hair is brought clear on a fine one. `stout`: at its pads a
     net is as wide as they let it in, not only as wide as it has to be."""
     base, policies, feeds = policy or Policy(), policies or {}, feeds or {}
+    board = mark(board, rules)
+    if (rule := of(board)) is not None and rule.nets & {*nets, *planes}:
+        return None             # shortcut: one wall for all nets here, so the mains side goes without a plan, before the rest
     data = _rules_data(rules) if rules is not None else {}
     spec = data.get("fab", JLCPCB_LIMITS)
     m = Map(board, box, spec if isinstance(spec, dict) else {}, res)
@@ -230,6 +234,11 @@ def plan(board: Board, nets: list[str], box: tuple[float, float, float, float], 
     # a keep-out as copper of nobody that far off: a wide trace and a via keep out of it by their own width
     d1, d2 = (d[here] - hair if m.keep is None else np.minimum(d[here] - hair, m.keep[here] + m.space).astype(np.float32) for d in (m.d1, m.d2))
     shut = np.zeros((len(use), m.ny, m.nx), bool) if m.keep is None else m.keep[here] < base.width / 2 + MARGIN
+    if rule is not None:                    # the gap to the mains side, likewise
+        wall = m.barrier(0, 0)[0]
+        d1, d2 = (np.minimum(d, wall).astype(np.float32) for d in (d1, d2))
+        shut = shut | (wall < base.width / 2 + m.space + MARGIN)
+        vshut |= np.stack([wall < pad / 2 + m.space + MARGIN for pad, _ in sizes])
     grid = np.array([(L * m.ny + min(max(i, 0), m.ny - 1)) * m.nx + min(max(j, 0), m.nx - 1) for L, i, j in cells], np.int32)
     meek = np.zeros(max(ids) + 1, np.uint8)            # beside a switching node the cells are shut to the signals that have no pad there
     if m.hush is not None:
@@ -620,6 +629,12 @@ def settle(board: Board, routes: list[Route], box: tuple[float, float, float, fl
         full, thin = (len(set(_pieces(Layout(apply(alone, [_edit(q, policy) for q in laid])), False))) for laid in (mine, [dataclasses.replace(q, width=LINE_MM) for q in mine]))
         return full, thin
 
+    def let_go(r: Route, new: Route, others: list[Route]) -> bool:
+        """An end of another trace of the net lay on this one and would stick out past it now (PCB-STUB)."""
+        on = lambda way, p, layer: any(x == layer and distance(Shape((p,)), Shape((a, b), way.width / 2)) <= 0.0 for a, b, x in zip(way.points, way.points[1:], way.layers))  # noqa: E731
+        return any(on(r, p, layer) and not on(new, p, layer) for o in others if o.layers for p, layer in ((o.points[0], o.layers[0]), (o.points[-1], o.layers[-1]))
+                   if not any(q.on(layer) and distance(Shape((p,)), q.shape) <= 0.0 for q in fixed if q.net == r.net))
+
     for _ in range(2):
         moved = 0
         for k, r in enumerate(out):
@@ -635,7 +650,7 @@ def settle(board: Board, routes: list[Route], box: tuple[float, float, float, fl
             line = [(p, q, layer, o.width) for o in out if r.net in other and o.net == other[r.net] for p, q, layer in zip(o.points, o.points[1:], o.layers)]
             for clean in (_clean(space, r, mine, segs), _along(space, r, line, mine, segs) if line else None):
                 new = _off_middle(space, _snap_vias(space, clean, mine, pol, segs), mine) if clean else r
-                if (new.points != r.points and _on_pads(board, r, new) and _sound(space, [new], r.net) and _beside_chains(board, new, mates) <= _beside_chains(board, r, mates) + 1e-6
+                if (new.points != r.points and _on_pads(board, r, new) and not let_go(r, new, mates) and _sound(space, [new], r.net) and _beside_chains(board, new, mates) <= _beside_chains(board, r, mates) + 1e-6
                         and (not line or parted(space.space, new, line) <= parted(space.space, r, line) + 1e-6) and all(a <= b for a, b in zip(pieces(r.net, k, new), pieces(r.net, k, r)))):
                     out[k], moved = new, moved + 1
                     break
